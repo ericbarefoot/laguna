@@ -442,7 +442,10 @@ class TestCameraArrayExposure:
         assert actions == ["exposure_mismatch", "capture"]
         assert "exposure_time_us=30000" in log.rows[1][3]
         assert "colour_gains=1.9,1.6" in log.rows[1][3]
-        assert log.rows[0][3].count(" ") == 2  # host=, file=, detail= — no stray spaces
+        # host=, file=, remote=, detail= — no stray spaces inside a value
+        assert log.rows[0][3].count(" ") == 3
+        assert f"file={tmp_path / 'pi1.local'}" in log.rows[0][3]  # the local path, not the Pi's
+        assert "remote=/tmp/c.jpg" in log.rows[0][3]
 
     def test_mismatch_and_late_warnings_survive_a_failed_fetch(self, monkeypatch, tmp_path):
         arr = _array(MANUAL)
@@ -459,7 +462,9 @@ class TestCameraArrayExposure:
         )  # fmt: skip
         assert arr.fetch_images([res], tmp_path) == {}
         assert [row[1] for row in log.rows] == ["exposure_mismatch", "capture_off_target"]
-        assert "file=/tmp/c.jpg" in log.rows[0][3]
+        # the warning names where the frame will be locally, and where it still is on the Pi
+        assert f"file={tmp_path / 'pi1.local'}" in log.rows[0][3]
+        assert "remote=/tmp/c.jpg" in log.rows[0][3]
 
     def test_capture_rows_always_carry_the_exposure_mode(self, monkeypatch, tmp_path):
         arr = _array(MANUAL)

@@ -338,8 +338,52 @@ instead of guessing: `lab.pi_cameras.output_dir` for the Pi array and
 objects) for a DSLR. Capture code reads these at capture time, so moving one takes
 effect on the next capture.
 
+Inside the run directory, with two DSLRs (`dslr1`, `dslr2`) and three Pis:
+
+```
+<timing.run_dir>/<run_id>/
+├── run.json
+├── laguna.log
+├── gocator/                      # scans, when a Gocator is configured
+├── dslr_cameras/
+│   ├── dslr1/   dslr1_t0000012.5_20261129T062852.465Z.cr2 …
+│   └── dslr2/   dslr2_t0000012.5_20261129T062852.465Z.cr2 …
+└── pi_cameras/
+    ├── antares.laguna/   antares.laguna_t0000012.5_20261129T062852.465Z.jpg …
+    ├── sirius.laguna/    sirius.laguna_t0000012.5_20261129T062852.465Z.jpg …
+    └── capella.laguna/   capella.laguna_t0000012.5_20261129T062852.465Z.jpg …
+```
+
+Each camera has its own subdirectory (a DSLR is named by its config key, a Pi by
+its hostname as written in `pi_cameras.hosts`). The event log is separate: it is
+`timing.event_log`, by default `./experiment_events.csv` in the working directory.
+Gocator scans are routed the same way, to `<run>/gocator/`, unless
+`gocator.output_dir` is set.
+
 DSLR frames are recorded in the run manifest (`run.json`) as they are written; Pi
-frames are not, so list the Pi directory itself.
+frames are not, so list the Pi directory itself (`pi_cameras/*/`).
+
+### Frame file names
+
+DSLR and Pi frames share one convention
+(`laguna.camera.naming.frame_stamp`):
+
+```
+<camera>_t<runtime>_<UTC wall time>.<ext>
+Nakdong_t0000012.5_20261129T062852.465Z.cr2
+antares.laguna_t0000012.5_20261129T062852.465Z.jpg
+```
+
+- `t<runtime>` is experiment runtime in seconds at the trigger — the schedule row's
+  time, so it matches the schedule and the event log, and sorts correctly.
+- The wall time is **UTC** to the millisecond, with a trailing `Z`, whatever the
+  machine's timezone. (DSLR names used local time before.) For a Pi it is the
+  *scheduled* capture instant on the PC clock, so every Pi in one trigger carries the
+  same stamp, and a DSLR and a Pi fired by the same trigger can be paired by runtime.
+- A Pi's own file name (`capture_<UTC>.jpg` under `/tmp/laguna_captures` on the Pi) is
+  transient: it is deleted once the download is verified, and it is not the local
+  name. Event-log warnings (`exposure_mismatch`, `capture_off_target`) give both: `file=`
+  is the local path the frame has or will have, `remote=` is the Pi path.
 
 In a `simulate=True` rehearsal no image files are written, but the paths each
 capture reports (event log, manifest) are the routed ones, so a wrongly routed
@@ -367,16 +411,16 @@ Pi). `utc_local_ts()` in `camera/agent.py` produces both strings. The helper
 lives in the agent script because that file is copied to the Pi and run with
 plain `python3`, and the Pi does not have the `laguna` package installed.
 
-**Image filenames** use ISO 8601 UTC derived from the scheduled `target_time`,
-not the wall-clock time of the actual shutter:
+**Image filenames on the Pi** use ISO 8601 UTC derived from the scheduled
+`target_time`, not the wall-clock time of the actual shutter:
 
 ```
 capture_20240115T142345123Z.jpg   # YYYYMMDDTHHMMSSfffZ
 ```
 
-Using `target_time` (rather than capture-wall-clock) means filenames are
-consistent across the array even when individual Pis capture a few milliseconds
-early or late.
+This name only exists on the Pi, until the download is verified. The file on the PC
+is named `<host>_t<runtime>_<UTC>.jpg` in a per-Pi directory — see
+[Frame file names](#frame-file-names).
 
 ## Further reading
 

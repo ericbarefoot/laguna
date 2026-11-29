@@ -15,13 +15,13 @@ log names them, so the image itself is usually recoverable from the card.
 
 import logging
 import threading
-from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from ..subsystem_logging import SubsystemLogging
 from .canon import CanonDslr, CaptureRecord, DslrError, Exposure
+from .naming import frame_stamp
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -338,7 +338,7 @@ class DslrCameraSubsystem(SubsystemLogging):
         """
         if runtime_s is None and self._clock is not None:
             runtime_s = self._clock.elapsed()
-        stamp = _stamp(runtime_s)
+        stamp = frame_stamp(runtime_s)
 
         if self._simulated:
             records = {}
@@ -410,15 +410,3 @@ class DslrCameraSubsystem(SubsystemLogging):
                 for name, cam in self.cameras.items()
             },
         }
-
-
-def _stamp(runtime_s: Optional[float]) -> str:
-    """Filename stamp: experiment runtime plus wall time to the millisecond.
-
-    Runtime ties the file to the event log; wall time keeps names unique
-    across runs and readable without the log.
-    """
-    wall = datetime.now().strftime("%Y%m%dT%H%M%S.%f")[:-3]
-    if runtime_s is None:
-        return wall
-    return f"t{runtime_s:09.1f}_{wall}"

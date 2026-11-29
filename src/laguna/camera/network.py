@@ -27,6 +27,7 @@ import paramiko
 
 from ..subsystem_logging import SubsystemLogging
 from .exposure import ExposureControls, ExposureSettings, compare_controls
+from .naming import frame_stamp, safe_name
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -111,6 +112,10 @@ class CaptureResult:
             half a frame duration plus TIMING_SLACK_MS from its target, early or
             late (the frame is kept; simultaneity is degraded).
         frame_duration_us: Frame duration the camera reported (locked captures).
+        runtime_s: Experiment runtime of the trigger (the schedule row's time), used in
+            the local file name; None if there is no experiment clock.
+        target_pc: Wall-clock time (PC clock) the shutter was scheduled for, used in the
+            local file name so every camera in one trigger agrees.
         timing_source: "sensor" if the times come from the sensor's own exposure
             timestamp, "call" if they come from when the capture call was made
             (which can be off by a frame period plus save time).
@@ -134,6 +139,8 @@ class CaptureResult:
     timing_warning: Optional[str] = None
     timing_source: Optional[str] = None
     frame_duration_us: Optional[float] = None
+    runtime_s: Optional[float] = None
+    target_pc: Optional[float] = None
 
 
 @dataclass
@@ -692,19 +699,25 @@ class CameraArray(SubsystemLogging):
                 logger.debug("clock sync  %s: FAILED (%s), assuming offset=0", hostname, exc)
         return offsets
 
-    def trigger_capture(self, lead_time: Optional[float] = None) -> List[CaptureResult]:
+    def trigger_capture(
+        self, lead_time: Optional[float] = None, runtime_s: Optional[float] = None
+    ) -> List[CaptureResult]:
         """Trigger simultaneous capture on all cameras.
 
         Args:
             lead_time: Seconds from now to the capture instant. Default:
                 DEFAULT_LEAD_TIME, or LOCKED_LEAD_TIME when exposure is
                 locked (the Pis need time to apply the fixed values first).
+            runtime_s: Experiment runtime of this trigger, put in the local file
+                names. Default: the attached clock's elapsed time, if any.
 
         Measures per-host clock offsets then adjusts each camera's target
         timestamp so they all fire at the same wall-clock moment.
         """
         if lead_time is None:
             lead_time = LOCKED_LEAD_TIME if self.exposure.locked else DEFAULT_LEAD_TIME
+        if runtime_s is None and self._clock is not None:
+            runtime_s = self._clock.elapsed()
 
         if self._simulated:
             # No real SSH/timing work — proves the schedule fires the
@@ -718,6 +731,7 @@ class CameraArray(SubsystemLogging):
                     target_time=pc_target, capture_time_mid=float("nan"),
                     capture_time_mid_pc=float("nan"), capture_duration_ms=float("nan"),
                     latency_ms=float("nan"), clock_offset_s=float("nan"),
+                    runtime_s=runtime_s, target_pc=pc_target,
                 )
                 for host in self.hosts
             ]
@@ -738,6 +752,8 @@ class CameraArray(SubsystemLogging):
             self._log(hostname, f"host target_time={host_target:.3f} (offset {offset:+.3f}s)")
             result = self._run_capture_on_host(hostname, host_target, timeout=lead_time + 30)
             result.clock_offset_s = offset
+            result.runtime_s = runtime_s
+            result.target_pc = pc_target
             if result.capture_time_mid is not None:
                 result.capture_time_mid_pc = result.capture_time_mid - offset
             results[idx] = result
@@ -753,6 +769,38 @@ class CameraArray(SubsystemLogging):
 
         return [r for r in results if r is not None]
 
+    @staticmethod
+    def frame_path(result: CaptureResult, output_dir: Path, simulated: bool = False) -> Path:
+        """Where a captured frame is stored on the PC.
+
+        One subdirectory per Pi, and the DSLR naming convention
+        (:func:`laguna.camera.naming.frame_stamp`)::
+
+            <output_dir>/<host>/<host>_t<runtime>_<UTC wall time>.jpg
+
+        The runtime is the trigger's (the schedule row's time) and the wall time
+        is the *scheduled* capture instant on the PC clock, so every Pi in one
+        trigger agrees to the millisecond and the name does not depend on the
+        Pi's own clock. The Pi-side name is not used: it is transient and
+        derived from the Pi's offset-corrected target.
+
+        Args:
+            result: A capture result (needs ``hostname``; ``runtime_s`` and
+                ``target_pc`` are used when set).
+            output_dir: Base directory for the Pi frames.
+            simulated: Mark the name ``_simulated`` for a rehearsal placeholder.
+
+        Returns:
+            The destination path; nothing is created.
+        """
+        host = safe_name(result.hostname)
+        suffix = Path(result.filename).suffix if result.filename else ""
+        if suffix.lower() not in (".jpg", ".jpeg", ".png", ".dng"):
+            suffix = ".jpg"
+        tag = "_simulated" if simulated else ""
+        name = f"{host}_{frame_stamp(result.runtime_s, result.target_pc)}{tag}{suffix.lower()}"
+        return Path(output_dir) / host / name
+
     def fetch_images(
         self,
         results: List[CaptureResult],
@@ -761,6 +809,9 @@ class CameraArray(SubsystemLogging):
         delete_remote: bool = True,
     ) -> Dict[str, Path]:
         """SFTP-download captured images from each Pi to output_dir on the PC.
+
+        Each frame goes to its own per-Pi subdirectory under ``output_dir``,
+        named by :meth:`frame_path`.
 
         Removes each remote file on the Pi once the local copy is non-empty
         and the same size as the Pi file (unless ``delete_remote=False``), so
@@ -781,7 +832,7 @@ class CameraArray(SubsystemLogging):
             for result in results:
                 if not result.success:
                     continue
-                local = output_dir / f"{result.hostname}_simulated.jpg"
+                local = self.frame_path(result, output_dir, simulated=True)
                 local_paths[result.hostname] = local
                 self.log_event("capture", host=result.hostname, file=str(local))
             return local_paths
@@ -789,17 +840,19 @@ class CameraArray(SubsystemLogging):
         for result in results:
             if not result.success or not result.filename:
                 continue
+            local = self.frame_path(result, output_dir)
             # Warnings describe the frame on the Pi, so they are logged before
             # (and independently of) the download: a failed fetch must not
             # also lose the record that the frame was wrongly exposed or late.
-            self._log_frame_warnings(result)
+            # They name the local path the frame will have (and the Pi path it
+            # still has until the download is verified).
+            self._log_frame_warnings(result, local)
             client = None
             sftp = None
             try:
                 client = self._connect(result.hostname)
                 sftp = client.open_sftp()
-                stem = Path(result.filename).name
-                local = output_dir / f"{result.hostname}_{stem}"
+                local.parent.mkdir(parents=True, exist_ok=True)
                 partial = local.with_name(local.name + ".part")
                 # get() only checks the bytes it wrote against the bytes it
                 # read, so a read that ends early passes. Ask the Pi instead.
@@ -845,18 +898,25 @@ class CameraArray(SubsystemLogging):
 
         return local_paths
 
-    def _log_frame_warnings(self, result: CaptureResult) -> None:
-        """Log exposure-mismatch / off-target-timing warnings for a captured frame."""
+    def _log_frame_warnings(self, result: CaptureResult, local: Path) -> None:
+        """Log exposure-mismatch / off-target-timing warnings for a captured frame.
+
+        Args:
+            result: The capture result.
+            local: Where the frame is (or will be) on the PC. It is logged as
+                ``file=`` so a warning matches its image directly; ``remote=``
+                is the Pi path, which is deleted once the download is verified.
+        """
         # Notes are space-separated key=value pairs, so no spaces in values.
         if result.exposure_warning:
             self.log_event(
                 "exposure_mismatch", level="WARNING", host=result.hostname,
-                file=result.filename, detail=result.exposure_warning.replace(" ", "_"),
+                file=str(local), remote=result.filename, detail=result.exposure_warning.replace(" ", "_"),
             )
         if result.timing_warning:
             self.log_event(
                 "capture_off_target", level="WARNING", host=result.hostname,
-                file=result.filename, detail=result.timing_warning.replace(" ", "_"),
+                file=str(local), remote=result.filename, detail=result.timing_warning.replace(" ", "_"),
             )
 
     @staticmethod

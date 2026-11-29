@@ -5,6 +5,7 @@ See laguna.simulation's module docstring.
 """
 
 import math
+import re
 from types import SimpleNamespace
 
 from laguna.camera.network import CameraArray, CaptureResult
@@ -46,7 +47,12 @@ class TestCameraArraySimulated:
         results = arr.trigger_capture()
         paths = arr.fetch_images(results, tmp_path)
 
-        assert paths["pi1.local"].name == "pi1.local_simulated.jpg"
+        # one subdirectory per Pi; DSLR naming with the trigger's runtime (5.0 s
+        # from the fake clock) and a UTC stamp; flagged as simulated
+        assert paths["pi1.local"].parent == tmp_path / "pi1.local"
+        assert re.fullmatch(
+            r"pi1\.local_t0000005\.0_\d{8}T\d{6}\.\d{3}Z_simulated\.jpg", paths["pi1.local"].name
+        ), paths["pi1.local"].name
         assert not paths["pi1.local"].exists()  # placeholder path, no real file
         assert event_log.rows == [(5.0, "pi_cameras", "capture", "ok",
                                     f"host=pi1.local file={paths['pi1.local']}")]
@@ -165,7 +171,9 @@ class TestCameraArrayFetchCleanup:
 
         assert paths == {}
         assert sftp.removed == []
-        assert [p.name for p in tmp_path.iterdir()] == ["pi1.local_capture_1.jpg.part"]
+        leftovers = [p for p in tmp_path.rglob("*") if p.is_file()]
+        assert [p.parent for p in leftovers] == [tmp_path / "pi1.local"]
+        assert leftovers[0].name.startswith("pi1.local_") and leftovers[0].name.endswith(".jpg.part")
 
     def test_fetch_images_keeps_the_capture_when_remote_removal_fails(self, tmp_path, monkeypatch):
         remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}

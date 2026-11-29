@@ -33,6 +33,18 @@ them into a dated release section when you cut a version.
   See `docs/subsystems/camera.md`.
 
 ### Changed
+- **Breaking: Pi frames get one subdirectory per Pi, and the DSLR file-name convention.** A frame is now
+  `<output_dir>/<host>/<host>_t<runtime>_<UTC wall time>.jpg`, e.g.
+  `pi_cameras/antares.laguna/antares.laguna_t0000012.5_20261129T062852.465Z.jpg`. It was a flat
+  `<host>_capture_<UTC>.jpg`. The runtime is the trigger's (the schedule row's time) and the UTC stamp is the
+  scheduled capture instant on the PC clock, so every Pi in one trigger carries the same stamp.
+  `CameraArray.trigger_capture()` takes `runtime_s=` (default: the attached clock) and sets `runtime_s` and
+  `target_pc` on each result; `CameraArray.frame_path()` gives the destination. `exposure_mismatch` and
+  `capture_off_target` rows now log `file=` as the local path and `remote=` as the Pi path. Anything that globbed
+  `pi_cameras/*.jpg` must look one level down (`pi_cameras/*/*.jpg`).
+- **Breaking: DSLR file names use UTC (with a trailing `Z`), not local time.** `Nakdong_t0000012.5_20261129T062852.465.cr2`
+  is now `Nakdong_t0000012.5_20261129T062852.465Z.cr2`. Local time was ambiguous across a DST change and
+  disagreed with the Pi logs. Both cameras use `laguna.camera.naming.frame_stamp`.
 - **The Pi camera agent's command line changed** to `camera_agent.py capture <target_time> [output_dir] [--controls JSON]`
   (or `calibrate`); the bare positional form is gone. `CameraArray` is the only caller and is updated.
 - **Pi frames for a run go under that run's `pi_cameras/` directory.** A configured `pi_cameras.output_dir` still wins, and a run with no run directory still writes `./captures/pi`. DSLR frames stay in `dslr_cameras/<camera>/` and Gocator scans stay in `gocator/`.

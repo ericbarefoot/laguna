@@ -17,6 +17,7 @@ Two layers, because the simulated backends deliberately write no files:
 
 import csv
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -55,6 +56,11 @@ def _event_rows(lab, subsystem, action):
             r for r in csv.DictReader(f)
             if r["subsystem"] == subsystem and r["event_type"] == action
         ]
+
+
+# <host>_t<runtime>_<UTC wall time>.jpg — the DSLR convention
+def _pi_name(host):
+    return re.compile(rf"{re.escape(host)}_t\d{{7}}\.\d_\d{{8}}T\d{{6}}\.\d{{3}}Z\.jpg")
 
 
 def _files_under(root):
@@ -102,9 +108,10 @@ def _fake_pi_wire(monkeypatch):
     monkeypatch.setattr(CameraArray, "_connect", lambda self, host: _FakeClient(removed))
     monkeypatch.setattr(
         CameraArray, "trigger_capture",
-        lambda self, lead_time=None: [
+        lambda self, lead_time=None, runtime_s=None: [
             CaptureResult(hostname=h, success=True, filename=f"/tmp/laguna_captures/capture_{h}.jpg",
-                          capture_time_mid=0.0, capture_time_mid_pc=0.0, latency_ms=0.0)
+                          capture_time_mid=0.0, capture_time_mid_pc=0.0, latency_ms=0.0,
+                          runtime_s=runtime_s, target_pc=1_795_933_732.465)
             for h in self.hosts
         ],
     )
@@ -129,7 +136,7 @@ class TestSimulatedRoutingIsReported:
 
         pi = _event_rows(lab, "pi_cameras", "capture")
         assert len(pi) == 1
-        assert Path(_note(pi[0], "file")).parent == lab.run.directory / "pi_cameras"
+        assert Path(_note(pi[0], "file")).parent == lab.run.directory / "pi_cameras" / "sirius.lab"
 
         dslr = _event_rows(lab, "dslr_cameras", "capture")
         assert len(dslr) == 1
@@ -149,7 +156,7 @@ class TestSimulatedRoutingIsReported:
                              "cameras": {"Hangang": {"output_dir": str(dslr_drive)}}},
         })
         _fire_scheduled_captures(lab)
-        assert Path(_note(_event_rows(lab, "pi_cameras", "capture")[0], "file")).parent == pi_drive
+        assert Path(_note(_event_rows(lab, "pi_cameras", "capture")[0], "file")).parent == pi_drive / "sirius.lab"
         assert Path(_note(_event_rows(lab, "dslr_cameras", "capture")[0], "file")).parent == dslr_drive
         assert not (lab.run.directory / "pi_cameras").exists()
         assert not (lab.run.directory / "dslr_cameras" / "Hangang").exists()
@@ -160,7 +167,7 @@ class TestSimulatedRoutingIsReported:
                         run_dir=False)
         _fire_scheduled_captures(lab)
         file = Path(_note(_event_rows(lab, "pi_cameras", "capture")[0], "file"))
-        assert file.parent == Path("./captures/pi")
+        assert file.parent == Path("./captures/pi/sirius.lab")
 
     def test_capture_reads_the_current_directory_not_the_one_at_setup(self, tmp_path):
         """The regression #97 names: a stale path read before the capture fires."""
@@ -168,7 +175,7 @@ class TestSimulatedRoutingIsReported:
         moved = tmp_path / "moved-after-setup"
         lab.pi_cameras.output_dir = moved
         _fire_scheduled_captures(lab)
-        assert Path(_note(_event_rows(lab, "pi_cameras", "capture")[0], "file")).parent == moved
+        assert Path(_note(_event_rows(lab, "pi_cameras", "capture")[0], "file")).parent == moved / "sirius.lab"
 
 
 def _note(row, key):
@@ -192,8 +199,13 @@ class TestPiFramesAreWrittenToTheRoutedDirectory:
         _fake_pi_wire(monkeypatch)
         lab = self._lab(tmp_path, {"pi_cameras": {"hosts": ["a.lab", "b.lab"], "trigger_at": [0]}})
         _fire_scheduled_captures(lab)
-        written = _files_under(lab.run.directory / "pi_cameras")
-        assert [p.name for p in written] == ["a.lab_capture_a.lab.jpg", "b.lab_capture_b.lab.jpg"]
+        root = lab.run.directory / "pi_cameras"
+        # one subdirectory per Pi, nothing loose at the top level
+        assert sorted(p.name for p in root.iterdir()) == ["a.lab", "b.lab"]
+        written = _files_under(root)
+        assert [p.parent.name for p in written] == ["a.lab", "b.lab"]
+        for p in written:
+            assert _pi_name(p.parent.name).fullmatch(p.name), p.name
         assert all(p.read_bytes() == _FakeSftp.PAYLOAD for p in written)
         assert not list((lab.run.directory / "pi_cameras").glob("*.part"))
 
@@ -203,7 +215,8 @@ class TestPiFramesAreWrittenToTheRoutedDirectory:
         lab = self._lab(tmp_path, {
             "pi_cameras": {"hosts": ["a.lab"], "trigger_at": [0], "output_dir": str(mine)}})
         _fire_scheduled_captures(lab)
-        assert [p.name for p in _files_under(mine)] == ["a.lab_capture_a.lab.jpg"]
+        (frame,) = _files_under(mine)
+        assert frame.parent == mine / "a.lab" and _pi_name("a.lab").fullmatch(frame.name)
         assert not (lab.run.directory / "pi_cameras").exists()
 
     def test_with_no_run_directory_frames_go_to_captures_pi(self, tmp_path, monkeypatch):
@@ -211,9 +224,9 @@ class TestPiFramesAreWrittenToTheRoutedDirectory:
         monkeypatch.chdir(tmp_path)
         lab = self._lab(tmp_path, {"pi_cameras": {"hosts": ["a.lab"], "trigger_at": [0]}}, run_dir=False)
         _fire_scheduled_captures(lab)
-        assert [p.name for p in _files_under(tmp_path / "captures" / "pi")] == [
-            "a.lab_capture_a.lab.jpg"
-        ]
+        (frame,) = _files_under(tmp_path / "captures" / "pi")
+        assert frame.parent == tmp_path / "captures" / "pi" / "a.lab"
+        assert _pi_name("a.lab").fullmatch(frame.name)
 
     def test_the_pi_copy_is_removed_only_after_the_local_file_exists(self, tmp_path, monkeypatch):
         removed = _fake_pi_wire(monkeypatch)

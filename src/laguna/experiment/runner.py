@@ -519,7 +519,9 @@ def setup_run(
         try:
             from laguna.camera.network import assess_spread
             logger.info("Pi cameras: triggering capture...")
-            results = lab.pi_cameras.trigger_capture()
+            # Runtime of this trigger (the schedule row's time) goes in the
+            # frame names, the same convention as the DSLR frames.
+            results = lab.pi_cameras.trigger_capture(runtime_s=lab.clock.elapsed())
             n_ok = sum(1 for r in results if r.success)
             times_mid = [r.capture_time_mid_pc for r in results
                          if r.success and r.capture_time_mid_pc is not None]
