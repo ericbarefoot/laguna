@@ -224,6 +224,14 @@ class FlumeLab:
         # during its pre-roll clears the event, so the event alone would let
         # that thread wait out a second lag and release the clock beside resume().
         self._spinup_gen = 0
+        # The thread whose spin-up is current (start()'s, or the latest
+        # resume()). Only it may re-send a verb after being abandoned: a late
+        # pause() from an older one would stop the pump a newer resume() had
+        # just restarted, and the run would collect data with no flow.
+        self._spinup_owner: Optional[threading.Thread] = None
+        # Held while re-sending and while taking ownership. Safety verbs never
+        # take it, so an estop cannot queue behind it.
+        self._spinup_resend_lock = threading.Lock()
         #: The CheckpointStore for the current experiment() block — mark
         #: completed events with ``lab.checkpoint.mark_complete(...)``.
         self.checkpoint: Optional[CheckpointStore] = None
@@ -538,6 +546,7 @@ class FlumeLab:
             daemon=True,
             name="scheduler-main",
         )
+        self._spinup_owner = thread
         thread.start()
         logger.info("Experiment started for %.0f seconds.", duration)
         logger.info("  lab.stop()          — pause")
@@ -605,17 +614,21 @@ class FlumeLab:
         the current state makes sure the pump is not left running under a
         rig that reports itself halted.
         """
-        state = self._safety_state
-        verb = {SafetyState.ESTOPPED: "estop", SafetyState.STOPPED: "stop"}.get(state, "pause")
-        logger.warning(
-            "Spin-up interrupted (rig is %s); re-sending %s() to %s. The clock stays "
-            "frozen at %.1fs.", state.name, verb, ", ".join(sorted(lagged)), self.clock.elapsed(),
-        )
-        self.event_log.log(
-            self.clock.elapsed(), "flume_lab", "spinup_aborted",
-            notes=f"rig {state.name} during spin-up of {', '.join(sorted(lagged))}; clock not started",
-        )
-        self._for_each_subsystem(verb, only=lagged)
+        with self._spinup_resend_lock:
+            if self._spinup_owner not in (None, threading.current_thread()):
+                logger.info("A newer resume() owns the spin-up; not re-sending any verb.")
+                return
+            state = self._safety_state
+            verb = {SafetyState.ESTOPPED: "estop", SafetyState.STOPPED: "stop"}.get(state, "pause")
+            logger.warning(
+                "Spin-up interrupted (rig is %s); re-sending %s() to %s. The clock stays "
+                "frozen at %.1fs.", state.name, verb, ", ".join(sorted(lagged)), self.clock.elapsed(),
+            )
+            self.event_log.log(
+                self.clock.elapsed(), "flume_lab", "spinup_aborted",
+                notes=f"rig {state.name} during spin-up of {', '.join(sorted(lagged))}; clock not started",
+            )
+            self._for_each_subsystem(verb, only=lagged)
 
     def _spin_up_halted(self) -> Optional[str]:
         """Reason a spin-up must stop, or None; also the gate for resume()'s pre-roll."""
@@ -903,7 +916,7 @@ class FlumeLab:
         logger.info("Resuming from pause...")
         lagged = self._lagged_subsystems()
         if lagged:
-            with self._state_lock:
+            with self._spinup_resend_lock, self._state_lock:
                 # Re-checked with the abort flag cleared under one lock hold:
                 # an estop landing between the checks above and here would
                 # otherwise have its signal wiped and the pump restarted.
@@ -911,6 +924,7 @@ class FlumeLab:
                     logger.error("Refusing to resume: the rig is %s.", self._safety_state.name)
                     return None
                 self._spinup_abort.clear()
+                self._spinup_owner = threading.current_thread()
             # The lagged subsystems are running from here on while the rig reports
             # PAUSED. Ctrl-C (KeyboardInterrupt) or any other BaseException must not
             # leave it that way, so quiesce them again before it propagates.

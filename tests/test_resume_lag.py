@@ -682,3 +682,28 @@ class TestLagWithAutoEnd:
 
         assert lab.safety_state is SafetyState.STOPPED
         assert pump.verbs()[-1] == "stop"
+
+
+class TestLateResendFromAnAbandonedStart:
+    """start()'s thread re-sends pause() late; it must not undo a newer resume()."""
+
+    def test_resume_right_after_a_pause_during_the_start_lag(self):
+        class SlowResend(Probe):
+            def pause(self):
+                if threading.current_thread().name == "scheduler-main":
+                    time.sleep(0.2)
+                super().pause()
+
+        lab = FlumeLab()
+        pump = SlowResend(lab, "flow", 0.5)
+        lab.add(pump)
+        first = lab.start(30.0)
+        time.sleep(0.1)
+        lab.pause()
+        second = lab.resume()
+        first.join(5)
+
+        assert lab.safety_state is SafetyState.RUNNING
+        assert pump.verbs()[-1] == "resume"
+        lab.end_run()
+        second.join(5)
