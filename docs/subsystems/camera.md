@@ -194,7 +194,7 @@ values with AE/AWB **off**.
   by then, the frame is taken anyway and flagged `exposure_mismatch`. Because
   camera start-up needs room, locked modes default to a **10 s lead time**
   (5 s in `auto`); an explicit `lead_time` still wins. A locked frame captured
-  more than 100 ms after its target is kept but logs `capture_late`.
+  more than 100 ms after its target is kept but logs `capture_off_target`.
 - **Timing is the sensor's, not the call's.** In a locked capture the times come
   from libcamera's `SensorTimestamp` (when the first row began exposing,
   converted to wall time): `capture_time_start` is that instant,
@@ -202,11 +202,27 @@ values with AE/AWB **off**.
   minus target. If the timestamp is missing or maps outside the capture window,
   the agent falls back to the time of the capture call and reports
   `timing_source: call` — that fallback can be off by a frame period plus save
-  time. The cameras free-run, so which frame is returned is set by each Pi's
-  frame phase: expect `latency_ms` to scatter within about one frame duration
-  of the target (negative values are normal) and the cross-camera spread to be
-  of that order (~70 ms at a 66 ms frame), not a few milliseconds. Real
-  simultaneity tighter than a frame period needs hardware frame sync.
+  time.
+- **The shutter is aimed with `flush`.** The cameras free-run, and a plain
+  `capture_request()` returns whichever frame completes next, which may have
+  started exposing a frame or more before the call. The agent instead asks
+  picamera2 for the first frame that starts exposing after *target − half a
+  frame duration* (`capture_request(flush=...)`), starting its wait at that
+  instant. The frame start therefore lands within about half a frame of the
+  target (±33 ms at a 66 ms frame), and the cross-camera spread is bounded by
+  one frame duration. Anything tighter needs hardware frame sync. A
+  picamera2 without `flush` still captures but logs a warning and reports
+  `frame_flushed: false`.
+- **Off-target frames are flagged.** A locked frame whose exposure started more
+  than half a frame duration plus 50 ms from the target — early *or* late — is
+  kept and logs `capture_off_target` (the 50 ms slack covers clock-offset
+  measurement error).
+- **Clock offsets are measured over a persistent connection.** Each Pi runs one
+  Python loop that answers a line per request, and the offset comes from the
+  sample with the shortest round trip. The earlier one-shot method read the
+  Pi's clock only after interpreter start-up, which biased every offset by tens
+  of milliseconds, differently per Pi (chrony showed both within 1 ms of the PC
+  while the coordinator reported 52-68 ms).
 - `FrameDurationLimits` is set to cover the requested exposure, since libcamera
   clamps exposure to the frame duration. A sensor that still cannot reach it
   (e.g. a long exposure on a camera that tops out lower) shows up as

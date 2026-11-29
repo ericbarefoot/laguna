@@ -531,7 +531,7 @@ def setup_run(
                 elif r.exposure_warning:
                     logger.warning("  %s exposure mismatch: %s", r.hostname, r.exposure_warning)
                 if r.success and r.timing_warning:
-                    logger.warning("  %s late: %s", r.hostname, r.timing_warning)
+                    logger.warning("  %s off target: %s", r.hostname, r.timing_warning)
             fetched = lab.pi_cameras.fetch_images(results, lab.pi_cameras.output_dir)
             for host, path in fetched.items():
                 logger.info("  %s -> %s", host, Path(path).name)

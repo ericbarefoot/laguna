@@ -21,8 +21,10 @@ them into a dated release section when you cut a version.
   starting, and an agent without `picamera2` fails the capture instead of taking an auto-exposed frame.
   Each capture's reported exposure time, gain and colour gains are recorded in the event log, with an
   `exposure_mismatch` warning if a frame differs from what was commanded; `exposure_settings` is logged at run start.
-  A locked capture that fires more than 100 ms late logs `capture_late`, and locked modes default to a 10 s lead
-  time. A calibration with an unconverged camera is not saved without `--allow-unconverged`, and `--overwrite` keeps
+  A locked capture whose exposure starts more than half a frame duration plus 50 ms from its target, early or late,
+  logs `capture_off_target`, and locked modes default to a 10 s lead time. The agent asks picamera2 for the first frame
+  that starts exposing after target minus half a frame (`capture_request(flush=...)`) so the frame start lands near the
+  target instead of anywhere in the preceding frames. A calibration with an unconverged camera is not saved without `--allow-unconverged`, and `--overwrite` keeps
   the old file as `<name>.<utc>.bak`.
   Locked captures take their times from the sensor's exposure timestamp (`timing_source: sensor`) rather than the
   time of the capture call, which could be hundreds of ms off. `calibrate` reports `AT AE LIMIT` when AE converged only
@@ -46,6 +48,11 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **Pi clock offsets were biased by tens of milliseconds.** `CameraArray` read each Pi's clock with a fresh
+  `python3 -c` per sample, i.e. after interpreter start-up, while assuming the reading sat mid-round-trip, so every
+  target time was shifted differently per Pi (offsets of 52-68 ms against a chrony-confirmed < 1 ms). It now measures
+  over one persistent connection and uses the shortest round trip. This affects `check_clock_sync()` and the offsets
+  applied before every `trigger_capture()`, in every exposure mode.
 - **Pi captures are removed from the Pi once fetched.** `CameraArray.fetch_images()` deletes the remote file once the
   copy on the PC matches its size, so `/tmp` on the Pi does not fill up in a long run. Pass `delete_remote=False` to
   keep it. A failed, empty or short download is not logged as a capture, and the Pi copy is kept.

@@ -364,7 +364,33 @@ class TestCameraArrayExposure:
         arr = _array(MANUAL)
         monkeypatch.setattr(arr, "_exec_agent", lambda *a: (_agent_ok(latency_ms=900.0), None))
         r = arr._run_capture_on_host("pi1.local", 1.0)
-        assert r.success and "900" in r.timing_warning
+        assert r.success and "900" in r.timing_warning and "late" in r.timing_warning
+
+    def test_early_locked_capture_is_flagged_too(self, monkeypatch):
+        arr = _array(MANUAL)
+        monkeypatch.setattr(arr, "_exec_agent", lambda *a: (_agent_ok(latency_ms=-120.0), None))
+        r = arr._run_capture_on_host("pi1.local", 1.0)
+        assert r.success and "early" in r.timing_warning
+
+    def test_timing_window_is_half_a_frame_plus_slack(self, monkeypatch):
+        """A 66.7 ms frame allows about +/-83 ms; the retest's -89 ms is outside it."""
+        arr = _array(MANUAL)
+        for latency, flagged in ((-60.0, False), (80.0, False), (-89.0, True), (90.0, True)):
+            monkeypatch.setattr(
+                arr, "_exec_agent",
+                lambda *a, latency=latency: (
+                    _agent_ok(latency_ms=latency, frame_duration_us=66667.0), None),
+            )  # fmt: skip
+            r = arr._run_capture_on_host("pi1.local", 1.0)
+            assert (r.timing_warning is not None) is flagged, latency
+
+    def test_longer_frames_get_a_proportionally_wider_window(self, monkeypatch):
+        arr = _array(MANUAL)
+        monkeypatch.setattr(
+            arr, "_exec_agent",
+            lambda *a: (_agent_ok(latency_ms=900.0, frame_duration_us=2_100_000.0), None),
+        )  # fmt: skip
+        assert arr._run_capture_on_host("pi1.local", 1.0).timing_warning is None
 
     def test_on_time_locked_capture_has_no_timing_warning(self, monkeypatch):
         arr = _array(MANUAL)
@@ -432,7 +458,7 @@ class TestCameraArrayExposure:
             exposure_warning="exposure_time_us 30000 != 8000", timing_warning="captured 900 ms late",
         )  # fmt: skip
         assert arr.fetch_images([res], tmp_path) == {}
-        assert [row[1] for row in log.rows] == ["exposure_mismatch", "capture_late"]
+        assert [row[1] for row in log.rows] == ["exposure_mismatch", "capture_off_target"]
         assert "file=/tmp/c.jpg" in log.rows[0][3]
 
     def test_capture_rows_always_carry_the_exposure_mode(self, monkeypatch, tmp_path):
@@ -582,6 +608,89 @@ class TestCameraArrayExposure:
 
 
 # --------------------------------------------------------------------------- #
+# Clock offset measurement
+# --------------------------------------------------------------------------- #
+
+
+class _ClockProbe:
+    """A fake Pi running the persistent clock loop.
+
+    ``delays`` holds, per request, how long the Pi takes to answer; the Pi's
+    clock is read when it answers, like the real loop. The first request pays
+    interpreter start-up.
+    """
+
+    def __init__(self, skew_s, delays):
+        self.skew_s = skew_s
+        self.delays = list(delays)
+        self.closed = False
+        self.channel = SimpleNamespace(settimeout=lambda t: None)
+
+    # paramiko-style (stdin, stdout, stderr) triple
+    def exec_command(self, cmd):
+        assert "sys.stdin" in cmd  # the persistent loop, not a per-sample python start
+        return self, self, None
+
+    def write(self, text):
+        pass
+
+    def flush(self):
+        pass
+
+    def readline(self):
+        time.sleep(self.delays.pop(0))
+        return f"{time.time() + self.skew_s!r}\n"
+
+    def close(self):
+        self.closed = True
+
+
+class TestClockOffset:
+    def test_offset_uses_the_fastest_round_trip_and_ignores_startup(self, monkeypatch):
+        arr = _array()
+        # start-up (0.3 s) then slow, slow, fast, ... samples
+        probe = _ClockProbe(skew_s=0.5, delays=[0.3, 0.08, 0.08] + [0.0] * 6)
+        monkeypatch.setattr(arr, "_connect", lambda h: probe)
+        offset, rtt = arr._measure_clock_offset("pi1.local")
+        assert offset == pytest.approx(0.5, abs=0.01)
+        assert rtt < 0.02 and probe.closed
+
+    def test_the_old_one_shot_method_would_have_been_biased(self):
+        """Documents the bug: a clock read after a slow start looks offset by ~start-up/2."""
+        startup = 0.12
+        t_before = time.time()
+        time.sleep(startup)
+        remote_time = time.time()  # true skew is zero
+        rtt = time.time() - t_before
+        assert remote_time - (t_before + rtt / 2) > 0.05
+
+    def test_check_clock_sync_and_measure_offsets_share_the_probe(self, monkeypatch):
+        arr = _array(hosts=("a.local", "b.local"))
+        skews = {"a.local": 0.25, "b.local": -0.1}
+        monkeypatch.setattr(
+            arr, "_connect", lambda h: _ClockProbe(skews[h], [0.0] * 9)
+        )
+        for fn in (arr.check_clock_sync, arr._measure_offsets):
+            got = fn()
+            assert got["a.local"] == pytest.approx(0.25, abs=0.01)
+            assert got["b.local"] == pytest.approx(-0.1, abs=0.01)
+
+    def test_failure_is_nan_not_an_exception(self, monkeypatch):
+        arr = _array()
+        monkeypatch.setattr(arr, "_connect", lambda h: (_ for _ in ()).throw(OSError("down")))
+        assert math.isnan(arr.check_clock_sync()["pi1.local"])
+        assert math.isnan(arr._measure_offsets()["pi1.local"])
+
+    def test_probe_that_closes_without_replying_is_a_failure(self, monkeypatch):
+        arr = _array()
+        probe = _ClockProbe(0.0, [0.0] * 9)
+        probe.readline = lambda: ""
+        monkeypatch.setattr(arr, "_connect", lambda h: probe)
+        assert math.isnan(arr._measure_offsets()["pi1.local"])
+        assert probe.closed
+
+
+# --------------------------------------------------------------------------- #
 # Pi agent, against a fake picamera2
 # --------------------------------------------------------------------------- #
 
@@ -593,6 +702,7 @@ class _FakePicamera2:
         self.calls = []
         self.controls = {}
         self.closed = False
+        self.flush_args = []
         self.metadata = {"ExposureTime": 8000, "AnalogueGain": 2.0, "ColourGains": (1.9, 1.6)}
         _FakePicamera2.instances.append(self)
 
@@ -619,7 +729,8 @@ class _FakePicamera2:
         self.calls.append("capture_metadata")
         return dict(self.metadata)
 
-    def capture_request(self):
+    def capture_request(self, flush=None):
+        self.flush_args.append(flush)
         outer = self
 
         class _Req:
@@ -723,7 +834,7 @@ class TestAgentLocked:
         assert "error" in out and not _FakePicamera2.instances
 
     def test_camera_closed_even_if_capture_fails(self, agent, tmp_path, monkeypatch):
-        def boom(self):
+        def boom(self, flush=None):
             raise RuntimeError("camera busy")
 
         monkeypatch.setattr(_FakePicamera2, "capture_request", boom)
@@ -758,8 +869,8 @@ def _stamp_frames(monkeypatch, offset_s):
     """Make the fake camera's saved frame carry a SensorTimestamp ``offset_s`` from now."""
     orig = _FakePicamera2.capture_request
 
-    def request(self):
-        req = orig(self)
+    def request(self, flush=None):
+        req = orig(self, flush=flush)
         real = req.get_metadata
 
         def md():
@@ -796,6 +907,49 @@ class TestAgentSensorTiming:
     def test_missing_sensor_timestamp_falls_back_to_the_call(self, agent, tmp_path):
         out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
         assert out["timing_source"] == "call"  # the fake reports no SensorTimestamp
+
+
+class TestAgentFlush:
+    def test_requests_only_frames_starting_after_half_a_frame_before_target(
+        self, agent, tmp_path, monkeypatch
+    ):
+        orig = _FakePicamera2.__init__
+
+        def init(self):
+            orig(self)
+            self.metadata["FrameDuration"] = 66667
+
+        monkeypatch.setattr(_FakePicamera2, "__init__", init)
+        target = agent.time.time() + 30
+        agent.capture_at_time(target, str(tmp_path), CONTROLS)
+        (flush_ns,) = _FakePicamera2.instances[0].flush_args
+        # converted back to wall time: target minus half of the 66.7 ms frame
+        wall = agent.time.time() + (flush_ns - agent.time.monotonic_ns()) / 1e9
+        assert wall == pytest.approx(target - 0.0333, abs=0.05)
+
+    def test_waits_until_the_flush_instant_not_the_target(self, agent, tmp_path, monkeypatch):
+        """If it waited until the target, the qualifying frame might already be done."""
+        slept_to = []
+        monkeypatch.setattr(agent, "_wait_until", lambda t: slept_to.append(t))
+        target = agent.time.time() + 30
+        agent.capture_at_time(target, str(tmp_path), CONTROLS)
+        assert slept_to == [pytest.approx(target - 0.004)]  # 8 ms exposure -> half is 4 ms
+
+    def test_old_picamera2_without_flush_still_captures_and_says_so(
+        self, agent, tmp_path, monkeypatch
+    ):
+        orig = _FakePicamera2.capture_request
+
+        def no_flush(self):
+            return orig(self)
+
+        monkeypatch.setattr(_FakePicamera2, "capture_request", no_flush)
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+        assert "error" not in out and out["frame_flushed"] is False
+
+    def test_reports_that_the_frame_was_flushed(self, agent, tmp_path):
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+        assert out["frame_flushed"] is True and out["frame_duration_us"] is None
 
 
 class TestAgentCalibrate:

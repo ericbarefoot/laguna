@@ -65,9 +65,19 @@ DEFAULT_LEAD_TIME = 5.0
 #: fixed values take effect before the target; 5 s is not reliably enough.
 LOCKED_LEAD_TIME = 10.0
 
-#: A locked capture later than this after its target is flagged: cameras that
-#: are each late by a different amount are no longer simultaneous.
-LATE_CAPTURE_MS = 100.0
+#: A locked capture's exposure start may differ from the target by half a frame
+#: duration (the agent asks for the first frame starting after target minus half
+#: a frame) plus this slack, which covers clock-offset measurement error. Beyond
+#: that the frame is flagged: cameras that are each off by a different amount
+#: are no longer simultaneous.
+TIMING_SLACK_MS = 50.0
+
+#: Samples per host when measuring a Pi's clock offset; the lowest round trip wins.
+CLOCK_SAMPLES = 8
+
+# Persistent remote loop: one reply per input line, so interpreter start-up is
+# paid once, before the first sample, instead of inside every measurement.
+REMOTE_CLOCK_CMD = 'python3 -u -c "import sys,time; [print(time.time(), flush=True) for _ in sys.stdin]"'
 
 
 @dataclass
@@ -92,8 +102,10 @@ class CaptureResult:
         colour_gains: ``[red, blue]`` white-balance gains reported for the frame.
         exposure_warning: Set when a locked capture's reported values differ from
             what was commanded; the frame is kept but should not be trusted.
-        timing_warning: Set when a locked capture fired later than LATE_CAPTURE_MS
-            after its target (the frame is kept; simultaneity is degraded).
+        timing_warning: Set when a locked capture's exposure started more than
+            half a frame duration plus TIMING_SLACK_MS from its target, early or
+            late (the frame is kept; simultaneity is degraded).
+        frame_duration_us: Frame duration the camera reported (locked captures).
         timing_source: "sensor" if the times come from the sensor's own exposure
             timestamp, "call" if they come from when the capture call was made
             (which can be off by a frame period plus save time).
@@ -116,6 +128,7 @@ class CaptureResult:
     exposure_warning: Optional[str] = None
     timing_warning: Optional[str] = None
     timing_source: Optional[str] = None
+    frame_duration_us: Optional[float] = None
 
 
 @dataclass
@@ -358,6 +371,7 @@ class CameraArray(SubsystemLogging):
             capture_duration_ms=data.get("capture_duration_ms"),
             latency_ms=data.get("latency_ms"),
             timing_source=data.get("timing_source"),
+            frame_duration_us=data.get("frame_duration_us"),
             exposure_mode=data.get("exposure_mode"),
             exposure_time_us=data.get("exposure_time_us"),
             analogue_gain=data.get("analogue_gain"),
@@ -372,13 +386,30 @@ class CameraArray(SubsystemLogging):
                 result.exposure_warning = compare_controls(
                     controls, result.exposure_time_us, result.analogue_gain, result.colour_gains
                 )
-            # A late frame is still data, so it is kept and flagged rather than failed.
-            if result.latency_ms is not None and result.latency_ms > LATE_CAPTURE_MS:
-                result.timing_warning = (
-                    f"captured {result.latency_ms:.0f} ms after target "
-                    f"(limit {LATE_CAPTURE_MS:.0f} ms) — lead time too short for this camera?"
-                )
+            # An off-target frame is still data, so it is kept and flagged.
+            result.timing_warning = self._timing_warning(result)
         return result
+
+    @staticmethod
+    def _timing_warning(result: CaptureResult) -> Optional[str]:
+        """Describe a locked capture whose exposure start is off its target.
+
+        The allowed window is half a frame duration (the agent targets the
+        first frame starting after target minus half a frame) plus
+        TIMING_SLACK_MS. Frames that started early are flagged as well as late
+        ones: an early frame is just as far from simultaneous.
+        """
+        if result.latency_ms is None:
+            return None
+        frame_ms = (result.frame_duration_us or result.exposure_time_us or 0) / 1000
+        limit = frame_ms / 2 + TIMING_SLACK_MS
+        if abs(result.latency_ms) <= limit:
+            return None
+        way = "late" if result.latency_ms > 0 else "early"
+        return (
+            f"captured {abs(result.latency_ms):.0f} ms {way} "
+            f"(limit {limit:.0f} ms) — check clock sync and lead time"
+        )
 
     def calibrate(self, warmup_s: Optional[float] = None) -> Dict[str, CalibrationResult]:
         """Let AE/AWB converge on every Pi and read back the values they chose.
@@ -576,38 +607,72 @@ class CameraArray(SubsystemLogging):
                 results[hostname] = False
         return results
 
+    def _measure_clock_offset(
+        self, hostname: str, samples: int = CLOCK_SAMPLES
+    ) -> "tuple[float, float]":
+        """Measure one Pi's clock offset NTP-style over a persistent connection.
+
+        Starting ``python3 -c 'print(time.time())'`` per sample reads the Pi's
+        clock only after interpreter start-up (tens of ms on a Pi), which breaks
+        the assumption that the reading sits at the middle of the round trip
+        and biases the offset by roughly that start-up time. Here one remote
+        loop answers a line per request, so the clock is read at the moment
+        the request arrives, and the sample with the shortest round trip (least
+        queueing) is used. The first reply, which includes interpreter
+        start-up, is discarded.
+
+        Args:
+            hostname: Pi to measure.
+            samples: Number of timed requests after the warm-up one.
+
+        Returns:
+            ``(offset_s, rtt_s)``: Pi time minus PC time, and the round trip of
+            the sample it came from.
+
+        Raises:
+            Exception: Any SSH / parse failure; callers treat it as unmeasured.
+        """
+        client = self._connect(hostname)
+        try:
+            stdin, stdout, _ = client.exec_command(REMOTE_CLOCK_CMD)
+            stdout.channel.settimeout(10)
+            best: "Optional[tuple[float, float]]" = None
+            for i in range(samples + 1):
+                t0 = time.time()
+                stdin.write("\n")
+                stdin.flush()
+                line = stdout.readline()
+                t1 = time.time()
+                if not line:
+                    raise OSError("clock probe closed without replying")
+                if i == 0:
+                    continue
+                rtt = t1 - t0
+                offset = float(line) - (t0 + rtt / 2)
+                if best is None or rtt < best[0]:
+                    best = (rtt, offset)
+            if best is None:
+                raise OSError("no clock samples taken")
+            return best[1], best[0]
+        finally:
+            client.close()
+
     def check_clock_sync(self) -> Dict[str, float]:
         """Return clock offset (Pi time − PC time) in seconds for each host."""
         offsets: Dict[str, float] = {}
         for hostname in self.hosts:
             try:
-                client = self._connect(hostname)
-                t_before = time.time()
-                _, stdout, _ = client.exec_command("python3 -c 'import time; print(time.time())'")
-                remote_time = float(stdout.read().decode().strip())
-                t_after = time.time()
-                client.close()
-                rtt = t_after - t_before
-                offsets[hostname] = remote_time - (t_before + rtt / 2)
+                offsets[hostname], _ = self._measure_clock_offset(hostname)
             except Exception:
                 offsets[hostname] = float("nan")
         return offsets
 
     def _measure_offsets(self) -> Dict[str, float]:
-        """Measure and print clock offset for each host (used before trigger_capture)."""
+        """Measure clock offset for each host (used before trigger_capture)."""
         offsets: Dict[str, float] = {}
         for hostname in self.hosts:
             try:
-                client = self._connect(hostname)
-                t_before = time.time()
-                _, stdout, _ = client.exec_command(
-                    "python3 -c 'import time; print(time.time())'"
-                )
-                remote_time = float(stdout.read().decode().strip())
-                t_after = time.time()
-                client.close()
-                rtt = t_after - t_before
-                offset = remote_time - (t_before + rtt / 2)
+                offset, rtt = self._measure_clock_offset(hostname)
                 offsets[hostname] = offset
                 logger.debug("clock sync  %s: offset=%+.3fs  RTT=%dms",
                              hostname, offset, rtt * 1000)
@@ -770,7 +835,7 @@ class CameraArray(SubsystemLogging):
         return local_paths
 
     def _log_frame_warnings(self, result: CaptureResult) -> None:
-        """Log exposure-mismatch / late-capture warnings for a captured frame."""
+        """Log exposure-mismatch / off-target-timing warnings for a captured frame."""
         # Notes are space-separated key=value pairs, so no spaces in values.
         if result.exposure_warning:
             self.log_event(
@@ -779,7 +844,7 @@ class CameraArray(SubsystemLogging):
             )
         if result.timing_warning:
             self.log_event(
-                "capture_late", level="WARNING", host=result.hostname,
+                "capture_off_target", level="WARNING", host=result.hostname,
                 file=result.filename, detail=result.timing_warning.replace(" ", "_"),
             )
 

@@ -26,6 +26,7 @@ schedule.
 
 import argparse
 import importlib
+import inspect
 import json
 import statistics
 import sys
@@ -204,6 +205,36 @@ def _ae_limits(med: dict, frame_durations: list, gain_max: "float | None") -> li
     return out
 
 
+def _request_after(cam, flush_wall_time: float):
+    """Capture a request whose frame began exposing after ``flush_wall_time``.
+
+    A plain ``capture_request()`` returns whichever frame completes next, and
+    that frame can have started exposing a frame or more before the call, so
+    the shutter fires "early" by an amount that differs per Pi. With
+    ``flush=<timestamp>`` picamera2 discards frames that started before it.
+    The timestamp is compared with ``SensorTimestamp`` on the monotonic clock,
+    which differs from CLOCK_BOOTTIME only by time spent suspended; a Pi
+    running a capture agent does not suspend.
+
+    Args:
+        cam: The started ``Picamera2``.
+        flush_wall_time: Wall-clock time (s) before which frames are discarded.
+
+    Returns:
+        ``(request, flushed)`` — ``flushed`` is False if this picamera2 has no
+        ``flush`` argument, in which case the next frame is returned as before.
+    """
+    try:
+        has_flush = "flush" in inspect.signature(cam.capture_request).parameters
+    except (TypeError, ValueError):
+        has_flush = False
+    if not has_flush:
+        _log("WARNING: this picamera2 has no capture_request(flush=...); frame may start early")
+        return cam.capture_request(), False
+    mono_ns = time.monotonic_ns() + int((flush_wall_time - time.time()) * 1e9)
+    return cam.capture_request(flush=mono_ns), True
+
+
 def _wait_until(target_time: float) -> None:
     """Sleep until the wall-clock time ``target_time``."""
     wait = target_time - time.time()
@@ -264,11 +295,19 @@ def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict
                 _log(f"WARNING: target reached after {frames} frames before controls settled")
                 break
         _log(f"Controls settled after {frames} frames (T{target_time - time.time():+.3f}s)")
-        _wait_until(target_time)
+
+        # Ask for the first frame that starts exposing after (target - half a
+        # frame), so the frame start lands within half a frame period of the
+        # target instead of anywhere in the preceding frames. Start waiting at
+        # that instant, not at the target, or the frame that qualifies could
+        # already have finished.
+        frame_us = metadata.get("FrameDuration") or fixed["exposure_time_us"]
+        flush_wall = target_time - frame_us / 2e6
+        _wait_until(flush_wall)
 
         filename = str(out / f"capture_{_timestamp_name(target_time)}.jpg")
         t_before = time.time()
-        request = cam.capture_request()
+        request, flushed = _request_after(cam, flush_wall)
         try:
             request.save("main", filename)
             metadata = request.get_metadata()
@@ -280,7 +319,7 @@ def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict
             cam.stop()
         finally:
             cam.close()
-    _log(f"capture done in {(t_after - t_before) * 1000:.0f}ms")
+    _log(f"capture done in {(t_after - t_before) * 1000:.0f}ms (frame flush: {flushed})")
 
     values = _frame_values(metadata)
     sensor_start = _sensor_wall_time(metadata, t_before, t_after)
@@ -305,6 +344,7 @@ def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict
         "capture_duration_ms": (t_after - t_before) * 1000,
         "latency_ms": (t_start - target_time) * 1000,
         "timing_source": timing_source,
+        "frame_flushed": flushed,
         "exposure_mode": "locked",
         **values,
     }
