@@ -416,9 +416,19 @@ class CameraArray(SubsystemLogging):
         return [r for r in results if r is not None]
 
     def fetch_images(
-        self, results: List[CaptureResult], output_dir: Path
+        self,
+        results: List[CaptureResult],
+        output_dir: Path,
+        *,
+        delete_remote: bool = True,
     ) -> Dict[str, Path]:
-        """SFTP-download captured images from each Pi to output_dir on the PC."""
+        """SFTP-download captured images from each Pi to output_dir on the PC.
+
+        Removes each remote file on the Pi after a non-empty copy has been
+        downloaded (unless ``delete_remote=False``) so the Pi's ``/tmp`` does
+        not fill up during long runs. A failed or empty download is not
+        reported as a capture, and the Pi file is left in place.
+        """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         local_paths: Dict[str, Path] = {}
@@ -439,18 +449,39 @@ class CameraArray(SubsystemLogging):
         for result in results:
             if not result.success or not result.filename:
                 continue
+            client = None
+            sftp = None
             try:
                 client = self._connect(result.hostname)
                 sftp = client.open_sftp()
                 stem = Path(result.filename).name
                 local = output_dir / f"{result.hostname}_{stem}"
                 sftp.get(result.filename, str(local))
-                sftp.close()
-                client.close()
+                if not local.is_file() or local.stat().st_size == 0:
+                    raise OSError(f"empty download of {result.filename}; Pi copy kept")
                 local_paths[result.hostname] = local
                 self.log_event("capture", host=result.hostname, file=str(local))
+                if delete_remote:
+                    try:
+                        sftp.remove(result.filename)
+                    except Exception as exc:
+                        logger.warning(
+                            "[%s] Fetched %s, but could not remove remote file %s: %s",
+                            result.hostname, local.name, result.filename, exc,
+                        )
             except Exception as exc:
                 print(f"  [warn] Could not fetch image from {result.hostname}: {exc}")
+            finally:
+                if sftp is not None:
+                    try:
+                        sftp.close()
+                    except Exception:
+                        pass
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
 
         failed = [r.hostname for r in results if not r.success]
         if failed:
