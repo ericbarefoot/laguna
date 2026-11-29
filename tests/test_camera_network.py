@@ -5,8 +5,9 @@ See laguna.simulation's module docstring.
 """
 
 import math
+from types import SimpleNamespace
 
-from laguna.camera.network import CameraArray
+from laguna.camera.network import CameraArray, CaptureResult
 
 
 class _FakeEventLog:
@@ -60,3 +61,139 @@ class TestCameraArraySimulated:
         monkeypatch.setattr(arr, "_connect", _fail_if_called)
         results = arr.trigger_capture()
         arr.fetch_images(results, "/tmp")  # must not raise
+
+
+class _FakeSftp:
+    def __init__(self, remote_files):
+        self.remote_files = remote_files
+        self.removed = []
+        self.closed = False
+
+    def get(self, remote_path, local_path):
+        with open(local_path, "wb") as f:
+            f.write(self.remote_files[remote_path])
+
+    def stat(self, remote_path):
+        return SimpleNamespace(st_size=len(self.remote_files[remote_path]))
+
+    def remove(self, remote_path):
+        if remote_path not in self.remote_files:
+            raise FileNotFoundError(remote_path)
+        del self.remote_files[remote_path]
+        self.removed.append(remote_path)
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeSshClient:
+    def __init__(self, sftp):
+        self.sftp = sftp
+        self.closed = False
+
+    def open_sftp(self):
+        return self.sftp
+
+    def close(self):
+        self.closed = True
+
+
+class TestCameraArrayFetchCleanup:
+    def test_fetch_images_deletes_remote_after_download(self, tmp_path, monkeypatch):
+        remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}
+        sftp = _FakeSftp(remote)
+        client = _FakeSshClient(sftp)
+        arr = CameraArray(hosts=["pi1.local"])
+        monkeypatch.setattr(arr, "_connect", lambda host: client)
+
+        results = [CaptureResult(hostname="pi1.local", success=True, filename="/tmp/laguna_captures/capture_1.jpg")]
+        paths = arr.fetch_images(results, tmp_path)
+
+        assert paths["pi1.local"].read_bytes() == b"jpeg-bytes"
+        assert sftp.removed == ["/tmp/laguna_captures/capture_1.jpg"]
+        assert remote == {}
+        assert sftp.closed and client.closed
+
+    def test_fetch_images_keeps_remote_when_download_fails(self, tmp_path, monkeypatch):
+        remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}
+        sftp = _FakeSftp(remote)
+
+        def _failing_get(remote_path, local_path):
+            raise OSError("network drop")
+
+        sftp.get = _failing_get
+        client = _FakeSshClient(sftp)
+        arr = CameraArray(hosts=["pi1.local"])
+        monkeypatch.setattr(arr, "_connect", lambda host: client)
+
+        results = [CaptureResult(hostname="pi1.local", success=True, filename="/tmp/laguna_captures/capture_1.jpg")]
+        paths = arr.fetch_images(results, tmp_path)
+
+        assert paths == {}
+        assert "/tmp/laguna_captures/capture_1.jpg" in remote
+        assert sftp.removed == []
+        assert sftp.closed and client.closed
+
+    def test_fetch_images_rejects_empty_download(self, tmp_path, monkeypatch):
+        remote = {"/tmp/laguna_captures/capture_1.jpg": b""}
+        sftp = _FakeSftp(remote)
+        client = _FakeSshClient(sftp)
+        arr = CameraArray(hosts=["pi1.local"])
+        monkeypatch.setattr(arr, "_connect", lambda host: client)
+
+        results = [CaptureResult(hostname="pi1.local", success=True, filename="/tmp/laguna_captures/capture_1.jpg")]
+        paths = arr.fetch_images(results, tmp_path)
+
+        assert paths == {}
+        assert sftp.removed == []
+        assert sftp.closed and client.closed
+
+    def test_fetch_images_keeps_remote_when_download_is_short(self, tmp_path, monkeypatch):
+        remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}
+        sftp = _FakeSftp(remote)
+
+        def _short_get(remote_path, local_path):
+            with open(local_path, "wb") as f:
+                f.write(remote[remote_path][:4])
+
+        sftp.get = _short_get
+        arr = CameraArray(hosts=["pi1.local"])
+        monkeypatch.setattr(arr, "_connect", lambda host: _FakeSshClient(sftp))
+
+        results = [CaptureResult(hostname="pi1.local", success=True, filename="/tmp/laguna_captures/capture_1.jpg")]
+        paths = arr.fetch_images(results, tmp_path)
+
+        assert paths == {}
+        assert sftp.removed == []
+        assert [p.name for p in tmp_path.iterdir()] == ["pi1.local_capture_1.jpg.part"]
+
+    def test_fetch_images_keeps_the_capture_when_remote_removal_fails(self, tmp_path, monkeypatch):
+        remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}
+        sftp = _FakeSftp(remote)
+
+        def _failing_remove(remote_path):
+            raise PermissionError(remote_path)
+
+        sftp.remove = _failing_remove
+        arr = CameraArray(hosts=["pi1.local"])
+        monkeypatch.setattr(arr, "_connect", lambda host: _FakeSshClient(sftp))
+
+        results = [CaptureResult(hostname="pi1.local", success=True, filename="/tmp/laguna_captures/capture_1.jpg")]
+        paths = arr.fetch_images(results, tmp_path)
+
+        assert paths["pi1.local"].read_bytes() == b"jpeg-bytes"
+        assert "/tmp/laguna_captures/capture_1.jpg" in remote
+
+    def test_fetch_images_can_preserve_remote_when_requested(self, tmp_path, monkeypatch):
+        remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}
+        sftp = _FakeSftp(remote)
+        client = _FakeSshClient(sftp)
+        arr = CameraArray(hosts=["pi1.local"])
+        monkeypatch.setattr(arr, "_connect", lambda host: client)
+
+        results = [CaptureResult(hostname="pi1.local", success=True, filename="/tmp/laguna_captures/capture_1.jpg")]
+        paths = arr.fetch_images(results, tmp_path, delete_remote=False)
+
+        assert paths["pi1.local"].read_bytes() == b"jpeg-bytes"
+        assert sftp.removed == []
+        assert "/tmp/laguna_captures/capture_1.jpg" in remote

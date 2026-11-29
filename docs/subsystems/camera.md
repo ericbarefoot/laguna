@@ -48,6 +48,11 @@ results = array.trigger_capture(lead_time=5.0)
 fetched = array.fetch_images(results, output_dir="./captures")  # SFTP pull
 ```
 
+`fetch_images()` deletes each frame from the Pi once the PC copy is the same
+size as the Pi file, so the Pi's `/tmp` does not fill up. Pass
+`delete_remote=False` to keep the Pi copies. A failed, empty or short download
+leaves the Pi file in place (and may leave a `.part` file on the PC).
+
 `check_clock_sync()` and `check_connectivity()` are worth running once
 before a real experiment — they exist specifically because SSH+NTP drift is
 the main failure mode here, not the capture itself.
@@ -199,7 +204,9 @@ multiple hosts can be compared directly.
 ```
 
 The format is `HH:MM:SS.mmmZ` (UTC) followed by `/HH:MM:SS` (local time on that
-Pi). The shared helper `utc_local_ts()` in `camera/_log.py` produces both strings.
+Pi). `utc_local_ts()` in `camera/agent.py` produces both strings. The helper
+lives in the agent script because that file is copied to the Pi and run with
+plain `python3`, and the Pi does not have the `laguna` package installed.
 
 **Image filenames** use ISO 8601 UTC derived from the scheduled `target_time`,
 not the wall-clock time of the actual shutter:

@@ -21,10 +21,3 @@ def test_agent_imports_only_the_standard_library():
     assert "laguna" not in imported
     assert imported <= set(sys.stdlib_module_names)
 
-
-def test_inlined_timestamp_matches_the_package_helper():
-    from laguna.camera._log import utc_local_ts
-
-    got, want = agent_module.utc_local_ts(), utc_local_ts()
-    assert len(got[0]) == len(want[0]) and got[0].endswith("Z")
-    assert len(got[1]) == len(want[1])
