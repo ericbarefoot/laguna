@@ -14,6 +14,7 @@ import math
 from laguna.config import Config
 from laguna.gauge import SaflWaterLevelSensor
 
+import pytest
 from mqtt_fixtures import FakeMqttSubscriber
 
 
@@ -150,11 +151,8 @@ class TestSaflWaterLevelSensorConnected:
         status = sensor.get_status()
         assert status["is_connected"] is True
         assert status["elevation_mm"] is None
-        try:
+        with pytest.raises(RuntimeError):
             sensor.read_mm()
-            assert False, "expected RuntimeError"
-        except RuntimeError:
-            pass
         mqtt.push("node/Massa_Ultrasonic", _massa_message(dist_mm=5.0))
         assert sensor.read_mm() == 95.0
 
@@ -164,6 +162,19 @@ class TestSaflWaterLevelSensorConnected:
         mqtt.push("node/Massa_Ultrasonic", _massa_message(dist_mm=5.0))
         mqtt.push("node/Massa_Ultrasonic", _massa_message(dist_mm=None))
         assert sensor.get_status()["elevation_mm"] == 95.0
+
+    def test_repeated_nulls_stop_reporting_the_held_reading(self):
+        sensor, mqtt = _make_gauge(offset_mm=100.0, max_null_readings=2)
+        sensor.connect()
+        mqtt.push("node/Massa_Ultrasonic", _massa_message(dist_mm=5.0))
+        mqtt.push("node/Massa_Ultrasonic", _massa_message(dist_mm=None))
+        assert sensor.read_mm() == 95.0
+        mqtt.push("node/Massa_Ultrasonic", _massa_message(dist_mm=None))
+        with pytest.raises(RuntimeError, match="no echo"):
+            sensor.read_mm()
+        assert sensor.get_status()["elevation_mm"] is None
+        mqtt.push("node/Massa_Ultrasonic", _massa_message(dist_mm=7.0))
+        assert sensor.read_mm() == 93.0
 
     def test_malformed_message_is_dropped_not_raised(self):
         sensor, mqtt = _make_gauge()

@@ -115,6 +115,13 @@ class TestHzForLpm:
         )
         assert abs(cal.hz_for_lpm(0.4) - 16.89729083) < 1e-4
 
+    def test_raises_rather_than_return_a_falling_branch_root(self):
+        """10 L/min is reached at 27.6 Hz, where flow falls as frequency
+        rises, and again at 72.4 Hz, beyond hz_max."""
+        cal = PumpCalibration(device="bad fit", coeffs=[0.01, -1.0, 30.0])
+        with pytest.raises(ValueError):
+            cal.hz_for_lpm(10.0)
+
 
 class TestResiduals:
     def test_residuals_zero_for_exact_fit(self):

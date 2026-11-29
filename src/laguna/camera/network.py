@@ -424,10 +424,12 @@ class CameraArray(SubsystemLogging):
     ) -> Dict[str, Path]:
         """SFTP-download captured images from each Pi to output_dir on the PC.
 
-        Removes each remote file on the Pi after a non-empty copy has been
-        downloaded (unless ``delete_remote=False``) so the Pi's ``/tmp`` does
-        not fill up during long runs. A failed or empty download is not
-        reported as a capture, and the Pi file is left in place.
+        Removes each remote file on the Pi once the local copy is non-empty
+        and the same size as the Pi file (unless ``delete_remote=False``), so
+        the Pi's ``/tmp`` does not fill up during long runs. Downloads go to a
+        ``.part`` file first. A failed, empty or short download is not
+        reported as a capture: the Pi file is left in place, and any
+        ``.part`` file is left behind for inspection.
         """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -456,9 +458,18 @@ class CameraArray(SubsystemLogging):
                 sftp = client.open_sftp()
                 stem = Path(result.filename).name
                 local = output_dir / f"{result.hostname}_{stem}"
-                sftp.get(result.filename, str(local))
-                if not local.is_file() or local.stat().st_size == 0:
-                    raise OSError(f"empty download of {result.filename}; Pi copy kept")
+                partial = local.with_name(local.name + ".part")
+                # get() only checks the bytes it wrote against the bytes it
+                # read, so a read that ends early passes. Ask the Pi instead.
+                remote_size = sftp.stat(result.filename).st_size
+                sftp.get(result.filename, str(partial))
+                local_size = partial.stat().st_size
+                if local_size == 0 or local_size != remote_size:
+                    raise OSError(
+                        f"incomplete download of {result.filename} "
+                        f"({local_size} of {remote_size} bytes); Pi copy kept"
+                    )
+                partial.replace(local)
                 local_paths[result.hostname] = local
                 self.log_event("capture", host=result.hostname, file=str(local))
                 if delete_remote:

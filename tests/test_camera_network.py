@@ -5,6 +5,7 @@ See laguna.simulation's module docstring.
 """
 
 import math
+from types import SimpleNamespace
 
 from laguna.camera.network import CameraArray, CaptureResult
 
@@ -71,6 +72,9 @@ class _FakeSftp:
     def get(self, remote_path, local_path):
         with open(local_path, "wb") as f:
             f.write(self.remote_files[remote_path])
+
+    def stat(self, remote_path):
+        return SimpleNamespace(st_size=len(self.remote_files[remote_path]))
 
     def remove(self, remote_path):
         if remote_path not in self.remote_files:
@@ -143,6 +147,42 @@ class TestCameraArrayFetchCleanup:
         assert paths == {}
         assert sftp.removed == []
         assert sftp.closed and client.closed
+
+    def test_fetch_images_keeps_remote_when_download_is_short(self, tmp_path, monkeypatch):
+        remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}
+        sftp = _FakeSftp(remote)
+
+        def _short_get(remote_path, local_path):
+            with open(local_path, "wb") as f:
+                f.write(remote[remote_path][:4])
+
+        sftp.get = _short_get
+        arr = CameraArray(hosts=["pi1.local"])
+        monkeypatch.setattr(arr, "_connect", lambda host: _FakeSshClient(sftp))
+
+        results = [CaptureResult(hostname="pi1.local", success=True, filename="/tmp/laguna_captures/capture_1.jpg")]
+        paths = arr.fetch_images(results, tmp_path)
+
+        assert paths == {}
+        assert sftp.removed == []
+        assert [p.name for p in tmp_path.iterdir()] == ["pi1.local_capture_1.jpg.part"]
+
+    def test_fetch_images_keeps_the_capture_when_remote_removal_fails(self, tmp_path, monkeypatch):
+        remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}
+        sftp = _FakeSftp(remote)
+
+        def _failing_remove(remote_path):
+            raise PermissionError(remote_path)
+
+        sftp.remove = _failing_remove
+        arr = CameraArray(hosts=["pi1.local"])
+        monkeypatch.setattr(arr, "_connect", lambda host: _FakeSshClient(sftp))
+
+        results = [CaptureResult(hostname="pi1.local", success=True, filename="/tmp/laguna_captures/capture_1.jpg")]
+        paths = arr.fetch_images(results, tmp_path)
+
+        assert paths["pi1.local"].read_bytes() == b"jpeg-bytes"
+        assert "/tmp/laguna_captures/capture_1.jpg" in remote
 
     def test_fetch_images_can_preserve_remote_when_requested(self, tmp_path, monkeypatch):
         remote = {"/tmp/laguna_captures/capture_1.jpg": b"jpeg-bytes"}
