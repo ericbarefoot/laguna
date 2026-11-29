@@ -73,6 +73,11 @@ An optional `offsets` key (plural, per-sensor-id offsets) is also read by
 `Config._get_defaults()` or `config/example_config.yaml` — it exists for
 multi-head setups but isn't demonstrated anywhere in this repo.
 
+When the sensor gets no echo, confluence publishes a null distance. The last
+valid reading is reported through brief dropouts; after `max_null_readings`
+such messages in a row (default 3), `read_mm()` raises and `get_status()`
+reports `elevation_mm: None` until a real distance arrives.
+
 ## Scheduling it via `setup_run()`
 
 Because the gauge has nothing to set — only to read — `setup_run()` only

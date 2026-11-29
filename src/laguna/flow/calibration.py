@@ -93,24 +93,31 @@ class PumpCalibration:
         Inverts the fitted curve numerically (solving
         a*hz^2 + b*hz + (c - discharge_lpm) = 0 for hz) rather than
         fitting a second regression in the opposite direction — see this
-        module's docstring for why. Clamps the result to [0, hz_max].
+        module's docstring for why. A quadratic can cross the target
+        twice, but only one of those crossings is on the branch where
+        discharge rises with frequency, which is how a pump behaves.
 
         Raises:
-            ValueError: If no real root falls within [0, hz_max] — the
-                requested discharge isn't achievable within the
-                calibrated (and physically valid) frequency range.
+            ValueError: If no frequency in [0, hz_max] produces the
+                requested discharge on a rising part of the curve — the
+                target isn't achievable, or the fit is unusable there.
         """
         a, b, c = self.coeffs
         roots = np.roots([a, b, c - discharge_lpm])
-        valid = sorted(
-            r.real for r in roots if abs(r.imag) < 1e-6 and 0.0 <= r.real <= self.hz_max
-        )
-        if not valid:
+        rising = [
+            float(r.real)
+            for r in roots
+            if abs(r.imag) < 1e-6
+            and 0.0 <= float(r.real) <= self.hz_max
+            and 2.0 * a * float(r.real) + b >= 0.0
+        ]
+        if not rising:
             raise ValueError(
-                f"No valid frequency in [0, {self.hz_max}] Hz produces "
-                f"{discharge_lpm} L/min under this calibration ({self.device!r})"
+                f"No frequency in [0, {self.hz_max}] Hz produces "
+                f"{discharge_lpm} L/min on a rising part of this calibration "
+                f"({self.device!r})"
             )
-        return valid[0]
+        return min(rising)
 
     def residuals_lpm(self) -> List[float]:
         """Compute per-point fit residuals (predicted - measured) in L/min.
