@@ -48,6 +48,11 @@ results = array.trigger_capture(lead_time=5.0)
 fetched = array.fetch_images(results, output_dir="./captures")  # SFTP pull
 ```
 
+`fetch_images()` deletes each frame from the Pi once the PC copy is the same
+size as the Pi file, so the Pi's `/tmp` does not fill up. Pass
+`delete_remote=False` to keep the Pi copies. A failed, empty or short download
+leaves the Pi file in place (and may leave a `.part` file on the PC).
+
 `check_clock_sync()` and `check_connectivity()` are worth running once
 before a real experiment — they exist specifically because SSH+NTP drift is
 the main failure mode here, not the capture itself.
