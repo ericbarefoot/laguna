@@ -654,3 +654,31 @@ class TestSimulatedRehearsal:
         assert not t.is_alive()
         assert lab.safety_state is SafetyState.ESTOPPED and lab.clock.is_paused
         assert pump.verbs()[0] == "resume" and "estop" in pump.verbs()
+
+
+class TestLagWithAutoEnd:
+    """A lagged run still ends itself when its duration expires."""
+
+    def test_lagged_start_ends_the_run_after_in_flight_actions(self):
+        lab, pump, _ = _lab(lag=0.2)
+        done = []
+        lab.scheduler.at(0.1, lambda: (time.sleep(0.6), done.append(len(pump.verbs()))),
+                         subsystem="camera", name="slow")
+
+        lab.start(0.3).join(10)
+
+        assert lab.safety_state is SafetyState.STOPPED
+        assert pump.verbs()[-1] == "stop"
+        assert done and "stop" not in pump.verbs()[:done[0]]
+
+    def test_lagged_resume_still_ends_the_run(self):
+        lab, pump, _ = _lab(lag=0.2)
+        thread = lab.start(1.0)
+        time.sleep(0.5)
+        lab.pause()
+        thread.join(10)
+
+        lab.resume().join(10)
+
+        assert lab.safety_state is SafetyState.STOPPED
+        assert pump.verbs()[-1] == "stop"

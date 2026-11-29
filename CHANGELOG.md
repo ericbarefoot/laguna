@@ -22,6 +22,7 @@ them into a dated release section when you cut a version.
   clock instead of calling `resume()`. With no lag configured, behaviour is unchanged. See `docs/subsystems/flow.md`.
 
 ### Changed
+- **Pi frames for a run go under that run's `pi_cameras/` directory.** A configured `pi_cameras.output_dir` still wins, and a run with no run directory still writes `./captures/pi`. DSLR frames stay in `dslr_cameras/<camera>/` and Gocator scans stay in `gocator/`.
 - **Local files are no longer tracked.** `/data/` (everything under the top-level `data/`), `/sandbox/` and
   `/config/` (except `config/example_config.yaml`) are ignored, and `config/config_scan.yaml`,
   `config/example_gauge_mqtt.yaml`, `config/example_pump_calibration.csv` and `sandbox/camera_coordinator.py` are
@@ -34,6 +35,15 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **Pi captures are removed from the Pi once fetched.** `CameraArray.fetch_images()` deletes the remote file once the
+  copy on the PC matches its size, so `/tmp` on the Pi does not fill up in a long run. Pass `delete_remote=False` to
+  keep it. A failed, empty or short download is not logged as a capture, and the Pi copy is kept.
+- **`PumpCalibration.hz_for_lpm()` could command the wrong frequency.** When the fitted curve reached the target
+  twice, the lowest root was used. Only the root where discharge rises with frequency is now used, and a
+  `ValueError` is raised if there is none.
+- **A null `dist_mm` from the water level gauge no longer raises a `TypeError`.** The last valid reading is held
+  through brief dropouts. After `max_null_readings` nulls in a row (default 3), or before the first valid reading,
+  `read_mm()` raises `RuntimeError` and `get_status()` reports no elevation.
 - `examples/example_14_scheduled_tiled_scan_hook.py` reused one checkpoint across firings, so every firing after
   the first was a silent no-op; it now makes one per firing.
 - **Reverse WTT12L scans were mislabelled.** The Pi agent computed every sample's `pos_mm` as if the axis moved in
@@ -55,6 +65,18 @@ them into a dated release section when you cut a version.
   back, so such scans could not be reloaded. `save_npz` now writes plain values and `from_npz` reads the old files.
 
 ### Added
+- **`laguna.postprocess`: saved scans to ground-surface DEMs.** Reads `.laz`, `.npz` or both. `orient` places each scan
+  first: as saved, by one fixed `frame` transform, or from its own `.npz` metadata and the rig's `frames` section
+  (`orient_scan`). Each scan then goes through an ROI rectangle and z
+  window, include/exclude shapes (polygon, rectangle, circle), `lasnoise`, `lasground_new` and `las2dem`, and lands
+  on a grid fixed by the ROI, so DEMs can be differenced cell by cell. Exclusion zones are removed before denoising
+  and ground filtering, and their DEM cells are set to nodata rather than interpolated. Settings live in their own
+  YAML file (`examples/example_postprocess.yaml`). `laguna-postprocess run|status` and `postprocess.run()` skip scans
+  whose outputs match the input and settings, and report a failed scan without stopping the batch.
+  `examples/example_16_postprocess_roi_editor.ipynb` draws the shapes on a plotted scan (`ShapeEditor`) and previews
+  the DEM. Needs the new `postprocess` extra and LAStools. Linux/macOS only. `gantry_target_for()` and `retarget()` give NaN on gantry axes an instrument is not
+  carried by (`carried_by`); `place()` skips them and surveys backfill them. A scan fails (rather than writing an
+  empty or truncated DEM) when a stage leaves no points, the DEM is empty, or LAStools prints a licence warning.
 - **Surveys can be scheduled from config.** A `surveys:` section (`laguna.survey_config`) takes `kind: tile` or
   `traverse` entries, the `Tile`/`Traverse` constructor arguments plus `interval_s`/`trigger_at` and
   `max_scan_speed_mm_s`; `swath_mm: auto` reads the live active area at each firing. Unknown keys are an error and
