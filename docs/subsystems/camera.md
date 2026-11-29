@@ -163,10 +163,16 @@ the unconverged cameras. A preview JPEG per camera is downloaded
 next to the calibration file (`<name>_previews/`); look at them, then confirm
 at the prompt. The values are written only if **every** camera calibrated and
 you confirm, so a calibration never covers some of the cameras. A camera that
-prints `AT AE LIMIT` converged, but only because it ran out of range (exposure at
-the frame-duration ceiling, gain at the sensor maximum): the scene is too dark,
-and every locked frame will be under-exposed or noisy. Add light and
-re-calibrate. The previews are removed from the Pi's `/tmp` once downloaded.
+prints `AT AE LIMIT` converged, but only because it ran out of range: **both**
+exposure and gain are at AE's own caps. Those caps come from the camera's
+libcamera tuning file (`rpi.agc`, `normal` mode), not from the sensor: on an imx477
+AE stops at a 66666 µs shutter and gain 16, well inside the sensor's 85 ms frame and
+gain maximum of 22.26, so a warning keyed to the sensor limits would never fire.
+Exposure at its cap alone is normal (AE still raises gain), so only both pinned is
+flagged. Each cap is the smaller of AE's cap and the hardware limit; if the tuning
+file cannot be read the hardware limits are used, and if a cap cannot be found at
+all nothing is flagged. The scene is too dark, and every locked frame will be
+under-exposed or noisy. Add light and re-calibrate. The previews are removed from the Pi's `/tmp` once downloaded.
 
 The calibrated brightness is not guaranteed to equal what `auto` produced
 before: calibration uses `picamera2`'s AE, while the legacy `auto` path uses
@@ -193,13 +199,21 @@ values with AE/AWB **off**.
   target. Settling never runs past the target: if the values have not landed
   by then, the frame is taken anyway and flagged `exposure_mismatch`. Because
   camera start-up needs room, locked modes default to a **10 s lead time**
-  (5 s in `auto`); an explicit `lead_time` still wins. A locked frame captured
-  more than 100 ms after its target is kept but logs `capture_off_target`.
+  (5 s in `auto`); an explicit `lead_time` still wins. A locked frame whose
+  exposure starts too far from its target is kept but logs `capture_off_target`
+  (see below).
 - **Timing is the sensor's, not the call's.** In a locked capture the times come
-  from libcamera's `SensorTimestamp` (when the first row began exposing,
-  converted to wall time): `capture_time_start` is that instant,
-  `capture_time_mid` is the middle of the exposure, and `latency_ms` is start
-  minus target. If the timestamp is missing or maps outside the capture window,
+  from the frame's `SensorTimestamp`, converted to wall time. Following
+  picamera2's convention, that timestamp is one exposure *after* the exposure
+  began, so `capture_time_start` is the timestamp minus the exposure time,
+  `capture_time_mid` is the timestamp minus half the exposure time, and
+  `latency_ms` is start minus target. These are first-row times; the sensor has a
+  rolling shutter. **Not yet verified against an external clock:** the libcamera
+  API documentation says the timestamp is when the first row is exposed, which
+  would put the start one exposure later than this agent reports. picamera2's own
+  `flush` uses the same convention as the agent, so the two are consistent, but the
+  absolute time needs a check (film a millisecond timer or a timed LED and compare
+  with `capture_time_mid`). If the timestamp is missing or maps outside the capture window,
   the agent falls back to the time of the capture call and reports
   `timing_source: call` — that fallback can be off by a frame period plus save
   time.
@@ -209,14 +223,22 @@ values with AE/AWB **off**.
   picamera2 for the first frame that starts exposing after *target − half a
   frame duration* (`capture_request(flush=...)`), starting its wait at that
   instant. The frame start therefore lands within about half a frame of the
-  target (±33 ms at a 66 ms frame), and the cross-camera spread is bounded by
-  one frame duration. Anything tighter needs hardware frame sync. A
-  picamera2 without `flush` still captures but logs a warning and reports
-  `frame_flushed: false`.
+  target, and the cross-camera spread is bounded by one frame duration (an imx477
+  at full resolution has an 85.3 ms frame, so about ±43 ms and 85 ms). Anything
+  tighter needs hardware frame sync. A picamera2 without `flush` still captures
+  but logs a warning and reports `frame_flushed: false`.
+- **Four frame buffers.** picamera2's still configuration defaults to one buffer,
+  with which frames arrive only every 2nd or 3rd frame period, so the frame
+  `flush` returns can begin exposing 100-250 ms after the flush instant (measured
+  on antares and sirius: median 100 ms, 7 of 20 within a frame). The locked
+  capture asks for four, which brought every trial within one frame (median
+  45 ms, max 77 ms). Buffers come from the camera's CMA memory; if they cannot
+  be allocated the capture fails with a clear error and is **not** retried with
+  fewer, which would quietly bring the late frames back.
 - **Off-target frames are flagged.** A locked frame whose exposure started more
-  than half a frame duration plus 50 ms from the target — early *or* late — is
-  kept and logs `capture_off_target` (the 50 ms slack covers clock-offset
-  measurement error).
+  than half a frame duration plus 50 ms from the target — early *or* late (92.7 ms
+  at an 85.3 ms frame) — is kept and logs `capture_off_target` (the 50 ms slack
+  covers clock-offset measurement error).
 - **Clock offsets are measured over a persistent connection.** Each Pi runs one
   Python loop that answers a line per request, and the offset comes from the
   sample with the shortest round trip. The earlier one-shot method read the

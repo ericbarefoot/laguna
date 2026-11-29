@@ -41,6 +41,17 @@ from pathlib import Path
 # uses a longer lead time in locked modes to make room for it.
 PREOPEN_S = 6.0
 
+# Frame buffers for the locked still stream. picamera2's still configuration
+# defaults to ONE buffer, with which frames are delivered only every 2nd or 3rd
+# frame period, so a capture_request(flush=...) returns a frame that began
+# exposing up to ~250 ms after the flush instant (hardware, imx477 on a Pi 4,
+# 85 ms frames: median 100 ms, only 7 of 20 within one frame). Two buffers are
+# not enough either (a tail up to 170 ms); four give every trial within one
+# frame period (median 45 ms, max 77 ms). Calibration does not need them.
+# Buffers are allocated from CMA, so a failure to allocate is reported, never
+# answered by quietly retrying with fewer.
+STILL_BUFFER_COUNT = 4
+
 # Settling is bounded by time, never by frame count alone: after set_controls()
 # the agent discards frames until the camera reports the requested values (and
 # at least this many frames have gone by, since exposure and gain land a few
@@ -58,8 +69,11 @@ FRAME_DURATION_MARGIN_US = 100_000
 # window around the capture call; otherwise the call-based times are used.
 SENSOR_TIME_SLACK_S = 2.0
 
-# Calibration reports an AE limit when the converged exposure reaches this
-# fraction of the frame duration, or gain reaches this fraction of its maximum.
+# Calibration reports an AE limit when BOTH the converged exposure and gain are
+# at least this fraction of their caps. Exposure at its cap alone is normal: AE
+# raises gain afterwards. Measured on imx477 / Pi 4: AE is held by the tuning
+# file to shutter 66666 us and gain 16, well inside the sensor's frame duration
+# (85.3 ms) and gain maximum (22.26), so comparing against those never fired.
 AT_LIMIT_FRACTION = 0.95
 
 # Calibration samples frames over at least this long, and at least this many
@@ -115,14 +129,24 @@ def _frame_values(metadata: dict) -> dict:
     }
 
 
-def _sensor_wall_time(metadata: dict, t_before: float, t_after: float) -> "float | None":
-    """Wall-clock time the sensor began exposing the frame, or None if unusable.
+def _sensor_timestamp_wall_time(metadata: dict, t_before: float, t_after: float) -> "float | None":
+    """Wall-clock time of the frame's ``SensorTimestamp``, or None if unusable.
 
     ``capture_request()`` blocks until a frame arrives, so the time the call
     was made says nothing reliable about when the shutter fired (the frame can
     start up to a frame period earlier, and the call returns after readout and
-    save). libcamera's ``SensorTimestamp`` is the instant the first row was
-    exposed, in ns on CLOCK_BOOTTIME; the offset to wall time is read now.
+    save). ``SensorTimestamp`` is in ns on CLOCK_BOOTTIME; the offset to wall
+    time is read now.
+
+    Which instant it marks is NOT settled. picamera2 0.3.34 treats it as one
+    exposure after the exposure began (its own ``flush`` compares
+    ``SensorTimestamp - ExposureTime``), and the Raspberry Pi libcamera
+    discussions (libcamera issue 368; the Pi forum thread t=355707) say the Pi
+    stamps the CSI-2 frame-start event. The libcamera API documentation instead
+    says "when the first row is exposed". This agent follows picamera2, so that
+    its frame times and the ``flush`` it asks for agree. Not yet checked against
+    an external time reference: film a millisecond timer or a timed LED and
+    compare with ``capture_time_mid``.
 
     Args:
         metadata: Frame metadata from the request.
@@ -130,9 +154,9 @@ def _sensor_wall_time(metadata: dict, t_before: float, t_after: float) -> "float
         t_after: Wall time after the frame was saved.
 
     Returns:
-        Wall time (s), or None if there is no timestamp, the platform has no
-        CLOCK_BOOTTIME, or the converted time falls outside the call window
-        (a wrong clock assumption is detected, not trusted).
+        Wall time (s) of the timestamp, or None if there is no timestamp, the
+        platform has no CLOCK_BOOTTIME, or the converted time falls outside the
+        call window (a wrong clock assumption is detected, not trusted).
     """
     ts = metadata.get("SensorTimestamp")
     clock = getattr(time, "CLOCK_BOOTTIME", None)
@@ -181,28 +205,76 @@ def _control_max(cam, name: str) -> "float | None":
         return None
 
 
-def _ae_limits(med: dict, frame_durations: list, gain_max: "float | None") -> list:
-    """Describe any AE limit the converged values are sitting on.
+def _tuning_ae_caps(picamera2_cls, cam) -> dict:
+    """AE's own ceilings for this camera, from its libcamera tuning file.
 
-    AE converging is not the same as AE having enough range: in a dim scene
-    it stops at the frame-duration ceiling on exposure and the gain maximum,
-    and every locked frame is then under-exposed or noisy.
+    The tuning file (``<model>.json``, ``rpi.agc`` algorithm, ``normal``
+    exposure mode, which AE uses by default) limits both shutter and gain. For
+    the imx477 that is 66666 us and 16, not the sensor's own limits.
 
     Returns:
-        Human-readable strings, empty if the values are comfortably inside range.
+        ``{"exposure_us": ..., "gain": ...}``, or ``{}`` if the file cannot be
+        found or parsed. Never raises: a diagnostic must not cost a calibration.
     """
-    out = []
+    try:
+        model = cam.camera_properties["Model"]
+        tuning = picamera2_cls.load_tuning_file(f"{model}.json")
+        agc = picamera2_cls.find_tuning_algo(tuning, "rpi.agc")
+        agc = agc.get("channels", [agc])[0]
+        normal = agc["exposure_modes"]["normal"]
+        return {"exposure_us": float(max(normal["shutter"])), "gain": float(max(normal["gain"]))}
+    except Exception as exc:
+        _log(f"NOTE: could not read AE caps from the tuning file ({exc}); "
+             "using frame duration and sensor gain maximum")
+        return {}
+
+
+def _ae_limits(
+    med: dict,
+    frame_durations: list,
+    sensor_gain_max: "float | None",
+    tuning_caps: "dict | None" = None,
+) -> list:
+    """Describe whether AE ran out of range, i.e. the scene is too dark.
+
+    AE converging is not the same as AE having enough range: in a dim scene
+    it pins exposure at its cap and then raises gain to its cap, and every
+    locked frame is then under-exposed or noisy. Exposure at its cap by itself
+    is not a warning (AE still has gain to spend), so both must be pinned.
+
+    Each cap is the smaller of AE's tuning cap and the hardware limit (frame
+    duration for exposure, sensor maximum for gain). If a cap cannot be
+    determined at all, nothing is flagged: with one side unknown it cannot be
+    said that both are pinned.
+
+    Args:
+        med: Median converged ``exposure_time_us`` and ``analogue_gain``.
+        frame_durations: ``FrameDuration`` (us) from the sampled frames.
+        sensor_gain_max: The sensor's maximum analogue gain, if known.
+        tuning_caps: AE caps from :func:`_tuning_ae_caps` (empty if unreadable).
+
+    Returns:
+        A single human-readable string in a list, or an empty list.
+    """
+    tuning_caps = tuning_caps or {}
     durations = [d for d in frame_durations if d]
-    if durations:
-        fd = statistics.median(durations)
-        if med["exposure_time_us"] >= AT_LIMIT_FRACTION * fd:
-            out.append(
-                f"exposure {med['exposure_time_us']:.0f}us is at the frame-duration "
-                f"ceiling ({fd:.0f}us)"
-            )
-    if gain_max and med["analogue_gain"] >= AT_LIMIT_FRACTION * gain_max:
-        out.append(f"gain {med['analogue_gain']:.2f} is at the sensor maximum ({gain_max:g})")
-    return out
+    frame_us = statistics.median(durations) if durations else None
+
+    def _cap(tuning, hardware, hardware_name):
+        options = [(v, n) for v, n in ((tuning, "AE tuning"), (hardware, hardware_name)) if v]
+        return min(options) if options else (None, None)
+
+    exp_cap, exp_src = _cap(tuning_caps.get("exposure_us"), frame_us, "frame duration")
+    gain_cap, gain_src = _cap(tuning_caps.get("gain"), sensor_gain_max, "sensor maximum")
+    if exp_cap is None or gain_cap is None:
+        return []
+    exposure, gain = med["exposure_time_us"], med["analogue_gain"]
+    if exposure >= AT_LIMIT_FRACTION * exp_cap and gain >= AT_LIMIT_FRACTION * gain_cap:
+        return [
+            f"exposure {exposure:.0f}us is at its cap ({exp_cap:.0f}us, {exp_src}) and "
+            f"gain {gain:.2f} is at its cap ({gain_cap:g}, {gain_src}): AE has no range left"
+        ]
+    return []
 
 
 def _request_after(cam, flush_wall_time: float):
@@ -268,7 +340,16 @@ def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict
 
     cam = Picamera2()
     try:
-        cam.configure(cam.create_still_configuration())
+        try:
+            cam.configure(cam.create_still_configuration(buffer_count=STILL_BUFFER_COUNT))
+        except Exception as exc:
+            # No retry with fewer buffers: that would silently bring back the
+            # late frames this exists to prevent. A missed capture is reported.
+            _log(f"ERROR: could not set up {STILL_BUFFER_COUNT} frame buffers: {exc}")
+            return {
+                "error": f"could not allocate {STILL_BUFFER_COUNT} frame buffers "
+                         f"(camera memory?): {exc}"
+            }
         cam.set_controls(
             {
                 "AeEnable": False,
@@ -322,11 +403,16 @@ def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict
     _log(f"capture done in {(t_after - t_before) * 1000:.0f}ms (frame flush: {flushed})")
 
     values = _frame_values(metadata)
-    sensor_start = _sensor_wall_time(metadata, t_before, t_after)
-    if sensor_start is not None and values["exposure_time_us"] is not None:
-        # Midpoint of the exposure, from the sensor's own clock.
-        t_mid = sensor_start + values["exposure_time_us"] / 2e6
-        t_start = sensor_start
+    stamp_wall = _sensor_timestamp_wall_time(metadata, t_before, t_after)
+    if stamp_wall is not None and values["exposure_time_us"] is not None:
+        # Follows picamera2's convention (see _sensor_timestamp_wall_time): the
+        # timestamp is one exposure after the exposure began, so the start is
+        # the timestamp minus the exposure time and the midpoint is half an
+        # exposure after that. These are first-row times; the sensor has a
+        # rolling shutter, so the last row exposes later.
+        exposure_s = values["exposure_time_us"] / 1e6
+        t_start = stamp_wall - exposure_s
+        t_mid = stamp_wall - exposure_s / 2
         timing_source = "sensor"
     else:
         # Falls back to the time of the capture call, which can be off by a
@@ -437,8 +523,9 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
 
     Returns:
         A dict with exposure_time_us, analogue_gain, colour_gains (medians over
-        the sampled frames), at_limit (list of strings: AE ran out of range, so
-        the scene is too dark to expose well), converged (bool), spread (largest relative
+        the sampled frames), at_limit (one string if exposure and gain are both at
+        AE's caps, so the scene is too dark to expose well; else empty), ae_caps
+        (the caps read from the tuning file, or empty), converged (bool), spread (largest relative
         max-min across the sampled frames), samples, and filename of a preview
         JPEG. On failure, a dict with an "error" key.
     """
@@ -453,6 +540,7 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
         cam.configure(cam.create_still_configuration())
         cam.set_controls({"AeEnable": True, "AwbEnable": True})
         gain_max = _control_max(cam, "AnalogueGain")
+        ae_caps = _tuning_ae_caps(Picamera2, cam)
         cam.start()
         _log(f"Warming up AE/AWB for {warmup_s:.1f}s...")
         deadline = time.time() + warmup_s
@@ -492,12 +580,13 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
     }
     med = {k: statistics.median(v) for k, v in series.items()}
     spread = max((max(v) - min(v)) / med[k] if med[k] else float("inf") for k, v in series.items())
-    limits = _ae_limits(med, [s["frame_duration_us"] for s in samples], gain_max)
+    limits = _ae_limits(med, [s["frame_duration_us"] for s in samples], gain_max, ae_caps)
     return {
         "exposure_time_us": int(round(med["exposure_time_us"])),
         "analogue_gain": med["analogue_gain"],
         "colour_gains": [med["colour_red"], med["colour_blue"]],
         "at_limit": limits,
+        "ae_caps": ae_caps,
         "converged": spread <= CONVERGED_SPREAD,
         "spread": spread,
         "samples": len(samples),

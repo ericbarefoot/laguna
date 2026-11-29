@@ -373,13 +373,13 @@ class TestCameraArrayExposure:
         assert r.success and "early" in r.timing_warning
 
     def test_timing_window_is_half_a_frame_plus_slack(self, monkeypatch):
-        """A 66.7 ms frame allows about +/-83 ms; the retest's -89 ms is outside it."""
+        """An 85.3 ms frame (imx477, full resolution) allows +/-92.7 ms (42.7 + 50)."""
         arr = _array(MANUAL)
-        for latency, flagged in ((-60.0, False), (80.0, False), (-89.0, True), (90.0, True)):
+        for latency, flagged in ((-60.0, False), (92.0, False), (-95.0, True), (100.0, True)):
             monkeypatch.setattr(
                 arr, "_exec_agent",
                 lambda *a, latency=latency: (
-                    _agent_ok(latency_ms=latency, frame_duration_us=66667.0), None),
+                    _agent_ok(latency_ms=latency, frame_duration_us=85335.0), None),
             )  # fmt: skip
             r = arr._run_capture_on_host("pi1.local", 1.0)
             assert (r.timing_warning is not None) is flagged, latency
@@ -707,12 +707,34 @@ class _FakePicamera2:
         self.calls = []
         self.controls = {}
         self.closed = False
+        self.config_kwargs = None
+        self.camera_properties = {"Model": "imx477"}
         self.flush_args = []
         self.metadata = {"ExposureTime": 8000, "AnalogueGain": 2.0, "ColourGains": (1.9, 1.6)}
         _FakePicamera2.instances.append(self)
 
-    def create_still_configuration(self):
+    def create_still_configuration(self, **kwargs):
+        self.config_kwargs = kwargs
         return {"still": True}
+
+    # picamera2's tuning-file helpers are static; the fake returns the real
+    # imx477 AE shape (shutter capped at 66666 us, gain at 16).
+    tuning_file_error = None
+    tuning_channels = False
+
+    @classmethod
+    def load_tuning_file(cls, name, dir=None):
+        if cls.tuning_file_error:
+            raise cls.tuning_file_error
+        return {"file": name}
+
+    @classmethod
+    def find_tuning_algo(cls, tuning, name):
+        assert name == "rpi.agc"
+        agc = {"exposure_modes": {"normal": {
+            "shutter": [100, 10000, 30000, 60000, 66666],
+            "gain": [1.0, 2.0, 4.0, 6.0, 16.0]}}}
+        return {"channels": [agc]} if cls.tuning_channels else agc
 
     def configure(self, cfg):
         self.calls.append("configure")
@@ -781,6 +803,33 @@ class TestAgentLocked:
         assert out["exposure_mode"] == "locked"
         assert (out["exposure_time_us"], out["analogue_gain"]) == (8000, 2.0)
         assert out["colour_gains"] == [1.9, 1.6]
+
+    def test_asks_for_four_frame_buffers(self, agent, tmp_path):
+        """One buffer (picamera2's default) delivers frames every 2nd-3rd period: late frames."""
+        assert agent.STILL_BUFFER_COUNT == 4
+        agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+        assert _FakePicamera2.instances[0].config_kwargs == {"buffer_count": 4}
+
+    def test_a_failed_buffer_allocation_is_reported_not_retried_smaller(
+        self, agent, tmp_path, monkeypatch
+    ):
+        calls = []
+        orig = _FakePicamera2.create_still_configuration
+
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return orig(self, **kwargs)
+
+        def configure(self, cfg):
+            raise RuntimeError("Unable to allocate 4 buffers (CMA)")
+
+        monkeypatch.setattr(_FakePicamera2, "create_still_configuration", create)
+        monkeypatch.setattr(_FakePicamera2, "configure", configure)
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+        assert "error" in out and "frame buffers" in out["error"] and "CMA" in out["error"]
+        assert calls == [{"buffer_count": 4}]  # no second attempt with fewer buffers
+        assert "start" not in _FakePicamera2.instances[0].calls  # nothing was captured
+        assert _FakePicamera2.instances[0].closed
 
     def test_frame_duration_limit_covers_the_requested_exposure(self, agent, tmp_path):
         long_exposure = dict(CONTROLS, exposure_time_us=2_000_000)
@@ -870,9 +919,30 @@ needs_boottime = pytest.mark.skipif(
 )
 
 
-def _stamp_frames(monkeypatch, offset_s):
-    """Make the fake camera's saved frame carry a SensorTimestamp ``offset_s`` from now."""
+LONG_EXPOSURE_US = 66626  # a real locked exposure; the error being guarded is one exposure long
+
+
+def _long_exposure_camera(monkeypatch, exposure_us=LONG_EXPOSURE_US):
+    orig = _FakePicamera2.__init__
+
+    def init(self):
+        orig(self)
+        self.metadata["ExposureTime"] = exposure_us
+
+    monkeypatch.setattr(_FakePicamera2, "__init__", init)
+    return dict(CONTROLS, exposure_time_us=exposure_us)
+
+
+def _stamp_frames(monkeypatch, offset_s=None, drop=(), at_wall=None):
+    """Give the saved frame a SensorTimestamp; return the times it was stamped.
+
+    The timestamp is ``offset_s`` from now, or maps to the wall time ``at_wall``.
+
+    The returned list receives ``time.time()`` at the moment of stamping, so a test can
+    compare the agent's converted time with the true one to a few milliseconds.
+    """
     orig = _FakePicamera2.capture_request
+    stamped = []
 
     def request(self, flush=None):
         req = orig(self, flush=flush)
@@ -880,38 +950,84 @@ def _stamp_frames(monkeypatch, offset_s):
 
         def md():
             m = real()
-            m["SensorTimestamp"] = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + int(offset_s * 1e9)
+            stamped.append(time.time())
+            shift = (at_wall - time.time()) if at_wall is not None else offset_s
+            m["SensorTimestamp"] = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + int(shift * 1e9)
+            for key in drop:
+                m.pop(key, None)
             return m
 
         req.get_metadata = md
         return req
 
     monkeypatch.setattr(_FakePicamera2, "capture_request", request)
+    return stamped
 
 
 @needs_boottime
 class TestAgentSensorTiming:
-    def test_times_come_from_the_sensor_not_the_capture_call(self, agent, tmp_path, monkeypatch):
-        _stamp_frames(monkeypatch, offset_s=-0.4)  # exposure began 400 ms before save returned
-        t0 = agent.time.time()
-        out = agent.capture_at_time(t0 + 30, str(tmp_path), CONTROLS)
+    """SensorTimestamp is one exposure AFTER the exposure began (picamera2's convention)."""
+
+    def test_exposure_start_is_the_timestamp_minus_one_exposure(self, agent, tmp_path, monkeypatch):
+        controls = _long_exposure_camera(monkeypatch)
+        stamped = _stamp_frames(monkeypatch, offset_s=-0.4)
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), controls)
         assert out["timing_source"] == "sensor"
-        # start is ~0.4 s before "now"; mid is half the 8 ms exposure after that
-        assert out["capture_time_start"] == pytest.approx(agent.time.time() - 0.4, abs=0.1)
-        assert out["capture_time_mid"] - out["capture_time_start"] == pytest.approx(0.004, abs=1e-4)
-        assert out["latency_ms"] == pytest.approx((out["capture_time_start"] - (t0 + 30)) * 1000)
+        timestamp_wall = stamped[0] - 0.4
+        exposure_s = LONG_EXPOSURE_US / 1e6
+        # 5 ms: the old code (timestamp taken as the start) is 66 ms off
+        assert out["capture_time_start"] == pytest.approx(timestamp_wall - exposure_s, abs=0.005)
+        assert out["capture_time_mid"] == pytest.approx(timestamp_wall - exposure_s / 2, abs=0.005)
+        assert out["capture_time_mid"] - out["capture_time_start"] == pytest.approx(
+            exposure_s / 2, abs=1e-6
+        )
+
+    def test_latency_is_exposure_start_minus_target(self, agent, tmp_path, monkeypatch):
+        controls = _long_exposure_camera(monkeypatch)
+        _stamp_frames(monkeypatch, offset_s=-0.4)
+        target = agent.time.time() + 30
+        out = agent.capture_at_time(target, str(tmp_path), controls)
+        assert out["latency_ms"] == pytest.approx((out["capture_time_start"] - target) * 1000)
+
+    def test_a_frame_on_the_flush_boundary_is_reported_as_starting_at_the_flush_instant(
+        self, agent, tmp_path, monkeypatch
+    ):
+        """picamera2's flush keeps a frame iff SensorTimestamp - ExposureTime >= the flush
+        instant. A frame exactly on that boundary must therefore be reported as starting
+        exactly at the flush instant, or the agent's latency and its flush disagree."""
+        controls = _long_exposure_camera(monkeypatch)
+        exposure_s = LONG_EXPOSURE_US / 1e6
+        target = agent.time.time() + 0.5
+        flush_wall = target - exposure_s / 2  # no FrameDuration reported: half an exposure
+        _stamp_frames(monkeypatch, at_wall=flush_wall + exposure_s)  # timestamp = boundary + exposure
+        out = agent.capture_at_time(target, str(tmp_path), controls)
+        assert out["timing_source"] == "sensor"
+        assert out["capture_time_start"] == pytest.approx(flush_wall, abs=0.005)
+
+    def test_the_8ms_case_would_not_have_caught_it(self):
+        """Documents why these tests use 66 ms: an 8 ms exposure moves the answer < 10 ms."""
+        assert 8000 / 1e6 < 0.01 < LONG_EXPOSURE_US / 1e6
 
     def test_implausible_sensor_time_falls_back_to_the_call(self, agent, tmp_path, monkeypatch):
+        controls = _long_exposure_camera(monkeypatch)
         _stamp_frames(monkeypatch, offset_s=-3600)  # wrong clock assumption: an hour off
-        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), controls)
         assert out["timing_source"] == "call"
         assert out["capture_time_mid"] == pytest.approx(
             (out["capture_time_start"] + out["capture_time_end"]) / 2
         )
 
-    def test_missing_sensor_timestamp_falls_back_to_the_call(self, agent, tmp_path):
-        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+    def test_missing_sensor_timestamp_falls_back_to_the_call(self, agent, tmp_path, monkeypatch):
+        controls = _long_exposure_camera(monkeypatch)
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), controls)
         assert out["timing_source"] == "call"  # the fake reports no SensorTimestamp
+
+    def test_missing_exposure_time_falls_back_to_the_call(self, agent, tmp_path, monkeypatch):
+        """Without the exposure time the start cannot be derived; do not guess it."""
+        controls = _long_exposure_camera(monkeypatch)
+        _stamp_frames(monkeypatch, offset_s=-0.4, drop=("ExposureTime",))
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), controls)
+        assert out["timing_source"] == "call"
 
 
 class TestAgentFlush:
@@ -958,7 +1074,12 @@ class TestAgentFlush:
 
 
 class TestAgentCalibrate:
-    def _dark_scene(self, monkeypatch, exposure=66654, gain=16.0, frame_duration=66667):
+    """AT AE LIMIT: both exposure and gain pinned at AE's own caps (tuning file)."""
+
+    # imx477 / Pi 4 measured: frame duration 85335 us, sensor gain max 22.26,
+    # AE tuning caps 66666 us and gain 16.
+    def _scene(self, monkeypatch, exposure=66654, gain=16.0, frame_duration=85335,
+               sensor_gain_max=22.26):
         orig = _FakePicamera2.__init__
 
         def init(self):
@@ -966,25 +1087,103 @@ class TestAgentCalibrate:
             self.metadata.update(
                 ExposureTime=exposure, AnalogueGain=gain, FrameDuration=frame_duration
             )
-            self.camera_controls = {"AnalogueGain": (1.0, 16.0, 1.0)}
+            self.camera_controls = {"AnalogueGain": (1.0, sensor_gain_max, 1.0)}
 
         monkeypatch.setattr(_FakePicamera2, "__init__", init)
 
-    def test_flags_ae_running_out_of_range(self, agent, tmp_path, monkeypatch):
-        self._dark_scene(monkeypatch)
+    @pytest.fixture(autouse=True)
+    def _reset_tuning(self, monkeypatch):
+        monkeypatch.setattr(_FakePicamera2, "tuning_file_error", None)
+        monkeypatch.setattr(_FakePicamera2, "tuning_channels", False)
+
+    def test_flags_both_pinned_at_aes_caps(self, agent, tmp_path, monkeypatch):
+        self._scene(monkeypatch)  # like sirius: 66654 us and gain 16.0
         out = agent.calibrate(str(tmp_path), warmup_s=0.0)
         assert out["converged"] is True  # converged, yet no range left
-        assert len(out["at_limit"]) == 2
-        assert any("frame-duration" in m for m in out["at_limit"])
-        assert any("sensor maximum" in m for m in out["at_limit"])
+        assert out["ae_caps"] == {"exposure_us": 66666.0, "gain": 16.0}
+        (message,) = out["at_limit"]
+        assert "AE tuning" in message and "66666" in message and "gain 16.00" in message
+        assert "sensor maximum" not in message  # AE's cap (16) is the binding one, not 22.26
 
-    def test_no_limit_flag_with_headroom(self, agent, tmp_path, monkeypatch):
-        self._dark_scene(monkeypatch, exposure=8000, gain=2.0)
+    def test_the_old_thresholds_could_never_fire_for_these_values(self):
+        """66654 us is 78% of the 85335 us frame, and gain 16 is 72% of 22.26."""
+        assert 66654 / 85335 < 0.95 and 16.0 / 22.26 < 0.95
+
+    def test_exposure_at_its_cap_alone_is_not_flagged(self, agent, tmp_path, monkeypatch):
+        self._scene(monkeypatch, gain=13.1)  # like antares: AE still has gain to spend
         assert agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"] == []
 
-    def test_unknown_gain_maximum_does_not_break_calibration(self, agent, tmp_path, monkeypatch):
+    def test_gain_at_its_cap_alone_is_not_flagged(self, agent, tmp_path, monkeypatch):
+        self._scene(monkeypatch, exposure=8000, gain=16.0)
+        assert agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"] == []
+
+    def test_no_flag_with_headroom(self, agent, tmp_path, monkeypatch):
+        self._scene(monkeypatch, exposure=8000, gain=2.0)
+        assert agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"] == []
+
+    def test_the_cap_is_the_smaller_of_tuning_and_frame_duration(self, agent, tmp_path, monkeypatch):
+        self._scene(monkeypatch, exposure=49000, gain=16.0, frame_duration=50000)
+        (message,) = agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"]
+        assert "frame duration" in message and "50000" in message
+
+    def test_the_gain_cap_is_the_smaller_of_tuning_and_sensor_maximum(self, agent, tmp_path, monkeypatch):
+        self._scene(monkeypatch, exposure=66654, gain=10.0, sensor_gain_max=10.0)
+        (message,) = agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"]
+        assert "sensor maximum" in message
+
+    def test_tuning_with_channels_is_read(self, agent, tmp_path, monkeypatch):
+        monkeypatch.setattr(_FakePicamera2, "tuning_channels", True)
+        self._scene(monkeypatch)
+        assert agent.calibrate(str(tmp_path), warmup_s=0.0)["ae_caps"]["gain"] == 16.0
+
+    def test_unreadable_tuning_file_falls_back_and_does_not_fail_calibration(
+        self, agent, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(_FakePicamera2, "tuning_file_error", FileNotFoundError("imx477.json"))
+        self._scene(monkeypatch)  # 66654 / 16.0 are well inside the hardware limits
+        out = agent.calibrate(str(tmp_path), warmup_s=0.0)
+        assert out["ae_caps"] == {} and out["at_limit"] == [] and "error" not in out
+        assert out["exposure_time_us"] == 66654 and Path(out["filename"]).exists()
+
+    def test_fallback_still_flags_values_at_the_hardware_limits(self, agent, tmp_path, monkeypatch):
+        monkeypatch.setattr(_FakePicamera2, "tuning_file_error", ValueError("bad json"))
+        self._scene(monkeypatch, exposure=85000, gain=22.0)
+        (message,) = agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"]
+        assert "frame duration" in message and "sensor maximum" in message
+
+    def test_unknown_caps_flag_nothing(self, agent, tmp_path, monkeypatch):
+        """With one side's cap unknowable it cannot be said that both are pinned."""
+        monkeypatch.setattr(_FakePicamera2, "tuning_file_error", OSError("no file"))
         monkeypatch.setattr(agent, "_control_max", lambda cam, name: None)
+        self._scene(monkeypatch)
         assert agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"] == []
+
+    def test_a_camera_without_a_model_falls_back(self, agent, tmp_path, monkeypatch):
+        orig = _FakePicamera2.__init__
+
+        def init(self):
+            orig(self)
+            self.camera_properties = {}
+
+        monkeypatch.setattr(_FakePicamera2, "__init__", init)
+        out = agent.calibrate(str(tmp_path), warmup_s=0.0)
+        assert out["ae_caps"] == {} and "error" not in out
+
+    def test_the_tuning_file_name_comes_from_the_camera(self, agent, tmp_path, monkeypatch):
+        names = []
+        orig = _FakePicamera2.load_tuning_file.__func__
+
+        def load(cls, name, dir=None):
+            names.append(name)
+            return orig(cls, name, dir)
+
+        monkeypatch.setattr(_FakePicamera2, "load_tuning_file", classmethod(load))
+        agent.calibrate(str(tmp_path), warmup_s=0.0)
+        assert names == ["imx477.json"]
+
+    def test_calibration_keeps_the_default_still_configuration(self, agent, tmp_path):
+        agent.calibrate(str(tmp_path), warmup_s=0.0)
+        assert _FakePicamera2.instances[0].config_kwargs == {}  # buffers are for locked captures
 
     def test_samples_a_minimum_number_of_frames_over_the_window(self, agent, tmp_path):
         out = agent.calibrate(str(tmp_path), warmup_s=0.0)

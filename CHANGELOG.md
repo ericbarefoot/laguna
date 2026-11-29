@@ -14,22 +14,27 @@ them into a dated release section when you cut a version.
 - **Fixed exposure and white balance for the Pi cameras.** Until now the Pi agent left libcamera's auto-exposure and
   auto-white-balance on, restarted for every frame, so brightness and colour drifted through a run. New
   `pi_cameras.exposure:` config (`mode: auto | manual | calibrated`; default `auto`, so existing configs are
-  unchanged). `laguna-picam calibrate` lets AE/AWB converge on every Pi under the real lighting, shows the values and
-  preview frames, and — only after confirmation, and only if every camera succeeded — saves a calibration file that
-  `mode: calibrated` applies to every capture. An existing calibration file is never overwritten without
-  `--overwrite`. A locked mode never falls back to auto: a missing or incomplete calibration stops the run from
-  starting, and an agent without `picamera2` fails the capture instead of taking an auto-exposed frame.
-  Each capture's reported exposure time, gain and colour gains are recorded in the event log, with an
-  `exposure_mismatch` warning if a frame differs from what was commanded; `exposure_settings` is logged at run start.
-  A locked capture whose exposure starts more than half a frame duration plus 50 ms from its target, early or late,
-  logs `capture_off_target`, and locked modes default to a 10 s lead time. The agent asks picamera2 for the first frame
-  that starts exposing after target minus half a frame (`capture_request(flush=...)`) so the frame start lands near the
-  target instead of anywhere in the preceding frames. A calibration with an unconverged camera is not saved without `--allow-unconverged`, and `--overwrite` keeps
-  the old file as `<name>.<utc>.bak`.
-  Locked captures take their times from the sensor's exposure timestamp (`timing_source: sensor`) rather than the
-  time of the capture call, which could be hundreds of ms off. `calibrate` reports `AT AE LIMIT` when AE converged only
-  by running out of range, and removes the preview from the Pi after a verified download.
-  `laguna-picam snap/stream` take `--locked` (or `--shutter-us/--gain/--awbgains`) to preview with the same settings.
+  unchanged).
+  - **Calibrate, then apply.** `laguna-picam calibrate` lets AE/AWB converge on every Pi under the real lighting, shows
+    the values and preview frames, and — only after confirmation, and only if every camera succeeded and converged —
+    saves a calibration file that `mode: calibrated` applies to every capture. An existing file is never replaced
+    without `--overwrite`, and then the old one is kept as `<name>.<utc>.bak`; an unconverged camera blocks the save
+    without `--allow-unconverged`. The preview is removed from the Pi after a verified download.
+  - **`AT AE LIMIT`.** `calibrate` warns when exposure **and** gain are both pinned at AE's own caps, read from the
+    camera's libcamera tuning file (an imx477 stops at a 66666 µs shutter and gain 16, inside its 85 ms frame and
+    22.26 gain maximum, so limits taken from the sensor never fired). Exposure at its cap alone is normal. Falls back to
+    the hardware limits if the tuning file cannot be read.
+  - **Never falls back to auto.** A missing or incomplete calibration stops the run from starting, and an agent without
+    `picamera2` fails the capture instead of taking an auto-exposed frame.
+  - **Records what happened.** Each capture's reported exposure time, gain and colour gains are in the event log, with
+    `exposure_mismatch` if a frame differs from what was commanded; `exposure_settings` is logged at run start.
+  - **Aims the shutter.** Locked captures use four frame buffers (picamera2's default of one delivers frames every
+    2nd-3rd frame period, up to ~250 ms late) and ask picamera2 for the first frame that starts exposing after target
+    minus half a frame (`capture_request(flush=...)`). Frame times come from the sensor timestamp
+    (`timing_source: sensor`), taken, as picamera2 does, to be one exposure after the exposure began; this convention is
+    not yet checked against an external clock. A frame whose exposure starts more than half a frame duration plus 50 ms
+    from its target, early or late, logs `capture_off_target`. Locked modes default to a 10 s lead time.
+  - `laguna-picam snap/stream` take `--locked` (or `--shutter-us/--gain/--awbgains`) to preview with the same settings.
   See `docs/subsystems/camera.md`.
 
 ### Changed
