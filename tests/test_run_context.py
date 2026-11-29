@@ -104,8 +104,8 @@ class TestCameraRunDirectoryRouting:
 
         from laguna.experiment.runner import setup_run
 
-        if run_dir:
-            body.setdefault("timing", {"run_dir": str(tmp_path / "runs")})
+        # run_dir defaults to ./runs, so "no run directory" has to be asked for.
+        body.setdefault("timing", {})["run_dir"] = str(tmp_path / "runs") if run_dir else None
         path = tmp_path / "cfg.yaml"
         path.write_text(yaml.safe_dump(body))
         return setup_run(str(path), simulate=True)
@@ -262,8 +262,20 @@ class TestFlumeLabIntegration:
     def test_a_run_id_exists_from_construction(self):
         assert FlumeLab().run.run_id
 
-    def test_run_dir_off_unless_configured(self):
-        assert FlumeLab().run.directory is None
+    def test_run_dir_defaults_to_runs_in_the_working_directory(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        lab = FlumeLab()
+        assert lab.run.root == Path("runs")
+        assert lab.run.directory == Path("runs") / lab.run.run_id
+        assert (tmp_path / "runs" / lab.run.run_id).is_dir()
+
+    def test_a_null_run_dir_turns_the_run_directory_off(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        cfg = tmp_path / "cfg.yaml"
+        cfg.write_text("timing:\n  run_dir: null\n")
+        lab = FlumeLab(str(cfg))
+        assert lab.run.directory is None
+        assert not (tmp_path / "runs").exists()
 
     def test_pause_and_resume_are_recorded(self):
         lab = FlumeLab()

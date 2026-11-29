@@ -33,6 +33,15 @@ them into a dated release section when you cut a version.
   See `docs/subsystems/camera.md`.
 
 ### Changed
+- **Breaking: the run directory is on by default (`timing.run_dir: ./runs`).** Starting a run used to scatter files
+  through the working directory (`./captures/...`, `./data/scans/`, no manifest, no `laguna.log`). Each run now gets
+  `./runs/<run_id>/` holding `run.json`, `laguna.log`, `gocator/`, `dslr_cameras/<camera>/` and `pi_cameras/<host>/`.
+  A subsystem's own `output_dir` still wins; set `timing.run_dir: null` to restore the old behaviour. Every
+  `FlumeLab()` now creates its run folder, including in scripts and notebooks. The event log and checkpoint stay at
+  their cwd-relative paths on purpose, so a resume can still find the checkpoint under a new `run_id`. `/runs/` is
+  gitignored. Existing configs that set `run_dir` are unaffected.
+- **The test suite runs each test in its own empty working directory and fails the session if it writes
+  `experiment_events*.csv`, `experiment_checkpoint.json`, `runs/`, `captures/` or `logs/` in the repo root (#105).**
 - **Breaking: Pi frames get one subdirectory per Pi, and the DSLR file-name convention.** A frame is now
   `<output_dir>/<host>/<host>_t<runtime>_<UTC wall time>.jpg`, e.g.
   `pi_cameras/antares.laguna/antares.laguna_t0000012.5_20261129T062852.465Z.jpg`. It was a flat

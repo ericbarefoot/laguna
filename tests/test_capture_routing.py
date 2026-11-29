@@ -36,8 +36,8 @@ def _write(tmp_path, body, run_dir=True):
     # working directory across runs, which would leak rows between tests.
     timing = body.setdefault("timing", {})
     timing["event_log"] = str(tmp_path / "events.csv")
-    if run_dir:
-        timing["run_dir"] = str(tmp_path / "runs")
+    # run_dir defaults to ./runs, so "no run directory" has to be asked for.
+    timing["run_dir"] = str(tmp_path / "runs") if run_dir else None
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(body))
     return str(path)

@@ -324,9 +324,11 @@ Each subsystem resolves its output directory the same way, first match wins:
    `output_dir`) — a deliberate choice such as a separate drive, so it beats
    everything, run directory included.
 2. **The run directory**: `<timing.run_dir>/<run_id>/pi_cameras/` for the Pi array,
-   `.../dslr_cameras/<camera>/` for each DSLR, when `timing.run_dir` is set. This
+   `.../dslr_cameras/<camera>/` for each DSLR. `timing.run_dir` defaults to
+   `./runs`, so this is what you get unless you set an `output_dir` or turn the run
+   directory off with `run_dir: null`. This
    keeps a run's frames, scans and event log in one folder.
-3. **The default**: `./captures/pi` (`DEFAULT_PI_OUTPUT_DIR` in
+3. **The default**, only when `timing.run_dir` is null: `./captures/pi` (`DEFAULT_PI_OUTPUT_DIR` in
    `laguna.camera.network`) and `./captures/<camera>`
    (`DEFAULT_OUTPUT_DIR_TEMPLATE` in `laguna.camera.dslr`), relative to the working
    directory. Each default is defined once and used by both the real and the

@@ -4,13 +4,16 @@
 timing:
   checkpoint_file: ./experiment_checkpoint.json
   event_log: ./experiment_events.csv
-  # run_dir: ./runs           # Group each run's outputs under runs/<run_id>/ and
+  run_dir: ./runs             # DEFAULT. Group each run's outputs under runs/<run_id>/ and
                                # write a run.json manifest recording the piecewise
                                # runtime<->wall mapping (pauses shift them apart, so
                                # a scan file's timestamp cannot otherwise be converted
                                # back to experiment runtime once the process exits).
-                               # Omit to leave every subsystem writing exactly where
-                               # its own output_dir says — see laguna.run_context.
+                               # A subsystem's own output_dir still wins over it.
+                               # Set to null to switch it off, so every subsystem writes
+                               # to its own default directory — see laguna.run_context.
+                               # The event log and checkpoint stay where they are above:
+                               # a resume has to find the checkpoint from a new run_id.
 
 # weir/gauge/flow are MQTT clients of the confluence node on red.lab, not
 # direct USB serial — their topics default to `{mqtt.node_name}/...`
@@ -56,9 +59,9 @@ timing:
 #   lead_time: 5.0
 #   # output_dir: /mnt/frames    # optional. Where frames are written, first match wins:
 #   #                            #   1. this output_dir, if set (e.g. a separate drive)
-#   #                            #   2. <timing.run_dir>/<run_id>/pi_cameras/, when a run
-#   #                            #      directory is configured (usually what you want)
-#   #                            #   3. ./captures/pi
+#   #                            #   2. <timing.run_dir>/<run_id>/pi_cameras/ (run_dir
+#   #                            #      defaults to ./runs, so this is the usual case)
+#   #                            #   3. ./captures/pi, only if timing.run_dir is null
 #   # Scheduling (choose one):
 #   interval_s: 30              # capture every 30 s
 #   # trigger_at: [60, 120, 180]   # capture at these specific runtime seconds
