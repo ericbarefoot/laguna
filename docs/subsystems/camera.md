@@ -150,12 +150,16 @@ laguna-picam --config config/my_config.yaml calibrate
 
 Each Pi runs AE/AWB for `warmup_s` seconds (default 5), samples several frames
 and reports the median exposure time, gain and colour gains. A host whose
-frames still disagree by more than 5 % is marked `NOT CONVERGED` — wait for
-the scene to settle and run it again. A preview JPEG per camera is downloaded
+frames (sampled over a few seconds after the warm-up) still disagree by more
+than 5 % is marked `NOT CONVERGED` — wait for the scene to settle and run it
+again. A calibration with an unconverged camera is **not saved**, even with
+`--yes`, unless you pass `--allow-unconverged`; the interactive prompt names
+the unconverged cameras. A preview JPEG per camera is downloaded
 next to the calibration file (`<name>_previews/`); look at them, then confirm
 at the prompt. The values are written only if **every** camera calibrated and
 you confirm, so a calibration never covers some of the cameras. An existing
-file is not replaced unless you pass `--overwrite`.
+file is not replaced unless you pass `--overwrite`, and then the old one is
+kept beside it as `<name>.<utc>.bak`.
 
 The file is plain JSON (`format`, `hosts: {host: {exposure_time_us,
 analogue_gain, awb_gains}}`); edit a value by hand if you want a different
@@ -170,12 +174,24 @@ values with AE/AWB **off**.
   calibration file raises when the config is read, before the run starts. If
   the Pi has no `picamera2`, the capture fails (and is reported as a missed
   capture) rather than producing an auto-exposed frame.
-- The Pi opens the camera ~3 s before the target time so the fixed values have
-  taken effect; timing metadata still describes the actual capture.
+- The Pi opens the camera up to 6 s before the target time and discards frames
+  until the camera reports the requested values, so the shutter fires at the
+  target. Settling never runs past the target: if the values have not landed
+  by then, the frame is taken anyway and flagged `exposure_mismatch`. Because
+  camera start-up needs room, locked modes default to a **10 s lead time**
+  (5 s in `auto`); an explicit `lead_time` still wins. A locked frame captured
+  more than 100 ms after its target is kept but logs `capture_late`.
+- `FrameDurationLimits` is set to cover the requested exposure, since libcamera
+  clamps exposure to the frame duration. A sensor that still cannot reach it
+  (e.g. a long exposure on a camera that tops out lower) shows up as
+  `exposure_mismatch`.
+- `per_host:` entries naming a host that is not in `hosts:` are an error, not
+  ignored.
 - The agent returns what the camera *reported* for each frame. The event log's
   `capture` row carries `exposure_mode`, `exposure_time_us`, `analogue_gain` and
   `colour_gains`; a frame that differs from what was commanded (beyond sensor
-  quantisation, 5 %) also logs an `exposure_mismatch` warning. `exposure_settings`
+  quantisation, 5 %) also logs an `exposure_mismatch` warning. Those warnings
+  are logged before the image is downloaded, so a failed download does not lose them. `exposure_settings`
   at run start records the mode and values in force.
 - In `auto` mode with the legacy path, per-frame values are not available.
 

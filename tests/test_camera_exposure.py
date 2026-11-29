@@ -9,6 +9,7 @@ import importlib.util
 import json
 import math
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -173,10 +174,36 @@ class TestCalibrationFile:
             save_calibration(f, {"a": C2})
         assert f.read_text() == before
 
-    def test_overwrite_replaces_and_leaves_no_temp_files(self, tmp_path):
+    def test_overwrite_replaces_and_keeps_the_old_file_as_a_backup(self, tmp_path):
         f = save_calibration(tmp_path / "cal.json", {"a": C1})
         save_calibration(f, {"a": C2}, overwrite=True)
         assert load_calibration(f) == {"a": C2}
+        names = sorted(p.name for p in tmp_path.iterdir())
+        assert names[0] == "cal.json" and len(names) == 2 and names[1].endswith(".bak")
+        assert load_calibration(tmp_path / names[1]) == {"a": C1}  # no temp files left over
+
+    def test_two_overwrites_in_one_second_keep_both_backups(self, tmp_path):
+        f = save_calibration(tmp_path / "cal.json", {"a": C1})
+        save_calibration(f, {"a": C2}, overwrite=True)
+        save_calibration(f, {"a": C1}, overwrite=True)
+        assert len(list(tmp_path.glob("cal.json.*.bak"))) == 2
+
+    def test_exclusive_create_does_not_clobber_a_file_that_appears_late(self, tmp_path, monkeypatch):
+        """A writer that passed the exists() check must still lose the race."""
+        target = tmp_path / "cal.json"
+        real_exists = Path.exists
+
+        def racing_exists(self):
+            if self == target:
+                target.write_text("someone else's calibration")
+                monkeypatch.setattr(Path, "exists", real_exists)
+                return False  # the stale answer the racing writer saw
+            return real_exists(self)
+
+        monkeypatch.setattr(Path, "exists", racing_exists)
+        with pytest.raises(FileExistsError):
+            save_calibration(target, {"a": C1})
+        assert target.read_text() == "someone else's calibration"
         assert [p.name for p in tmp_path.iterdir()] == ["cal.json"]
 
     def test_empty_calibration_refused(self, tmp_path):
@@ -294,6 +321,64 @@ class TestCameraArrayExposure:
         assert arr.exposure.mode == "manual"
         assert arr.get_status()["exposure_mode"] == "manual"
 
+    def test_per_host_typo_is_an_error_not_silently_global(self):
+        with pytest.raises(ValueError, match="pi2.locl"):
+            CameraArray(
+                hosts=["pi1.local", "pi2.local"],
+                exposure=ExposureSettings.from_config(
+                    {**MANUAL, "per_host": {"pi2.locl": {"exposure_time_us": 12000}}}
+                ),
+            )
+
+    def test_locked_mode_defaults_to_a_longer_lead_time(self, monkeypatch):
+        leads = {}
+        for name, cfg in (("auto", None), ("locked", MANUAL)):
+            arr = _array(cfg)
+            monkeypatch.setattr(arr, "_measure_offsets", lambda: {})
+            seen = []
+            monkeypatch.setattr(
+                arr, "_run_capture_on_host",
+                lambda host, target, timeout=60.0, seen=seen: (
+                    seen.append(target - time.time()) or CaptureResult(hostname=host, success=True)
+                ),
+            )
+            arr.trigger_capture()
+            leads[name] = seen[0]
+        assert leads["locked"] > 8 and leads["auto"] < 6
+
+    def test_explicit_lead_time_still_wins_in_locked_mode(self, monkeypatch):
+        arr = _array(MANUAL)
+        monkeypatch.setattr(arr, "_measure_offsets", lambda: {})
+        seen = []
+        monkeypatch.setattr(
+            arr, "_run_capture_on_host",
+            lambda host, target, timeout=60.0: (
+                seen.append(target - time.time()) or CaptureResult(hostname=host, success=True)
+            ),
+        )
+        arr.trigger_capture(lead_time=2.0)
+        assert seen[0] < 3
+
+    def test_late_locked_capture_is_flagged_but_kept(self, monkeypatch):
+        arr = _array(MANUAL)
+        monkeypatch.setattr(arr, "_exec_agent", lambda *a: (_agent_ok(latency_ms=900.0), None))
+        r = arr._run_capture_on_host("pi1.local", 1.0)
+        assert r.success and "900" in r.timing_warning
+
+    def test_on_time_locked_capture_has_no_timing_warning(self, monkeypatch):
+        arr = _array(MANUAL)
+        monkeypatch.setattr(arr, "_exec_agent", lambda *a: (_agent_ok(latency_ms=5.0), None))
+        assert arr._run_capture_on_host("pi1.local", 1.0).timing_warning is None
+
+    def test_auto_mode_latency_is_not_flagged(self, monkeypatch):
+        """Auto mode's latency includes camera start-up and has always been large."""
+        arr = _array()
+        monkeypatch.setattr(
+            arr, "_exec_agent",
+            lambda *a: ({"filename": "f", "exposure_mode": "auto", "latency_ms": 900.0}, None),
+        )  # fmt: skip
+        assert arr._run_capture_on_host("pi1.local", 1.0).timing_warning is None
+
     def test_fetch_images_logs_exposure_and_mismatch(self, monkeypatch, tmp_path):
         arr = _array(MANUAL)
         log = _FakeEventLog()
@@ -321,10 +406,53 @@ class TestCameraArrayExposure:
         )  # fmt: skip
         arr.fetch_images([res], tmp_path)
         actions = [row[1] for row in log.rows]
-        assert actions == ["capture", "exposure_mismatch"]
-        assert "exposure_time_us=30000" in log.rows[0][3]
-        assert "colour_gains=1.9,1.6" in log.rows[0][3]
-        assert log.rows[1][3].count(" ") == 2  # host=, file=, detail= — no stray spaces
+        assert actions == ["exposure_mismatch", "capture"]
+        assert "exposure_time_us=30000" in log.rows[1][3]
+        assert "colour_gains=1.9,1.6" in log.rows[1][3]
+        assert log.rows[0][3].count(" ") == 2  # host=, file=, detail= — no stray spaces
+
+    def test_mismatch_and_late_warnings_survive_a_failed_fetch(self, monkeypatch, tmp_path):
+        arr = _array(MANUAL)
+        log = _FakeEventLog()
+        arr.attach_event_log(log, _FakeClock())
+
+        def broken(host):
+            raise OSError("sftp down")
+
+        monkeypatch.setattr(arr, "_connect", broken)
+        res = CaptureResult(
+            hostname="pi1.local", success=True, filename="/tmp/c.jpg", exposure_mode="locked",
+            exposure_warning="exposure_time_us 30000 != 8000", timing_warning="captured 900 ms late",
+        )  # fmt: skip
+        assert arr.fetch_images([res], tmp_path) == {}
+        assert [row[1] for row in log.rows] == ["exposure_mismatch", "capture_late"]
+        assert "file=/tmp/c.jpg" in log.rows[0][3]
+
+    def test_capture_rows_always_carry_the_exposure_mode(self, monkeypatch, tmp_path):
+        arr = _array(MANUAL)
+        log = _FakeEventLog()
+        arr.attach_event_log(log, _FakeClock())
+
+        class _Sftp:
+            def get(self, remote, local):
+                Path(local).write_bytes(b"x")
+
+            def close(self):
+                pass
+
+        class _Client:
+            def open_sftp(self):
+                return _Sftp()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(arr, "_connect", lambda h: _Client())
+        # locked, but the camera reported no values — must be visible, not blank
+        res = CaptureResult(hostname="pi1.local", success=True, filename="/tmp/c.jpg",
+                            exposure_mode="locked")  # fmt: skip
+        arr.fetch_images([res], tmp_path)
+        assert "exposure_mode=locked" in log.rows[0][3]
 
     def test_log_exposure_settings_locked_and_auto(self):
         log = _FakeEventLog()
@@ -442,6 +570,7 @@ def agent(monkeypatch):
     monkeypatch.setitem(sys.modules, "picamera2", fake)
     mod = _load_agent()
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "CALIBRATION_WINDOW_S", 0.0)
     return mod
 
 
@@ -450,19 +579,52 @@ CONTROLS = {"exposure_time_us": 8000, "analogue_gain": 2.0, "awb_gains": [1.9, 1
 
 class TestAgentLocked:
     def test_disables_ae_awb_and_applies_values_before_capture(self, agent, tmp_path):
-        out = agent.capture_at_time(agent.time.time(), str(tmp_path), CONTROLS)
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
         cam = _FakePicamera2.instances[0]
-        assert cam.controls == {
-            "AeEnable": False, "AwbEnable": False, "ExposureTime": 8000,
-            "AnalogueGain": 2.0, "ColourGains": (1.9, 1.6),
-        }  # fmt: skip
+        assert cam.controls["AeEnable"] is False and cam.controls["AwbEnable"] is False
+        assert cam.controls["ExposureTime"] == 8000 and cam.controls["AnalogueGain"] == 2.0
+        assert cam.controls["ColourGains"] == (1.9, 1.6)
         # settle frames are discarded between starting and capturing
         assert cam.calls.index("start") < cam.calls.index("capture_metadata") < cam.calls.index("save")
-        assert cam.calls.count("capture_metadata") == agent.SETTLE_FRAMES
+        assert cam.calls.count("capture_metadata") == agent.MIN_SETTLE_FRAMES
         assert cam.closed and (tmp_path / Path(out["filename"]).name).exists()
         assert out["exposure_mode"] == "locked"
         assert (out["exposure_time_us"], out["analogue_gain"]) == (8000, 2.0)
         assert out["colour_gains"] == [1.9, 1.6]
+
+    def test_frame_duration_limit_covers_the_requested_exposure(self, agent, tmp_path):
+        long_exposure = dict(CONTROLS, exposure_time_us=2_000_000)
+        # the fake camera never reports 2 s, so settling ends at the (near) target
+        agent.capture_at_time(agent.time.time() + 0.05, str(tmp_path), long_exposure)
+        lo, hi = _FakePicamera2.instances[0].controls["FrameDurationLimits"]
+        assert lo < hi and hi >= 2_000_000
+
+    def test_settling_waits_until_the_camera_reports_the_values(self, agent, tmp_path, monkeypatch):
+        reported = iter([30000, 30000, 30000, 30000, 8000] + [8000] * 20)
+
+        def md(self):
+            self.calls.append("capture_metadata")
+            return {"ExposureTime": next(reported), "AnalogueGain": 2.0, "ColourGains": (1.9, 1.6)}
+
+        monkeypatch.setattr(_FakePicamera2, "capture_metadata", md)
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+        # discards frames until the values land — not a fixed count
+        assert _FakePicamera2.instances[0].calls.count("capture_metadata") == 5
+        assert out["exposure_time_us"] == 8000
+
+    def test_settling_never_runs_past_the_target_time(self, agent, tmp_path, monkeypatch):
+        """If the values never land, capture at the target anyway — reported honestly."""
+        orig = _FakePicamera2.__init__
+
+        def init(self):
+            orig(self)
+            self.metadata["ExposureTime"] = 30000  # camera never reaches what was asked
+
+        monkeypatch.setattr(_FakePicamera2, "__init__", init)
+        target = agent.time.time() + 0.05
+        out = agent.capture_at_time(target, str(tmp_path), CONTROLS)
+        assert "error" not in out and out["exposure_time_us"] == 30000  # not hidden
+        assert out["latency_ms"] < 500  # did not keep settling long past the target
 
     def test_reports_what_the_camera_actually_used(self, agent, tmp_path, monkeypatch):
         orig = _FakePicamera2.__init__
@@ -514,6 +676,10 @@ class TestAgentLocked:
 
 
 class TestAgentCalibrate:
+    def test_samples_a_minimum_number_of_frames_over_the_window(self, agent, tmp_path):
+        out = agent.calibrate(str(tmp_path), warmup_s=0.0)
+        assert out["samples"] >= agent.CALIBRATION_MIN_SAMPLES
+
     def test_reports_median_values_and_convergence(self, agent, tmp_path):
         out = agent.calibrate(str(tmp_path), warmup_s=0.0)
         cam = _FakePicamera2.instances[0]
@@ -665,6 +831,30 @@ class TestPicamCalibrate:
         monkeypatch.setattr(picam.sys.stdin, "isatty", lambda: False)
         assert picam.main(["--config", str(cfg), "calibrate"]) == 1
         assert not cal.exists()
+
+    def test_yes_does_not_save_an_unconverged_camera(self, monkeypatch, tmp_path):
+        res = {"a.local": self._good("a.local"),
+               "b.local": self._good("b.local", converged=False)}  # fmt: skip
+        cfg, cal = self._setup(monkeypatch, tmp_path, res)
+        assert picam.main(["--config", str(cfg), "calibrate", "--yes"]) == 1
+        assert not cal.exists()
+
+    def test_allow_unconverged_saves_it(self, monkeypatch, tmp_path):
+        res = {"a.local": self._good("a.local"),
+               "b.local": self._good("b.local", converged=False)}  # fmt: skip
+        cfg, cal = self._setup(monkeypatch, tmp_path, res)
+        assert picam.main(["--config", str(cfg), "calibrate", "--yes", "--allow-unconverged"]) == 0
+        assert json.loads(cal.read_text())["notes"]["converged"] == {"a.local": True, "b.local": False}
+
+    def test_interactive_prompt_warns_about_unconverged_hosts(self, monkeypatch, tmp_path):
+        res = {"a.local": self._good("a.local"),
+               "b.local": self._good("b.local", converged=False)}  # fmt: skip
+        cfg, cal = self._setup(monkeypatch, tmp_path, res)
+        monkeypatch.setattr(picam.sys.stdin, "isatty", lambda: True)
+        prompts = []
+        monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or "n")
+        assert picam.main(["--config", str(cfg), "calibrate"]) == 1
+        assert "b.local NOT CONVERGED" in prompts[0] and not cal.exists()
 
     def test_existing_file_untouched_and_cameras_not_even_contacted(self, monkeypatch, tmp_path):
         cfg, cal = self._setup(monkeypatch, tmp_path, {}, existing=True)

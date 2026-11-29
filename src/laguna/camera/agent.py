@@ -35,15 +35,29 @@ from pathlib import Path
 
 # Open the camera this long before target_time so the fixed controls have
 # taken effect by the moment of capture; the timestamp then reflects the
-# shutter, not the camera start-up.
-PREOPEN_S = 3.0
+# shutter, not the camera start-up. Camera start-up plus settling can take
+# several seconds at still resolution, so this is generous; the coordinator
+# uses a longer lead time in locked modes to make room for it.
+PREOPEN_S = 6.0
 
-# Frames discarded after applying manual controls. Sensor exposure and gain
-# land a few frames after set_controls() because of pipeline latency.
-SETTLE_FRAMES = 8
+# Settling is bounded by time, never by frame count alone: after set_controls()
+# the agent discards frames until the camera reports the requested values (and
+# at least this many frames have gone by, since exposure and gain land a few
+# frames late), but gives up at target_time rather than capture late. A frame
+# that still differs is reported as it is and flagged by the coordinator.
+MIN_SETTLE_FRAMES = 3
+SETTLE_TOLERANCE = 0.05
 
-# Frames sampled at the end of calibration warm-up.
-CALIBRATION_SAMPLES = 8
+# Lower bound for FrameDurationLimits; libcamera clamps it to what the sensor
+# mode supports. The upper bound is derived from the requested exposure.
+FRAME_DURATION_MIN_US = 100
+FRAME_DURATION_MARGIN_US = 100_000
+
+# Calibration samples frames over at least this long, and at least this many
+# frames, after the warm-up, so slow AE drift shows up as spread.
+CALIBRATION_WINDOW_S = 3.0
+CALIBRATION_MIN_SAMPLES = 8
+CALIBRATION_MAX_WINDOW_S = 30.0
 
 # Relative spread (max-min)/median across the sampled frames at or below
 # which AE/AWB are considered converged.
@@ -104,6 +118,21 @@ def _check_controls(controls: dict) -> dict:
     return {"exposure_time_us": int(round(t)), "analogue_gain": g, "awb_gains": (r, b)}
 
 
+def _controls_applied(metadata: dict, fixed: dict) -> bool:
+    """True if a frame's reported values match the requested fixed controls."""
+    got = _frame_values(metadata)
+    cg = got["colour_gains"]
+    if got["exposure_time_us"] is None or got["analogue_gain"] is None or cg is None:
+        return False
+    pairs = (
+        (got["exposure_time_us"], fixed["exposure_time_us"]),
+        (got["analogue_gain"], fixed["analogue_gain"]),
+        (cg[0], fixed["awb_gains"][0]),
+        (cg[1], fixed["awb_gains"][1]),
+    )
+    return all(abs(g - w) <= SETTLE_TOLERANCE * abs(w) for g, w in pairs)
+
+
 def _wait_until(target_time: float) -> None:
     """Sleep until the wall-clock time ``target_time``."""
     wait = target_time - time.time()
@@ -145,12 +174,25 @@ def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict
                 "ExposureTime": fixed["exposure_time_us"],
                 "AnalogueGain": fixed["analogue_gain"],
                 "ColourGains": fixed["awb_gains"],
+                # libcamera clamps exposure to the frame duration, and the
+                # still configuration's default limits are short.
+                "FrameDurationLimits": (
+                    FRAME_DURATION_MIN_US,
+                    fixed["exposure_time_us"] + FRAME_DURATION_MARGIN_US,
+                ),
             }
         )
         cam.start()
-        for _ in range(SETTLE_FRAMES):
-            cam.capture_metadata()
-        _log(f"Controls applied, waiting for target_time (T{target_time - time.time():+.3f}s)")
+        frames = 0
+        while True:
+            metadata = cam.capture_metadata()
+            frames += 1
+            if frames >= MIN_SETTLE_FRAMES and _controls_applied(metadata, fixed):
+                break
+            if time.time() >= target_time:
+                _log(f"WARNING: target reached after {frames} frames before controls settled")
+                break
+        _log(f"Controls settled after {frames} frames (T{target_time - time.time():+.3f}s)")
         _wait_until(target_time)
 
         filename = str(out / f"capture_{_timestamp_name(target_time)}.jpg")
@@ -263,7 +305,9 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
 
     Args:
         output_dir: Directory for the preview frame.
-        warmup_s: Seconds to run with AE/AWB on before sampling.
+        warmup_s: Seconds to run with AE/AWB on before sampling. Sampling then
+            continues for a further CALIBRATION_WINDOW_S, so drift during that
+            window counts against convergence.
 
     Returns:
         A dict with exposure_time_us, analogue_gain, colour_gains (medians over
@@ -287,7 +331,15 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
         while time.time() < deadline:
             cam.capture_metadata()
 
-        samples = [_frame_values(cam.capture_metadata()) for _ in range(CALIBRATION_SAMPLES)]
+        samples = []
+        window_start = time.time()
+        while True:
+            samples.append(_frame_values(cam.capture_metadata()))
+            elapsed = time.time() - window_start
+            if elapsed >= CALIBRATION_MAX_WINDOW_S:
+                break
+            if elapsed >= CALIBRATION_WINDOW_S and len(samples) >= CALIBRATION_MIN_SAMPLES:
+                break
         if any(s["exposure_time_us"] is None or s["analogue_gain"] is None
                or s["colour_gains"] is None for s in samples):
             return {"error": "camera did not report ExposureTime/AnalogueGain/ColourGains"}

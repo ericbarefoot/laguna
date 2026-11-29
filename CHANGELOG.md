@@ -21,6 +21,9 @@ them into a dated release section when you cut a version.
   starting, and an agent without `picamera2` fails the capture instead of taking an auto-exposed frame.
   Each capture's reported exposure time, gain and colour gains are recorded in the event log, with an
   `exposure_mismatch` warning if a frame differs from what was commanded; `exposure_settings` is logged at run start.
+  A locked capture that fires more than 100 ms late logs `capture_late`, and locked modes default to a 10 s lead
+  time. A calibration with an unconverged camera is not saved without `--allow-unconverged`, and `--overwrite` keeps
+  the old file as `<name>.<utc>.bak`.
   `laguna-picam snap/stream` take `--locked` (or `--shutter-us/--gain/--awbgains`) to preview with the same settings.
   See `docs/subsystems/camera.md`.
 

@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -273,10 +274,19 @@ class ExposureSettings:
         """Check every host has controls, so a gap is found before the run.
 
         Raises:
-            ValueError: Naming each host with no controls.
+            ValueError: Naming each host with no controls, or a ``per_host``
+                entry that matches no configured host (a typo would otherwise
+                leave that Pi on the global values with no error).
         """
         if self.mode == "auto":
             return
+        hosts = list(hosts)
+        unknown = sorted(set(self.per_host) - set(hosts))
+        if unknown:
+            raise ValueError(
+                f"pi_cameras.exposure.per_host names {', '.join(unknown)}, "
+                f"which is not in pi_cameras.hosts"
+            )
         missing = []
         for host in hosts:
             try:
@@ -301,7 +311,8 @@ def save_calibration(
     """Write a calibration file.
 
     A calibration file is part of a run's record, so an existing one is never
-    replaced unless ``overwrite`` is set.
+    replaced unless ``overwrite`` is set, and when it is, the old file is kept
+    beside it as ``<name>.<utc>.bak``.
 
     Args:
         path: Destination file.
@@ -329,18 +340,58 @@ def save_calibration(
     if notes:
         doc["notes"] = dict(notes)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Write-then-rename so a crash never leaves half a calibration where a
-    # run would later read it.
+    # Write to a temp file first so a crash never leaves half a calibration
+    # where a run would later read it.
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(doc, f, indent=2)
             f.write("\n")
-        os.replace(tmp, path)
+        if overwrite:
+            if path.exists():
+                _keep_backup(path)
+            os.replace(tmp, path)
+        else:
+            # os.link fails if the destination exists, so two writers racing
+            # past the check above cannot both win.
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                raise FileExistsError(
+                    f"{path} already exists; pass overwrite=True to replace it"
+                ) from None
+            except OSError:
+                # Filesystem without hard links: fall back to check-then-rename.
+                if path.exists():
+                    raise FileExistsError(
+                        f"{path} already exists; pass overwrite=True to replace it"
+                    ) from None
+                os.replace(tmp, path)
+            Path(tmp).unlink(missing_ok=True)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
     return path
+
+
+def _keep_backup(path: Path) -> Path:
+    """Keep the file about to be replaced as ``<name>.<utc>.bak`` beside it.
+
+    A calibration records how a run's frames were exposed, so replacing one
+    must not destroy the old values. A hard link keeps it atomic: ``path``
+    is never absent.
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    backup = path.with_name(f"{path.name}.{stamp}.bak")
+    n = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.{stamp}-{n}.bak")
+        n += 1
+    try:
+        os.link(path, backup)
+    except OSError:
+        shutil.copy2(path, backup)
+    return backup
 
 
 def load_calibration(path: os.PathLike | str) -> Dict[str, ExposureControls]:

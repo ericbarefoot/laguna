@@ -187,8 +187,12 @@ def calibrate(settings: dict, args: argparse.Namespace, user: str, key: Optional
     """Run the operator calibration: converge AE/AWB on every Pi, confirm, save.
 
     Nothing is written unless every camera calibrated and the operator
-    confirms, so a calibration file never covers only some of the cameras. An
-    existing file is left untouched unless ``--overwrite`` is given.
+    confirms, so a calibration file never covers only some of the cameras. A
+    camera whose AE/AWB had not converged blocks the save unless
+    ``--allow-unconverged`` is given, even with ``--yes``: a scripted run during
+    lamp warm-up must not fix every later frame at the wrong exposure. An
+    existing file is left untouched unless ``--overwrite`` is given (the old
+    one is then kept as a ``.bak``).
 
     Returns:
         Process exit code (0 if a calibration was saved).
@@ -235,12 +239,21 @@ def calibrate(settings: dict, args: argparse.Namespace, user: str, key: Optional
         print("\nNot saved: a calibration must cover every camera.", file=sys.stderr)
         return 1
 
+    unconverged = [h for h in array.hosts if not results[h].converged]
+    if unconverged and not args.allow_unconverged:
+        if args.yes or not sys.stdin.isatty():
+            print(f"\nNot saved: {', '.join(unconverged)} had not converged (lighting still "
+                  "changing?). Wait for it to settle and re-run, or pass --allow-unconverged.",
+                  file=sys.stderr)  # fmt: skip
+            return 1
+
     if not args.yes:
         if not sys.stdin.isatty():
             print("\nNot saved: confirmation needed (run interactively, or pass --yes).",
                   file=sys.stderr)  # fmt: skip
             return 1
-        reply = input(f"\nCheck the previews, then save these to {path}? [y/N] ")
+        warn = (f"WARNING: {', '.join(unconverged)} NOT CONVERGED. " if unconverged else "")
+        reply = input(f"\n{warn}Check the previews, then save these to {path}? [y/N] ")
         if reply.strip().lower() not in ("y", "yes"):
             print("Not saved.")
             return 1
@@ -337,6 +350,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--warmup-s", type=float, help="AE/AWB warm-up seconds (default: from config, else 5)")
     c.add_argument("--overwrite", action="store_true", help="replace an existing calibration file")
     c.add_argument("-y", "--yes", action="store_true", help="save without the interactive confirmation")
+    c.add_argument("--allow-unconverged", action="store_true",
+                   help="save even if a camera's AE/AWB had not converged")  # fmt: skip
     return p
 
 

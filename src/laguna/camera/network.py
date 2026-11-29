@@ -60,6 +60,15 @@ DEFAULT_CAMERAS = ["antares.laguna", "sirius.laguna"]
 DEFAULT_SSH_USER = "pi"
 DEFAULT_LEAD_TIME = 5.0
 
+#: Default lead time when exposure is locked. SSH connect and agent deploy use
+#: part of the lead, and the Pi then needs time to open the camera and let the
+#: fixed values take effect before the target; 5 s is not reliably enough.
+LOCKED_LEAD_TIME = 10.0
+
+#: A locked capture later than this after its target is flagged: cameras that
+#: are each late by a different amount are no longer simultaneous.
+LATE_CAPTURE_MS = 100.0
+
 
 @dataclass
 class CaptureResult:
@@ -83,6 +92,8 @@ class CaptureResult:
         colour_gains: ``[red, blue]`` white-balance gains reported for the frame.
         exposure_warning: Set when a locked capture's reported values differ from
             what was commanded; the frame is kept but should not be trusted.
+        timing_warning: Set when a locked capture fired later than LATE_CAPTURE_MS
+            after its target (the frame is kept; simultaneity is degraded).
     """
 
     hostname: str
@@ -100,6 +111,7 @@ class CaptureResult:
     analogue_gain: Optional[float] = None
     colour_gains: Optional[List[float]] = None
     exposure_warning: Optional[str] = None
+    timing_warning: Optional[str] = None
 
 
 @dataclass
@@ -351,6 +363,12 @@ class CameraArray(SubsystemLogging):
                 result.exposure_warning = compare_controls(
                     controls, result.exposure_time_us, result.analogue_gain, result.colour_gains
                 )
+            # A late frame is still data, so it is kept and flagged rather than failed.
+            if result.latency_ms is not None and result.latency_ms > LATE_CAPTURE_MS:
+                result.timing_warning = (
+                    f"captured {result.latency_ms:.0f} ms after target "
+                    f"(limit {LATE_CAPTURE_MS:.0f} ms) — lead time too short for this camera?"
+                )
         return result
 
     def calibrate(self, warmup_s: Optional[float] = None) -> Dict[str, CalibrationResult]:
@@ -565,12 +583,20 @@ class CameraArray(SubsystemLogging):
                 logger.debug("clock sync  %s: FAILED (%s), assuming offset=0", hostname, exc)
         return offsets
 
-    def trigger_capture(self, lead_time: float = DEFAULT_LEAD_TIME) -> List[CaptureResult]:
+    def trigger_capture(self, lead_time: Optional[float] = None) -> List[CaptureResult]:
         """Trigger simultaneous capture on all cameras.
+
+        Args:
+            lead_time: Seconds from now to the capture instant. Default:
+                DEFAULT_LEAD_TIME, or LOCKED_LEAD_TIME when exposure is
+                locked (the Pis need time to apply the fixed values first).
 
         Measures per-host clock offsets then adjusts each camera's target
         timestamp so they all fire at the same wall-clock moment.
         """
+        if lead_time is None:
+            lead_time = LOCKED_LEAD_TIME if self.exposure.locked else DEFAULT_LEAD_TIME
+
         if self._simulated:
             # No real SSH/timing work — proves the schedule fires the
             # trigger, not that the cameras would actually agree on timing.
@@ -642,6 +668,10 @@ class CameraArray(SubsystemLogging):
         for result in results:
             if not result.success or not result.filename:
                 continue
+            # Warnings describe the frame on the Pi, so they are logged before
+            # (and independently of) the download: a failed fetch must not
+            # also lose the record that the frame was wrongly exposed or late.
+            self._log_frame_warnings(result)
             try:
                 client = self._connect(result.hostname)
                 sftp = client.open_sftp()
@@ -655,13 +685,6 @@ class CameraArray(SubsystemLogging):
                     "capture", host=result.hostname, file=str(local),
                     **self._exposure_fields(result),
                 )
-                if result.exposure_warning:
-                    self.log_event(
-                        "exposure_mismatch", level="WARNING", host=result.hostname,
-                        file=str(local),
-                        # Notes are space-separated key=value pairs.
-                        detail=result.exposure_warning.replace(" ", "_"),
-                    )
             except Exception as exc:
                 print(f"  [warn] Could not fetch image from {result.hostname}: {exc}")
 
@@ -671,16 +694,34 @@ class CameraArray(SubsystemLogging):
 
         return local_paths
 
+    def _log_frame_warnings(self, result: CaptureResult) -> None:
+        """Log exposure-mismatch / late-capture warnings for a captured frame."""
+        # Notes are space-separated key=value pairs, so no spaces in values.
+        if result.exposure_warning:
+            self.log_event(
+                "exposure_mismatch", level="WARNING", host=result.hostname,
+                file=result.filename, detail=result.exposure_warning.replace(" ", "_"),
+            )
+        if result.timing_warning:
+            self.log_event(
+                "capture_late", level="WARNING", host=result.hostname,
+                file=result.filename, detail=result.timing_warning.replace(" ", "_"),
+            )
+
     @staticmethod
     def _exposure_fields(result: CaptureResult) -> Dict[str, Any]:
-        """Event-log fields describing how a frame was exposed (empty if unknown)."""
-        if result.exposure_time_us is None:
-            return {}
-        fields: Dict[str, Any] = {
-            "exposure_mode": result.exposure_mode,
-            "exposure_time_us": result.exposure_time_us,
-            "analogue_gain": result.analogue_gain,
-        }
+        """Event-log fields describing how a frame was exposed.
+
+        ``exposure_mode`` is always present when the agent reported one, so a
+        locked capture whose values were not reported is visible as such.
+        """
+        fields: Dict[str, Any] = {}
+        if result.exposure_mode is not None:
+            fields["exposure_mode"] = result.exposure_mode
+        if result.exposure_time_us is not None:
+            fields["exposure_time_us"] = result.exposure_time_us
+        if result.analogue_gain is not None:
+            fields["analogue_gain"] = result.analogue_gain
         if result.colour_gains:
             fields["colour_gains"] = ",".join(f"{g:g}" for g in result.colour_gains)
         return fields
