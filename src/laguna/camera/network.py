@@ -19,7 +19,7 @@ import os
 import shlex
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -94,6 +94,9 @@ class CaptureResult:
             what was commanded; the frame is kept but should not be trusted.
         timing_warning: Set when a locked capture fired later than LATE_CAPTURE_MS
             after its target (the frame is kept; simultaneity is degraded).
+        timing_source: "sensor" if the times come from the sensor's own exposure
+            timestamp, "call" if they come from when the capture call was made
+            (which can be off by a frame period plus save time).
     """
 
     hostname: str
@@ -112,6 +115,7 @@ class CaptureResult:
     colour_gains: Optional[List[float]] = None
     exposure_warning: Optional[str] = None
     timing_warning: Optional[str] = None
+    timing_source: Optional[str] = None
 
 
 @dataclass
@@ -124,6 +128,9 @@ class CalibrationResult:
         controls: The converged values, ready to confirm and save.
         converged: True if the sampled frames agreed closely enough.
         spread: Largest relative max-min across the sampled frames.
+        at_limit: Ways AE ran out of range (exposure at the frame-duration
+            ceiling, gain at the sensor maximum): the scene is too dark to
+            expose well, even though the values converged.
         filename: Preview JPEG on the Pi (None on failure).
         local_preview: Where the preview was fetched to, if it was.
         error: Error message if calibration failed.
@@ -134,6 +141,7 @@ class CalibrationResult:
     controls: Optional[ExposureControls] = None
     converged: bool = False
     spread: Optional[float] = None
+    at_limit: List[str] = field(default_factory=list)
     filename: Optional[str] = None
     local_preview: Optional[Path] = None
     error: Optional[str] = None
@@ -349,6 +357,7 @@ class CameraArray(SubsystemLogging):
             capture_time_mid=data.get("capture_time_mid"),
             capture_duration_ms=data.get("capture_duration_ms"),
             latency_ms=data.get("latency_ms"),
+            timing_source=data.get("timing_source"),
             exposure_mode=data.get("exposure_mode"),
             exposure_time_us=data.get("exposure_time_us"),
             analogue_gain=data.get("analogue_gain"),
@@ -423,6 +432,7 @@ class CameraArray(SubsystemLogging):
                 controls=controls,
                 converged=bool(data.get("converged")),
                 spread=data.get("spread"),
+                at_limit=list(data.get("at_limit") or []),
                 filename=data.get("filename"),
             )
 
@@ -442,24 +452,47 @@ class CameraArray(SubsystemLogging):
     ) -> None:
         """Download each calibration preview JPEG so the operator can eyeball it.
 
-        Sets ``local_preview`` on each result that was fetched. A failed fetch
-        is reported on stdout and does not fail calibration.
+        Sets ``local_preview`` on each result that was fetched. Once the local
+        copy is non-empty and the same size as the Pi's, the Pi copy is
+        removed so previews do not pile up in the Pi's ``/tmp``. A failed fetch
+        is reported on stdout and does not fail calibration; the Pi copy is
+        then left in place.
         """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         for res in results.values():
             if not res.success or not res.filename:
                 continue
+            client = None
+            sftp = None
             try:
                 client = self._connect(res.hostname)
                 sftp = client.open_sftp()
                 local = output_dir / f"{res.hostname}_{Path(res.filename).name}"
+                remote_size = sftp.stat(res.filename).st_size
                 sftp.get(res.filename, str(local))
-                sftp.close()
-                client.close()
+                local_size = local.stat().st_size
+                if local_size == 0 or local_size != remote_size:
+                    raise OSError(
+                        f"incomplete download ({local_size} of {remote_size} bytes); Pi copy kept"
+                    )
                 res.local_preview = local
+                try:
+                    sftp.remove(res.filename)
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] Fetched %s, but could not remove remote file %s: %s",
+                        res.hostname, local.name, res.filename, exc,
+                    )
             except Exception as exc:
                 print(f"  [warn] Could not fetch preview from {res.hostname}: {exc}")
+            finally:
+                for closer in (sftp, client):
+                    if closer is not None:
+                        try:
+                            closer.close()
+                        except Exception:
+                            pass
 
     def log_exposure_settings(self) -> None:
         """Record the exposure mode (and fixed values) for each host in the event log.

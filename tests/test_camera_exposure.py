@@ -481,6 +481,67 @@ class TestCameraArrayExposure:
         auto.log_exposure_settings()
         assert "mode=auto" in log2.rows[0][3]
 
+    def test_timing_source_is_carried_to_the_result(self, monkeypatch):
+        arr = _array(MANUAL)
+        monkeypatch.setattr(
+            arr, "_exec_agent", lambda *a: (_agent_ok(timing_source="sensor"), None)
+        )
+        assert arr._run_capture_on_host("pi1.local", 1.0).timing_source == "sensor"
+
+    def _preview_array(self, monkeypatch, remote_size, local_bytes=b"jpg"):
+        arr = _array()
+        removed = []
+
+        class _Sftp:
+            def stat(self, remote):
+                return SimpleNamespace(st_size=remote_size)
+
+            def get(self, remote, local):
+                Path(local).write_bytes(local_bytes)
+
+            def remove(self, remote):
+                removed.append(remote)
+
+            def close(self):
+                pass
+
+        class _Client:
+            def open_sftp(self):
+                return _Sftp()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(arr, "_connect", lambda h: _Client())
+        return arr, removed
+
+    def test_calibration_preview_is_removed_from_the_pi_after_a_verified_fetch(
+        self, monkeypatch, tmp_path
+    ):
+        arr, removed = self._preview_array(monkeypatch, remote_size=3)
+        res = {"pi1.local": CalibrationResult(hostname="pi1.local", success=True, controls=C1,
+                                              filename="/tmp/laguna_captures/calibration_x.jpg")}  # fmt: skip
+        arr.fetch_calibration_previews(res, tmp_path)
+        assert res["pi1.local"].local_preview.read_bytes() == b"jpg"
+        assert removed == ["/tmp/laguna_captures/calibration_x.jpg"]
+
+    def test_short_preview_download_keeps_the_pi_copy(self, monkeypatch, tmp_path):
+        arr, removed = self._preview_array(monkeypatch, remote_size=999)
+        res = {"pi1.local": CalibrationResult(hostname="pi1.local", success=True, controls=C1,
+                                              filename="/tmp/laguna_captures/calibration_x.jpg")}  # fmt: skip
+        arr.fetch_calibration_previews(res, tmp_path)
+        assert res["pi1.local"].local_preview is None and removed == []
+
+    def test_calibrate_passes_at_limit_through(self, monkeypatch):
+        arr = _array()
+        monkeypatch.setattr(
+            arr, "_exec_agent",
+            lambda *a, **k: ({"exposure_time_us": 8000, "analogue_gain": 2.0,
+                              "colour_gains": [1.9, 1.6], "converged": True,
+                              "at_limit": ["gain 16 is at the sensor maximum (16)"]}, None),
+        )  # fmt: skip
+        assert arr.calibrate()["pi1.local"].at_limit == ["gain 16 is at the sensor maximum (16)"]
+
     def test_calibrate_collects_per_host_results(self, monkeypatch):
         arr = _array(hosts=("a.local", "b.local"))
 
@@ -688,7 +749,84 @@ class TestAgentLocked:
         assert out["exposure_mode"] == "auto" and taken and not _FakePicamera2.instances
 
 
+needs_boottime = pytest.mark.skipif(
+    not hasattr(time, "CLOCK_BOOTTIME"), reason="SensorTimestamp needs CLOCK_BOOTTIME (Linux)"
+)
+
+
+def _stamp_frames(monkeypatch, offset_s):
+    """Make the fake camera's saved frame carry a SensorTimestamp ``offset_s`` from now."""
+    orig = _FakePicamera2.capture_request
+
+    def request(self):
+        req = orig(self)
+        real = req.get_metadata
+
+        def md():
+            m = real()
+            m["SensorTimestamp"] = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + int(offset_s * 1e9)
+            return m
+
+        req.get_metadata = md
+        return req
+
+    monkeypatch.setattr(_FakePicamera2, "capture_request", request)
+
+
+@needs_boottime
+class TestAgentSensorTiming:
+    def test_times_come_from_the_sensor_not_the_capture_call(self, agent, tmp_path, monkeypatch):
+        _stamp_frames(monkeypatch, offset_s=-0.4)  # exposure began 400 ms before save returned
+        t0 = agent.time.time()
+        out = agent.capture_at_time(t0 + 30, str(tmp_path), CONTROLS)
+        assert out["timing_source"] == "sensor"
+        # start is ~0.4 s before "now"; mid is half the 8 ms exposure after that
+        assert out["capture_time_start"] == pytest.approx(agent.time.time() - 0.4, abs=0.1)
+        assert out["capture_time_mid"] - out["capture_time_start"] == pytest.approx(0.004, abs=1e-4)
+        assert out["latency_ms"] == pytest.approx((out["capture_time_start"] - (t0 + 30)) * 1000)
+
+    def test_implausible_sensor_time_falls_back_to_the_call(self, agent, tmp_path, monkeypatch):
+        _stamp_frames(monkeypatch, offset_s=-3600)  # wrong clock assumption: an hour off
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+        assert out["timing_source"] == "call"
+        assert out["capture_time_mid"] == pytest.approx(
+            (out["capture_time_start"] + out["capture_time_end"]) / 2
+        )
+
+    def test_missing_sensor_timestamp_falls_back_to_the_call(self, agent, tmp_path):
+        out = agent.capture_at_time(agent.time.time() + 30, str(tmp_path), CONTROLS)
+        assert out["timing_source"] == "call"  # the fake reports no SensorTimestamp
+
+
 class TestAgentCalibrate:
+    def _dark_scene(self, monkeypatch, exposure=66654, gain=16.0, frame_duration=66667):
+        orig = _FakePicamera2.__init__
+
+        def init(self):
+            orig(self)
+            self.metadata.update(
+                ExposureTime=exposure, AnalogueGain=gain, FrameDuration=frame_duration
+            )
+            self.camera_controls = {"AnalogueGain": (1.0, 16.0, 1.0)}
+
+        monkeypatch.setattr(_FakePicamera2, "__init__", init)
+
+    def test_flags_ae_running_out_of_range(self, agent, tmp_path, monkeypatch):
+        self._dark_scene(monkeypatch)
+        out = agent.calibrate(str(tmp_path), warmup_s=0.0)
+        assert out["converged"] is True  # converged, yet no range left
+        assert len(out["at_limit"]) == 2
+        assert any("frame-duration" in m for m in out["at_limit"])
+        assert any("sensor maximum" in m for m in out["at_limit"])
+
+    def test_no_limit_flag_with_headroom(self, agent, tmp_path, monkeypatch):
+        self._dark_scene(monkeypatch, exposure=8000, gain=2.0)
+        assert agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"] == []
+
+    def test_unknown_gain_maximum_does_not_break_calibration(self, agent, tmp_path, monkeypatch):
+        monkeypatch.setattr(agent, "_control_max", lambda cam, name: None)
+        assert agent.calibrate(str(tmp_path), warmup_s=0.0)["at_limit"] == []
+
     def test_samples_a_minimum_number_of_frames_over_the_window(self, agent, tmp_path):
         out = agent.calibrate(str(tmp_path), warmup_s=0.0)
         assert out["samples"] >= agent.CALIBRATION_MIN_SAMPLES
@@ -868,6 +1006,22 @@ class TestPicamCalibrate:
         monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or "n")
         assert picam.main(["--config", str(cfg), "calibrate"]) == 1
         assert "b.local NOT CONVERGED" in prompts[0] and not cal.exists()
+
+    def test_at_limit_is_printed_prompted_and_recorded(self, monkeypatch, tmp_path, capsys):
+        dark = CalibrationResult(hostname="b.local", success=True, controls=C1, converged=True,
+                                 spread=0.0, filename="/tmp/p.jpg",
+                                 at_limit=["gain 16.00 is at the sensor maximum (16)"])  # fmt: skip
+        res = {"a.local": self._good("a.local"), "b.local": dark}
+        cfg, cal = self._setup(monkeypatch, tmp_path, res)
+        monkeypatch.setattr(picam.sys.stdin, "isatty", lambda: True)
+        prompts = []
+        monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or "y")
+        assert picam.main(["--config", str(cfg), "calibrate"]) == 0
+        assert "AT AE LIMIT" in capsys.readouterr().out
+        assert "b.local AT AE LIMIT" in prompts[0]
+        assert json.loads(cal.read_text())["notes"]["at_limit"] == {
+            "b.local": ["gain 16.00 is at the sensor maximum (16)"]
+        }
 
     def test_existing_file_untouched_and_cameras_not_even_contacted(self, monkeypatch, tmp_path):
         cfg, cal = self._setup(monkeypatch, tmp_path, {}, existing=True)

@@ -162,7 +162,16 @@ again. A calibration with an unconverged camera is **not saved**, even with
 the unconverged cameras. A preview JPEG per camera is downloaded
 next to the calibration file (`<name>_previews/`); look at them, then confirm
 at the prompt. The values are written only if **every** camera calibrated and
-you confirm, so a calibration never covers some of the cameras. An existing
+you confirm, so a calibration never covers some of the cameras. A camera that
+prints `AT AE LIMIT` converged, but only because it ran out of range (exposure at
+the frame-duration ceiling, gain at the sensor maximum): the scene is too dark,
+and every locked frame will be under-exposed or noisy. Add light and
+re-calibrate. The previews are removed from the Pi's `/tmp` once downloaded.
+
+The calibrated brightness is not guaranteed to equal what `auto` produced
+before: calibration uses `picamera2`'s AE, while the legacy `auto` path uses
+`picamzero`. Compare the preview with a typical `auto` frame, and hand-edit the
+gain or exposure in the calibration file if you want it brighter. An existing
 file is not replaced unless you pass `--overwrite`, and then the old one is
 kept beside it as `<name>.<utc>.bak`.
 
@@ -186,6 +195,18 @@ values with AE/AWB **off**.
   camera start-up needs room, locked modes default to a **10 s lead time**
   (5 s in `auto`); an explicit `lead_time` still wins. A locked frame captured
   more than 100 ms after its target is kept but logs `capture_late`.
+- **Timing is the sensor's, not the call's.** In a locked capture the times come
+  from libcamera's `SensorTimestamp` (when the first row began exposing,
+  converted to wall time): `capture_time_start` is that instant,
+  `capture_time_mid` is the middle of the exposure, and `latency_ms` is start
+  minus target. If the timestamp is missing or maps outside the capture window,
+  the agent falls back to the time of the capture call and reports
+  `timing_source: call` — that fallback can be off by a frame period plus save
+  time. The cameras free-run, so which frame is returned is set by each Pi's
+  frame phase: expect `latency_ms` to scatter within about one frame duration
+  of the target (negative values are normal) and the cross-camera spread to be
+  of that order (~70 ms at a 66 ms frame), not a few milliseconds. Real
+  simultaneity tighter than a frame period needs hardware frame sync.
 - `FrameDurationLimits` is set to cover the requested exposure, since libcamera
   clamps exposure to the frame duration. A sensor that still cannot reach it
   (e.g. a long exposure on a camera that tops out lower) shows up as

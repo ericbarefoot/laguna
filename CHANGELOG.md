@@ -24,6 +24,9 @@ them into a dated release section when you cut a version.
   A locked capture that fires more than 100 ms late logs `capture_late`, and locked modes default to a 10 s lead
   time. A calibration with an unconverged camera is not saved without `--allow-unconverged`, and `--overwrite` keeps
   the old file as `<name>.<utc>.bak`.
+  Locked captures take their times from the sensor's exposure timestamp (`timing_source: sensor`) rather than the
+  time of the capture call, which could be hundreds of ms off. `calibrate` reports `AT AE LIMIT` when AE converged only
+  by running out of range, and removes the preview from the Pi after a verified download.
   `laguna-picam snap/stream` take `--locked` (or `--shutter-us/--gain/--awbgains`) to preview with the same settings.
   See `docs/subsystems/camera.md`.
 

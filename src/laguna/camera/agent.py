@@ -33,9 +33,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Open the camera this long before target_time so the fixed controls have
-# taken effect by the moment of capture; the timestamp then reflects the
-# shutter, not the camera start-up. Camera start-up plus settling can take
+# Open the camera this long before target_time so camera start-up and
+# settling are over before the target instead of delaying the capture. Camera
+# start-up plus settling can take
 # several seconds at still resolution, so this is generous; the coordinator
 # uses a longer lead time in locked modes to make room for it.
 PREOPEN_S = 6.0
@@ -52,6 +52,14 @@ SETTLE_TOLERANCE = 0.05
 # mode supports. The upper bound is derived from the requested exposure.
 FRAME_DURATION_MIN_US = 100
 FRAME_DURATION_MARGIN_US = 100_000
+
+# A SensorTimestamp converted to wall time is trusted only if it falls in the
+# window around the capture call; otherwise the call-based times are used.
+SENSOR_TIME_SLACK_S = 2.0
+
+# Calibration reports an AE limit when the converged exposure reaches this
+# fraction of the frame duration, or gain reaches this fraction of its maximum.
+AT_LIMIT_FRACTION = 0.95
 
 # Calibration samples frames over at least this long, and at least this many
 # frames, after the warm-up, so slow AE drift shows up as spread.
@@ -102,7 +110,38 @@ def _frame_values(metadata: dict) -> dict:
         "exposure_time_us": metadata.get("ExposureTime"),
         "analogue_gain": metadata.get("AnalogueGain"),
         "colour_gains": [float(cg[0]), float(cg[1])] if cg is not None else None,
+        "frame_duration_us": metadata.get("FrameDuration"),
     }
+
+
+def _sensor_wall_time(metadata: dict, t_before: float, t_after: float) -> "float | None":
+    """Wall-clock time the sensor began exposing the frame, or None if unusable.
+
+    ``capture_request()`` blocks until a frame arrives, so the time the call
+    was made says nothing reliable about when the shutter fired (the frame can
+    start up to a frame period earlier, and the call returns after readout and
+    save). libcamera's ``SensorTimestamp`` is the instant the first row was
+    exposed, in ns on CLOCK_BOOTTIME; the offset to wall time is read now.
+
+    Args:
+        metadata: Frame metadata from the request.
+        t_before: Wall time just before ``capture_request()``.
+        t_after: Wall time after the frame was saved.
+
+    Returns:
+        Wall time (s), or None if there is no timestamp, the platform has no
+        CLOCK_BOOTTIME, or the converted time falls outside the call window
+        (a wrong clock assumption is detected, not trusted).
+    """
+    ts = metadata.get("SensorTimestamp")
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    if ts is None or clock is None:
+        return None
+    wall = (time.time_ns() - time.clock_gettime_ns(clock) + int(ts)) / 1e9
+    if not (t_before - SENSOR_TIME_SLACK_S <= wall <= t_after + SENSOR_TIME_SLACK_S):
+        _log(f"WARNING: SensorTimestamp maps {wall - t_before:+.3f}s from the capture call; ignoring")
+        return None
+    return wall
 
 
 def _check_controls(controls: dict) -> dict:
@@ -131,6 +170,38 @@ def _controls_applied(metadata: dict, fixed: dict) -> bool:
         (cg[1], fixed["awb_gains"][1]),
     )
     return all(abs(g - w) <= SETTLE_TOLERANCE * abs(w) for g, w in pairs)
+
+
+def _control_max(cam, name: str) -> "float | None":
+    """Largest value the camera accepts for a control, or None if unknown."""
+    try:
+        return float(cam.camera_controls[name][1])
+    except Exception:
+        return None
+
+
+def _ae_limits(med: dict, frame_durations: list, gain_max: "float | None") -> list:
+    """Describe any AE limit the converged values are sitting on.
+
+    AE converging is not the same as AE having enough range: in a dim scene
+    it stops at the frame-duration ceiling on exposure and the gain maximum,
+    and every locked frame is then under-exposed or noisy.
+
+    Returns:
+        Human-readable strings, empty if the values are comfortably inside range.
+    """
+    out = []
+    durations = [d for d in frame_durations if d]
+    if durations:
+        fd = statistics.median(durations)
+        if med["exposure_time_us"] >= AT_LIMIT_FRACTION * fd:
+            out.append(
+                f"exposure {med['exposure_time_us']:.0f}us is at the frame-duration "
+                f"ceiling ({fd:.0f}us)"
+            )
+    if gain_max and med["analogue_gain"] >= AT_LIMIT_FRACTION * gain_max:
+        out.append(f"gain {med['analogue_gain']:.2f} is at the sensor maximum ({gain_max:g})")
+    return out
 
 
 def _wait_until(target_time: float) -> None:
@@ -211,16 +282,31 @@ def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict
             cam.close()
     _log(f"capture done in {(t_after - t_before) * 1000:.0f}ms")
 
+    values = _frame_values(metadata)
+    sensor_start = _sensor_wall_time(metadata, t_before, t_after)
+    if sensor_start is not None and values["exposure_time_us"] is not None:
+        # Midpoint of the exposure, from the sensor's own clock.
+        t_mid = sensor_start + values["exposure_time_us"] / 2e6
+        t_start = sensor_start
+        timing_source = "sensor"
+    else:
+        # Falls back to the time of the capture call, which can be off by a
+        # frame period plus readout and save time.
+        t_mid = (t_before + t_after) / 2
+        t_start = t_before
+        timing_source = "call"
+
     return {
         "filename": filename,
         "target_time": target_time,
-        "capture_time_start": t_before,
+        "capture_time_start": t_start,
         "capture_time_end": t_after,
-        "capture_time_mid": (t_before + t_after) / 2,
+        "capture_time_mid": t_mid,
         "capture_duration_ms": (t_after - t_before) * 1000,
-        "latency_ms": (t_before - target_time) * 1000,
+        "latency_ms": (t_start - target_time) * 1000,
+        "timing_source": timing_source,
         "exposure_mode": "locked",
-        **_frame_values(metadata),
+        **values,
     }
 
 
@@ -311,7 +397,8 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
 
     Returns:
         A dict with exposure_time_us, analogue_gain, colour_gains (medians over
-        the sampled frames), converged (bool), spread (largest relative
+        the sampled frames), at_limit (list of strings: AE ran out of range, so
+        the scene is too dark to expose well), converged (bool), spread (largest relative
         max-min across the sampled frames), samples, and filename of a preview
         JPEG. On failure, a dict with an "error" key.
     """
@@ -325,6 +412,7 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
     try:
         cam.configure(cam.create_still_configuration())
         cam.set_controls({"AeEnable": True, "AwbEnable": True})
+        gain_max = _control_max(cam, "AnalogueGain")
         cam.start()
         _log(f"Warming up AE/AWB for {warmup_s:.1f}s...")
         deadline = time.time() + warmup_s
@@ -364,10 +452,12 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
     }
     med = {k: statistics.median(v) for k, v in series.items()}
     spread = max((max(v) - min(v)) / med[k] if med[k] else float("inf") for k, v in series.items())
+    limits = _ae_limits(med, [s["frame_duration_us"] for s in samples], gain_max)
     return {
         "exposure_time_us": int(round(med["exposure_time_us"])),
         "analogue_gain": med["analogue_gain"],
         "colour_gains": [med["colour_red"], med["colour_blue"]],
+        "at_limit": limits,
         "converged": spread <= CONVERGED_SPREAD,
         "spread": spread,
         "samples": len(samples),

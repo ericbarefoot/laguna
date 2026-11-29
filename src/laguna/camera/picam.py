@@ -233,6 +233,9 @@ def calibrate(settings: dict, args: argparse.Namespace, user: str, key: Optional
         note = "" if r.converged else f"  NOT CONVERGED (spread {r.spread:.1%}) — scene still changing?"
         print(f"  {host}: exposure={c.exposure_time_us}us gain={c.analogue_gain:.3f} "
               f"awb=({c.awb_gains[0]:.3f}, {c.awb_gains[1]:.3f}){note}")  # fmt: skip
+        for limit in r.at_limit:
+            print(f"      AT AE LIMIT: {limit} — scene too dark; add light, or frames will be "
+                  "under-exposed or noisy")  # fmt: skip
         if r.local_preview:
             print(f"      preview: {r.local_preview}")
     if not ok:
@@ -253,6 +256,9 @@ def calibrate(settings: dict, args: argparse.Namespace, user: str, key: Optional
                   file=sys.stderr)  # fmt: skip
             return 1
         warn = (f"WARNING: {', '.join(unconverged)} NOT CONVERGED. " if unconverged else "")
+        at_limit = [h for h in array.hosts if results[h].at_limit]
+        if at_limit:
+            warn += f"WARNING: {', '.join(at_limit)} AT AE LIMIT (too dark). "
         reply = input(f"\n{warn}Check the previews, then save these to {path}? [y/N] ")
         if reply.strip().lower() not in ("y", "yes"):
             print("Not saved.")
@@ -260,6 +266,7 @@ def calibrate(settings: dict, args: argparse.Namespace, user: str, key: Optional
 
     notes: Dict[str, object] = {
         "converged": {h: results[h].converged for h in array.hosts},
+        "at_limit": {h: results[h].at_limit for h in array.hosts if results[h].at_limit},
         "warmup_s": warmup,
     }
     save_calibration(path, {h: results[h].controls for h in array.hosts},
