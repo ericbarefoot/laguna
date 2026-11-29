@@ -10,7 +10,57 @@ them into a dated release section when you cut a version.
 
 ## [Unreleased]
 
+### Added
+- **Fixed exposure and white balance for the Pi cameras.** Until now the Pi agent left libcamera's auto-exposure and
+  auto-white-balance on, restarted for every frame, so brightness and colour drifted through a run. New
+  `pi_cameras.exposure:` config (`mode: auto | manual | calibrated`; default `auto`, so existing configs are
+  unchanged).
+  - **Calibrate, then apply.** `laguna-picam calibrate` lets AE/AWB converge on every Pi under the real lighting, shows
+    the values and preview frames, and — only after confirmation, and only if every camera succeeded and converged —
+    saves a calibration file that `mode: calibrated` applies to every capture. An existing file is never replaced
+    without `--overwrite`, and then the old one is kept as `<name>.<utc>.bak`; an unconverged camera blocks the save
+    without `--allow-unconverged`. The preview is removed from the Pi after a verified download.
+  - **`AT AE LIMIT`.** `calibrate` warns when exposure **and** gain are both pinned at AE's own caps, read from the
+    camera's libcamera tuning file (an imx477 stops at a 66666 µs shutter and gain 16, inside its 85 ms frame and
+    22.26 gain maximum, so limits taken from the sensor never fired). Exposure at its cap alone is normal. Falls back to
+    the hardware limits if the tuning file cannot be read.
+  - **Never falls back to auto.** A missing or incomplete calibration stops the run from starting, and an agent without
+    `picamera2` fails the capture instead of taking an auto-exposed frame.
+  - **Records what happened.** Each capture's reported exposure time, gain and colour gains are in the event log, with
+    `exposure_mismatch` if a frame differs from what was commanded; `exposure_settings` is logged at run start.
+  - **Aims the shutter.** Locked captures use four frame buffers (picamera2's default of one delivers frames every
+    2nd-3rd frame period, up to ~250 ms late) and ask picamera2 for the first frame that starts exposing after target
+    minus half a frame (`capture_request(flush=...)`). Frame times come from the sensor timestamp
+    (`timing_source: sensor`), taken, as picamera2 does, to be one exposure after the exposure began; this convention is
+    not yet checked against an external clock. A frame whose exposure starts more than half a frame duration plus 50 ms
+    from its target, early or late, logs `capture_off_target`. Locked modes default to a 10 s lead time.
+  - `laguna-picam snap/stream` take `--locked` (or `--shutter-us/--gain/--awbgains`) to preview with the same settings.
+  See `docs/subsystems/camera.md`.
+
 ### Changed
+- **Breaking: the run directory is on by default (`timing.run_dir: ./runs`).** Starting a run used to scatter files
+  through the working directory (`./captures/...`, `./data/scans/`, no manifest, no `laguna.log`). Each run now gets
+  `./runs/<run_id>/` holding `run.json`, `laguna.log`, `gocator/`, `dslr_cameras/<camera>/` and `pi_cameras/<host>/`.
+  A subsystem's own `output_dir` still wins; set `timing.run_dir: null` to restore the old behaviour. Every
+  `FlumeLab()` now creates its run folder, including in scripts and notebooks. The event log and checkpoint stay at
+  their cwd-relative paths on purpose, so a resume can still find the checkpoint under a new `run_id`. `/runs/` is
+  gitignored. Existing configs that set `run_dir` are unaffected.
+- **The test suite runs each test in its own empty working directory and fails the session if it writes
+  `experiment_events*.csv`, `experiment_checkpoint.json`, `runs/`, `captures/` or `logs/` in the repo root (#105).**
+- **Breaking: Pi frames get one subdirectory per Pi, and the DSLR file-name convention.** A frame is now
+  `<output_dir>/<host>/<host>_t<runtime>_<UTC wall time>.jpg`, e.g.
+  `pi_cameras/antares.laguna/antares.laguna_t0000012.5_20261129T062852.465Z.jpg`. It was a flat
+  `<host>_capture_<UTC>.jpg`. The runtime is the trigger's (the schedule row's time) and the UTC stamp is the
+  scheduled capture instant on the PC clock, so every Pi in one trigger carries the same stamp.
+  `CameraArray.trigger_capture()` takes `runtime_s=` (default: the attached clock) and sets `runtime_s` and
+  `target_pc` on each result; `CameraArray.frame_path()` gives the destination. `exposure_mismatch` and
+  `capture_off_target` rows now log `file=` as the local path and `remote=` as the Pi path. Anything that globbed
+  `pi_cameras/*.jpg` must look one level down (`pi_cameras/*/*.jpg`).
+- **Breaking: DSLR file names use UTC (with a trailing `Z`), not local time.** `Nakdong_t0000012.5_20261129T062852.465.cr2`
+  is now `Nakdong_t0000012.5_20261129T062852.465Z.cr2`. Local time was ambiguous across a DST change and
+  disagreed with the Pi logs. Both cameras use `laguna.camera.naming.frame_stamp`.
+- **The Pi camera agent's command line changed** to `camera_agent.py capture <target_time> [output_dir] [--controls JSON]`
+  (or `calibrate`); the bare positional form is gone. `CameraArray` is the only caller and is updated.
 - **Pi frames for a run go under that run's `pi_cameras/` directory.** A configured `pi_cameras.output_dir` still wins, and a run with no run directory still writes `./captures/pi`. DSLR frames stay in `dslr_cameras/<camera>/` and Gocator scans stay in `gocator/`.
 - **Local files are no longer tracked.** `/data/` (everything under the top-level `data/`), `/sandbox/` and
   `/config/` (except `config/example_config.yaml`) are ignored, and `config/config_scan.yaml`,
@@ -24,6 +74,25 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **Camera output directories have one source of truth (#95).** `DslrCameraSubsystem.output_dirs` is now a read-only
+  view taken live from the camera objects instead of a second copy that `set_output_root()` had to keep in step, and
+  the `./captures/...` defaults are defined once (`DEFAULT_PI_OUTPUT_DIR`, `DEFAULT_OUTPUT_DIR_TEMPLATE`) instead of in
+  three places each. `CameraArray` now honours `pi_cameras.output_dir` itself (it previously only took effect inside
+  `setup_run()`), so `CameraArray.from_config()` in a script writes where the config says.
+- **A simulated DSLR capture reports a path under its routed output directory** (was `<simulated>/...`), ending in
+  `_simulated.jpg`, so a rehearsal exercises the routing. No file is created.
+- **The tutorial notebook and docs no longer send you to `./captures/pi` (#96).** The camera docs explain the
+  three-way resolution (configured `output_dir`, then `<run>/pi_cameras/`, then the default); the tutorial's hardware
+  YAML drops its explicit camera `output_dir`s, which overrode the run directory, and the notebook reads the Pi
+  directory from `pi_cameras.output_dir` instead of hardcoding it. The example config's comment matches.
+- **Scheduled Pi and DSLR captures are tested end to end (#97).** `tests/test_capture_routing.py` fires the real
+  scheduled actions from `setup_run()` and checks where the frames and the records of them land (run directory,
+  configured `output_dir`, and no run directory), for both the simulated reports and the real write paths.
+- **Pi clock offsets were biased by tens of milliseconds.** `CameraArray` read each Pi's clock with a fresh
+  `python3 -c` per sample, i.e. after interpreter start-up, while assuming the reading sat mid-round-trip, so every
+  target time was shifted differently per Pi (offsets of 52-68 ms against a chrony-confirmed < 1 ms). It now measures
+  over one persistent connection and uses the shortest round trip. This affects `check_clock_sync()` and the offsets
+  applied before every `trigger_capture()`, in every exposure mode.
 - **Pi captures are removed from the Pi once fetched.** `CameraArray.fetch_images()` deletes the remote file once the
   copy on the PC matches its size, so `/tmp` on the Pi does not fill up in a long run. Pass `delete_remote=False` to
   keep it. A failed, empty or short download is not logged as a capture, and the Pi copy is kept.

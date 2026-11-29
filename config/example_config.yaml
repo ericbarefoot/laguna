@@ -4,13 +4,16 @@
 timing:
   checkpoint_file: ./experiment_checkpoint.json
   event_log: ./experiment_events.csv
-  # run_dir: ./runs           # Group each run's outputs under runs/<run_id>/ and
+  run_dir: ./runs             # DEFAULT. Group each run's outputs under runs/<run_id>/ and
                                # write a run.json manifest recording the piecewise
                                # runtime<->wall mapping (pauses shift them apart, so
                                # a scan file's timestamp cannot otherwise be converted
                                # back to experiment runtime once the process exits).
-                               # Omit to leave every subsystem writing exactly where
-                               # its own output_dir says — see laguna.run_context.
+                               # A subsystem's own output_dir still wins over it.
+                               # Set to null to switch it off, so every subsystem writes
+                               # to its own default directory — see laguna.run_context.
+                               # The event log and checkpoint stay where they are above:
+                               # a resume has to find the checkpoint from a new run_id.
 
 # weir/gauge/flow are MQTT clients of the confluence node on red.lab, not
 # direct USB serial — their topics default to `{mqtt.node_name}/...`
@@ -54,12 +57,28 @@ timing:
 #   ssh_user: ucrs
 #   ssh_key: ~/.ssh/id_ed25519
 #   lead_time: 5.0
-#   output_dir: ./captures/pi
+#   # output_dir: /mnt/frames    # optional. Where frames are written, first match wins:
+#   #                            #   1. this output_dir, if set (e.g. a separate drive)
+#   #                            #   2. <timing.run_dir>/<run_id>/pi_cameras/ (run_dir
+#   #                            #      defaults to ./runs, so this is the usual case)
+#   #                            #   3. ./captures/pi, only if timing.run_dir is null
 #   # Scheduling (choose one):
 #   interval_s: 30              # capture every 30 s
 #   # trigger_at: [60, 120, 180]   # capture at these specific runtime seconds
 #   # use_schedule: true            # fire at schedule CSV time_s rows;
 #   #                               # add a pi_cameras column (1/0) to filter which rows trigger
+#   # Exposure / white balance. Omit for the historical behaviour: libcamera's
+#   # AUTO exposure and white balance, restarted for every frame, so brightness and
+#   # colour drift through a run. To fix them (see docs/subsystems/camera.md):
+#   # exposure:
+#   #   mode: calibrated           # auto (default) | manual | calibrated
+#   #   calibration_file: ./pi_camera_calibration.json   # written by: laguna-picam calibrate
+#   #   warmup_s: 5                # AE/AWB warm-up used by calibrate
+#   #   # mode: manual instead takes fixed values, optionally per host:
+#   #   # exposure_time_us: 8000
+#   #   # analogue_gain: 2.0
+#   #   # awb_gains: [1.9, 1.6]    # [red, blue]
+#   #   # per_host: {pi2.local: {exposure_time_us: 12000}}
 
 # Reference frames: bring every instrument's data into one coordinate system,
 # and let you name a PLACE instead of a robot position. Omit entirely for

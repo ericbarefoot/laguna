@@ -122,6 +122,158 @@ symlink for its hub port, run:
 python scripts/setup_dslr_udev.py --config config/my_run.yaml
 ```
 
+## Fixed exposure and white balance
+
+By default the Pi agent uses libcamera's **automatic** exposure (AE) and white
+balance (AWB). Because the camera is opened fresh for each capture, both
+algorithms restart from scratch every frame and have only a few frames to
+settle, so brightness and colour vary through a run (and between Pis). For
+anything quantitative, fix them.
+
+```yaml
+pi_cameras:
+  hosts: [antares.laguna, sirius.laguna]
+  exposure:
+    mode: calibrated                              # auto (default) | manual | calibrated
+    calibration_file: ./pi_camera_calibration.json
+```
+
+| Mode | Behaviour |
+|---|---|
+| `auto` | AE/AWB on. Historical behaviour and the default. A warning is logged at run start. |
+| `manual` | Fixed `exposure_time_us`, `analogue_gain`, `awb_gains: [red, blue]` from the config; `per_host:` overrides individual values for one Pi. |
+| `calibrated` | Per-host values from `calibration_file`, produced by the procedure below. |
+
+### Calibrating at the start of an experiment
+
+Do this under the lighting the run will use — lamps on and warmed up, water
+at the working level.
+
+```bash
+laguna-picam --config config/my_config.yaml calibrate
+```
+
+Each Pi runs AE/AWB for `warmup_s` seconds (default 5), samples several frames
+and reports the median exposure time, gain and colour gains. A host whose
+frames (sampled over a few seconds after the warm-up) still disagree by more
+than 5 % is marked `NOT CONVERGED` — wait for the scene to settle and run it
+again. A calibration with an unconverged camera is **not saved**, even with
+`--yes`, unless you pass `--allow-unconverged`; the interactive prompt names
+the unconverged cameras. A preview JPEG per camera is downloaded
+next to the calibration file (`<name>_previews/`); look at them, then confirm
+at the prompt. The values are written only if **every** camera calibrated and
+you confirm, so a calibration never covers some of the cameras. A camera that
+prints `AT AE LIMIT` converged, but only because it ran out of range: **both**
+exposure and gain are at AE's own caps. Those caps come from the camera's
+libcamera tuning file (`rpi.agc`, `normal` mode), not from the sensor: on an imx477
+AE stops at a 66666 µs shutter and gain 16, well inside the sensor's 85 ms frame and
+gain maximum of 22.26, so a warning keyed to the sensor limits would never fire.
+Exposure at its cap alone is normal (AE still raises gain), so only both pinned is
+flagged. Each cap is the smaller of AE's cap and the hardware limit; if the tuning
+file cannot be read the hardware limits are used, and if a cap cannot be found at
+all nothing is flagged. The scene is too dark, and every locked frame will be
+under-exposed or noisy. Add light and re-calibrate. The previews are removed from the Pi's `/tmp` once downloaded.
+
+The calibrated brightness is not guaranteed to equal what `auto` produced
+before: calibration uses `picamera2`'s AE, while the legacy `auto` path uses
+`picamzero`. Compare the preview with a typical `auto` frame, and hand-edit the
+gain or exposure in the calibration file if you want it brighter. An existing
+file is not replaced unless you pass `--overwrite`, and then the old one is
+kept beside it as `<name>.<utc>.bak`.
+
+The file is plain JSON (`format`, `hosts: {host: {exposure_time_us,
+analogue_gain, awb_gains}}`); edit a value by hand if you want a different
+exposure from the one auto picked. Keep it with the run's data.
+
+Then start the run with `mode: calibrated`. Every capture applies those
+values with AE/AWB **off**.
+
+### Guarantees
+
+- A locked mode never degrades to auto. A missing, unreadable or incomplete
+  calibration file raises when the config is read, before the run starts. If
+  the Pi has no `picamera2`, the capture fails (and is reported as a missed
+  capture) rather than producing an auto-exposed frame.
+- The Pi opens the camera up to 6 s before the target time and discards frames
+  until the camera reports the requested values, so the shutter fires at the
+  target. Settling never runs past the target: if the values have not landed
+  by then, the frame is taken anyway and flagged `exposure_mismatch`. Because
+  camera start-up needs room, locked modes default to a **10 s lead time**
+  (5 s in `auto`); an explicit `lead_time` still wins. A locked frame whose
+  exposure starts too far from its target is kept but logs `capture_off_target`
+  (see below).
+- **Timing is the sensor's, not the call's.** In a locked capture the times come
+  from the frame's `SensorTimestamp`, converted to wall time. Following
+  picamera2's convention, that timestamp is one exposure *after* the exposure
+  began, so `capture_time_start` is the timestamp minus the exposure time,
+  `capture_time_mid` is the timestamp minus half the exposure time, and
+  `latency_ms` is start minus target. These are first-row times; the sensor has a
+  rolling shutter. **Not yet verified against an external clock:** the libcamera
+  API documentation says the timestamp is when the first row is exposed, which
+  would put the start one exposure later than this agent reports. picamera2's own
+  `flush` uses the same convention as the agent, so the two are consistent, but the
+  absolute time needs a check (film a millisecond timer or a timed LED and compare
+  with `capture_time_mid`). If the timestamp is missing or maps outside the capture window,
+  the agent falls back to the time of the capture call and reports
+  `timing_source: call` — that fallback can be off by a frame period plus save
+  time.
+- **The shutter is aimed with `flush`.** The cameras free-run, and a plain
+  `capture_request()` returns whichever frame completes next, which may have
+  started exposing a frame or more before the call. The agent instead asks
+  picamera2 for the first frame that starts exposing after *target − half a
+  frame duration* (`capture_request(flush=...)`), starting its wait at that
+  instant. The frame start therefore lands within about half a frame of the
+  target, and the cross-camera spread is bounded by one frame duration (an imx477
+  at full resolution has an 85.3 ms frame, so about ±43 ms and 85 ms). Anything
+  tighter needs hardware frame sync. A picamera2 without `flush` still captures
+  but logs a warning and reports `frame_flushed: false`.
+- **Four frame buffers.** picamera2's still configuration defaults to one buffer,
+  with which frames arrive only every 2nd or 3rd frame period, so the frame
+  `flush` returns can begin exposing 100-250 ms after the flush instant (measured
+  on antares and sirius: median 100 ms, 7 of 20 within a frame). The locked
+  capture asks for four, which brought every trial within one frame (median
+  45 ms, max 77 ms). Buffers come from the camera's CMA memory; if they cannot
+  be allocated the capture fails with a clear error and is **not** retried with
+  fewer, which would quietly bring the late frames back.
+- **Off-target frames are flagged.** A locked frame whose exposure started more
+  than half a frame duration plus 50 ms from the target — early *or* late (92.7 ms
+  at an 85.3 ms frame) — is kept and logs `capture_off_target` (the 50 ms slack
+  covers clock-offset measurement error).
+- **Clock offsets are measured over a persistent connection.** Each Pi runs one
+  Python loop that answers a line per request, and the offset comes from the
+  sample with the shortest round trip. The earlier one-shot method read the
+  Pi's clock only after interpreter start-up, which biased every offset by tens
+  of milliseconds, differently per Pi (chrony showed both within 1 ms of the PC
+  while the coordinator reported 52-68 ms).
+- `FrameDurationLimits` is set to cover the requested exposure, since libcamera
+  clamps exposure to the frame duration. A sensor that still cannot reach it
+  (e.g. a long exposure on a camera that tops out lower) shows up as
+  `exposure_mismatch`.
+- `per_host:` entries naming a host that is not in `hosts:` are an error, not
+  ignored.
+- The agent returns what the camera *reported* for each frame. The event log's
+  `capture` row carries `exposure_mode`, `exposure_time_us`, `analogue_gain` and
+  `colour_gains`; a frame that differs from what was commanded (beyond sensor
+  quantisation, 5 %) also logs an `exposure_mismatch` warning. Those warnings
+  are logged before the image is downloaded, so a failed download does not lose them. They record the Pi-side path, which is
+  deleted once the download is verified, so match a warning to its local frame by host
+  and file name (local files are `<host>_<name>`). `exposure_settings`
+  at run start records the mode and values in force.
+- In `auto` mode with the legacy path, per-frame values are not available.
+
+### Previewing with the same settings
+
+```bash
+laguna-picam --config config/my_config.yaml snap 1 --locked -o shot.jpg
+```
+
+`--locked` applies the config's `exposure` for that camera to `snap`/`stream`
+(or give `--shutter-us`, `--gain` and `--awbgains R,B` together).
+
+Not covered by simulation: `simulate=True` exercises the config, the
+calibration file and the event log, but it cannot tell whether the chosen
+values suit the real lighting — only a calibration on the real rig can.
+
 ## Remote view and snapshot (`laguna-picam`)
 
 For a human looking at a Pi camera from another machine, with commands going
@@ -171,7 +323,7 @@ pi_cameras:
   hosts: [antares.laguna, sirius.laguna]
   ssh_user: ucrs
   ssh_key: ~/.ssh/id_rsa
-  output_dir: ./captures/pi
+  # output_dir: /mnt/frames   # optional — see "Where frames are written"
   interval_s: 60          # or trigger_at: [30, 90] or use_schedule: true
 
 dslr_cameras:
@@ -183,8 +335,83 @@ dslr_cameras:
       serial: "852078018710"
       imageformat: RAW + L
       exposure: {iso: "800", aperture: "5.6", shutter: "1/125"}
-      output_dir: ./captures/Hangang
+      # output_dir: ./captures/Hangang   # optional — see "Where frames are written"
 ```
+
+### Where frames are written
+
+Each subsystem resolves its output directory the same way, first match wins:
+
+1. **A configured `output_dir`** (`pi_cameras.output_dir`, or a DSLR camera's own
+   `output_dir`) — a deliberate choice such as a separate drive, so it beats
+   everything, run directory included.
+2. **The run directory**: `<timing.run_dir>/<run_id>/pi_cameras/` for the Pi array,
+   `.../dslr_cameras/<camera>/` for each DSLR. `timing.run_dir` defaults to
+   `./runs`, so this is what you get unless you set an `output_dir` or turn the run
+   directory off with `run_dir: null`. This
+   keeps a run's frames, scans and event log in one folder.
+3. **The default**, only when `timing.run_dir` is null: `./captures/pi` (`DEFAULT_PI_OUTPUT_DIR` in
+   `laguna.camera.network`) and `./captures/<camera>`
+   (`DEFAULT_OUTPUT_DIR_TEMPLATE` in `laguna.camera.dslr`), relative to the working
+   directory. Each default is defined once and used by both the real and the
+   simulated subsystem.
+
+`setup_run()` applies this once at start-up. From a script you can read the answer
+instead of guessing: `lab.pi_cameras.output_dir` for the Pi array and
+`lab.dslr_cameras.output_dirs[name]` (read-only, taken live from the camera
+objects) for a DSLR. Capture code reads these at capture time, so moving one takes
+effect on the next capture.
+
+Inside the run directory, with two DSLRs (`dslr1`, `dslr2`) and three Pis:
+
+```
+<timing.run_dir>/<run_id>/
+├── run.json
+├── laguna.log
+├── gocator/                      # scans, when a Gocator is configured
+├── dslr_cameras/
+│   ├── dslr1/   dslr1_t0000012.5_20261129T062852.465Z.cr2 …
+│   └── dslr2/   dslr2_t0000012.5_20261129T062852.465Z.cr2 …
+└── pi_cameras/
+    ├── antares.laguna/   antares.laguna_t0000012.5_20261129T062852.465Z.jpg …
+    ├── sirius.laguna/    sirius.laguna_t0000012.5_20261129T062852.465Z.jpg …
+    └── capella.laguna/   capella.laguna_t0000012.5_20261129T062852.465Z.jpg …
+```
+
+Each camera has its own subdirectory (a DSLR is named by its config key, a Pi by
+its hostname as written in `pi_cameras.hosts`). The event log is separate: it is
+`timing.event_log`, by default `./experiment_events.csv` in the working directory.
+Gocator scans are routed the same way, to `<run>/gocator/`, unless
+`gocator.output_dir` is set.
+
+DSLR frames are recorded in the run manifest (`run.json`) as they are written; Pi
+frames are not, so list the Pi directory itself (`pi_cameras/*/`).
+
+### Frame file names
+
+DSLR and Pi frames share one convention
+(`laguna.camera.naming.frame_stamp`):
+
+```
+<camera>_t<runtime>_<UTC wall time>.<ext>
+Nakdong_t0000012.5_20261129T062852.465Z.cr2
+antares.laguna_t0000012.5_20261129T062852.465Z.jpg
+```
+
+- `t<runtime>` is experiment runtime in seconds at the trigger — the schedule row's
+  time, so it matches the schedule and the event log, and sorts correctly.
+- The wall time is **UTC** to the millisecond, with a trailing `Z`, whatever the
+  machine's timezone. (DSLR names used local time before.) For a Pi it is the
+  *scheduled* capture instant on the PC clock, so every Pi in one trigger carries the
+  same stamp, and a DSLR and a Pi fired by the same trigger can be paired by runtime.
+- A Pi's own file name (`capture_<UTC>.jpg` under `/tmp/laguna_captures` on the Pi) is
+  transient: it is deleted once the download is verified, and it is not the local
+  name. Event-log warnings (`exposure_mismatch`, `capture_off_target`) give both: `file=`
+  is the local path the frame has or will have, `remote=` is the Pi path.
+
+In a `simulate=True` rehearsal no image files are written, but the paths each
+capture reports (event log, manifest) are the routed ones, so a wrongly routed
+directory shows up before a real run. Simulated names end in `_simulated.jpg`.
 
 With `use_schedule: true`, the schedule CSV's `pi_cameras` / `dslr_cameras`
 columns (if present) gate which scheduled time points actually fire a
@@ -208,16 +435,16 @@ Pi). `utc_local_ts()` in `camera/agent.py` produces both strings. The helper
 lives in the agent script because that file is copied to the Pi and run with
 plain `python3`, and the Pi does not have the `laguna` package installed.
 
-**Image filenames** use ISO 8601 UTC derived from the scheduled `target_time`,
-not the wall-clock time of the actual shutter:
+**Image filenames on the Pi** use ISO 8601 UTC derived from the scheduled
+`target_time`, not the wall-clock time of the actual shutter:
 
 ```
 capture_20240115T142345123Z.jpg   # YYYYMMDDTHHMMSSfffZ
 ```
 
-Using `target_time` (rather than capture-wall-clock) means filenames are
-consistent across the array even when individual Pis capture a few milliseconds
-early or late.
+This name only exists on the Pi, until the download is verified. The file on the PC
+is named `<host>_t<runtime>_<UTC>.jpg` in a per-Pi directory — see
+[Frame file names](#frame-file-names).
 
 ## Further reading
 

@@ -15,17 +15,28 @@ log names them, so the image itself is usually recoverable from the card.
 
 import logging
 import threading
-from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from ..subsystem_logging import SubsystemLogging
 from .canon import CanonDslr, CaptureRecord, DslrError, Exposure
+from .naming import frame_stamp
 
 if TYPE_CHECKING:
     from ..config import Config
 
 logger = logging.getLogger(__name__)
+
+#: Where a camera's files go when neither its own ``output_dir`` nor a run
+#: directory says otherwise. The one definition, for real and simulated
+#: cameras alike.
+DEFAULT_OUTPUT_DIR_TEMPLATE = "./captures/{name}"
+
+
+def default_output_dir(name: str) -> str:
+    """Default output directory for the camera called ``name``."""
+    return DEFAULT_OUTPUT_DIR_TEMPLATE.format(name=name)
 
 
 class DslrCameraSubsystem(SubsystemLogging):
@@ -88,12 +99,18 @@ class DslrCameraSubsystem(SubsystemLogging):
         #: Cameras whose output_dir was set on purpose; set_output_root()
         #: leaves these alone (GH #43).
         self._explicit_output = {n for n, c in (cameras or {}).items() if (c or {}).get("output_dir")}
-        #: Where each camera's files go. set_output_root() fills this even for
-        #: a simulated subsystem, which has names but no camera objects yet.
-        self.output_dirs: Dict[str, Path] = {
-            name: Path((cfg or {}).get("output_dir", f"./captures/{name}")).expanduser()
-            for name, cfg in (cameras or {}).items()
-        }
+        #: Stand-in output directories for a *simulated* subsystem only, which
+        #: has camera names but no camera objects. A real subsystem never
+        #: reads this: output_dirs asks each camera object, so there is one
+        #: field per camera, not two that can drift apart.
+        self._simulated_output_dirs: Dict[str, Path] = (
+            {
+                name: Path((cfg or {}).get("output_dir", default_output_dir(name))).expanduser()
+                for name, cfg in (cameras or {}).items()
+            }
+            if simulated
+            else {}
+        )
         if simulated:
             return
         for name, cfg in (cameras or {}).items():
@@ -112,7 +129,7 @@ class DslrCameraSubsystem(SubsystemLogging):
                 name=name,
                 serial=cfg["serial"],
                 exposure=Exposure.from_config(cfg.get("exposure") or {}),
-                output_dir=cfg.get("output_dir", f"./captures/{name}"),
+                output_dir=cfg.get("output_dir", default_output_dir(name)),
                 imageformat=cfg.get("imageformat"),
                 device=cfg.get("device"),
                 card_reserve_shots=int(cfg.get("card_reserve_shots", card_reserve_shots)),
@@ -161,6 +178,24 @@ class DslrCameraSubsystem(SubsystemLogging):
         """Configured camera names, in config order."""
         return list(self._camera_names)
 
+    @property
+    def output_dirs(self) -> Mapping[str, Path]:
+        """Where each camera's files go, read live from the cameras (read-only).
+
+        Changing a camera's ``output_dir`` is reflected here. A simulated
+        subsystem has no camera objects, so its stand-in directories are shown.
+        """
+        return MappingProxyType(
+            {
+                name: (
+                    self.cameras[name].output_dir
+                    if name in self.cameras
+                    else self._simulated_output_dirs[name]
+                )
+                for name in self._camera_names
+            }
+        )
+
     def set_output_root(self, root: Path) -> None:
         """Send files to ``root/<camera name>`` (run directories).
 
@@ -170,13 +205,13 @@ class DslrCameraSubsystem(SubsystemLogging):
         root = Path(root)
         for name in self._camera_names:
             if name in self._explicit_output:
-                kept = self.cameras[name].output_dir if name in self.cameras else self.output_dirs[name]
-                logger.info("[%s] keeping configured output_dir %s", name, kept)
+                logger.info("[%s] keeping configured output_dir %s", name, self.output_dirs[name])
                 continue
             dest = root / name
-            self.output_dirs[name] = dest
             if name in self.cameras:
                 self.cameras[name].output_dir = dest
+            else:
+                self._simulated_output_dirs[name] = dest
 
     # ------------------------------------------------------------------
     # Connection
@@ -303,14 +338,17 @@ class DslrCameraSubsystem(SubsystemLogging):
         """
         if runtime_s is None and self._clock is not None:
             runtime_s = self._clock.elapsed()
-        stamp = _stamp(runtime_s)
+        stamp = frame_stamp(runtime_s)
 
         if self._simulated:
             records = {}
             for name in self._camera_names:
                 record = CaptureRecord(camera=name)
                 if self._is_connected:
-                    record.files = [Path(f"<simulated>/{name}_{stamp}.jpg")]
+                    # Under the routed directory so a rehearsal exercises the
+                    # routing, but never created, and "_simulated" in the name:
+                    # no pretending there is an image.
+                    record.files = [self.output_dirs[name] / f"{name}_{stamp}_simulated.jpg"]
                 else:
                     record.error = "not connected"
                 records[name] = record
@@ -372,15 +410,3 @@ class DslrCameraSubsystem(SubsystemLogging):
                 for name, cam in self.cameras.items()
             },
         }
-
-
-def _stamp(runtime_s: Optional[float]) -> str:
-    """Filename stamp: experiment runtime plus wall time to the millisecond.
-
-    Runtime ties the file to the event log; wall time keeps names unique
-    across runs and readable without the log.
-    """
-    wall = datetime.now().strftime("%Y%m%dT%H%M%S.%f")[:-3]
-    if runtime_s is None:
-        return wall
-    return f"t{runtime_s:09.1f}_{wall}"

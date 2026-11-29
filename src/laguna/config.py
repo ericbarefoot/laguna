@@ -102,6 +102,12 @@ class Config:
             "timing": {
                 "checkpoint_file": "./experiment_checkpoint.json",
                 "event_log": "./experiment_events.csv",
+                # Each run gets ./runs/<run_id>/ holding run.json, laguna.log and
+                # every subsystem's output (frames, scans), instead of files
+                # scattered through the working directory. Set to null to turn
+                # the run directory off and let each subsystem write to its own
+                # output_dir default. See laguna.run_context.
+                "run_dir": "./runs",
             },
             "gantry": {
                 # pi_agent is the default: it launches gantry_agent.py over SSH

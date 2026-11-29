@@ -150,8 +150,9 @@ class FlumeLab:
         self.safety_monitor = SafetyMonitor(on_trip=self._on_safety_trigger)
 
         # Ties this run's outputs together and records the piecewise
-        # runtime<->wall mapping. run_dir defaults to None, which leaves every
-        # subsystem writing exactly where it always did — see laguna.run_context.
+        # runtime<->wall mapping. run_dir defaults to ./runs; set it to null to
+        # leave every subsystem writing to its own default directory — see
+        # laguna.run_context.
         self.run = RunContext(
             root=self.config.get_value("timing.run_dir"),
             speed_factor=self.speed_factor,

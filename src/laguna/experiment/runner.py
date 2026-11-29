@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from laguna import FlumeLab
+from laguna.camera.network import DEFAULT_PI_OUTPUT_DIR
 from laguna.safety import SafetyState
 from laguna.schedule import ExperimentSchedule
 
@@ -392,14 +393,18 @@ def setup_run(
 
     if "pi_cameras" in lab._subsystems:
         # Same resolution as the scanner: a configured output_dir wins, a run
-        # directory gets pi_cameras/, and no run directory keeps ./captures/pi.
+        # directory gets pi_cameras/, and no run directory keeps the default.
+        # The array itself is the source of truth for a configured path (it
+        # has already expanded "~"), so it is not re-read from the YAML here.
+        pi_configured = bool(lab.config.get("pi_cameras").get("output_dir"))
         pi_output_dir = lab.run.path_for(
             "pi_cameras",
-            "./captures/pi",
-            configured_dir=lab.config.get("pi_cameras").get("output_dir"),
+            DEFAULT_PI_OUTPUT_DIR,
+            configured_dir=str(lab.pi_cameras.output_dir) if pi_configured else None,
         )
         pi_output_dir.mkdir(parents=True, exist_ok=True)
         lab.pi_cameras.output_dir = pi_output_dir
+        lab.pi_cameras.log_exposure_settings()
 
     # ------------------------------------------------------------------ #
     # Connect                                                              #
@@ -514,7 +519,9 @@ def setup_run(
         try:
             from laguna.camera.network import assess_spread
             logger.info("Pi cameras: triggering capture...")
-            results = lab.pi_cameras.trigger_capture()
+            # Runtime of this trigger (the schedule row's time) goes in the
+            # frame names, the same convention as the DSLR frames.
+            results = lab.pi_cameras.trigger_capture(runtime_s=lab.clock.elapsed())
             n_ok = sum(1 for r in results if r.success)
             times_mid = [r.capture_time_mid_pc for r in results
                          if r.success and r.capture_time_mid_pc is not None]
@@ -527,6 +534,10 @@ def setup_run(
             for r in results:
                 if not r.success:
                     logger.warning("  %s FAILED: %s", r.hostname, r.error)
+                elif r.exposure_warning:
+                    logger.warning("  %s exposure mismatch: %s", r.hostname, r.exposure_warning)
+                if r.success and r.timing_warning:
+                    logger.warning("  %s off target: %s", r.hostname, r.timing_warning)
             fetched = lab.pi_cameras.fetch_images(results, lab.pi_cameras.output_dir)
             for host, path in fetched.items():
                 logger.info("  %s -> %s", host, Path(path).name)
