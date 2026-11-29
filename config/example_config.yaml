@@ -54,7 +54,11 @@ timing:
 #   ssh_user: ucrs
 #   ssh_key: ~/.ssh/id_ed25519
 #   lead_time: 5.0
-#   output_dir: ./captures/pi
+#   # output_dir: /mnt/frames    # optional. Where frames are written, first match wins:
+#   #                            #   1. this output_dir, if set (e.g. a separate drive)
+#   #                            #   2. <timing.run_dir>/<run_id>/pi_cameras/, when a run
+#   #                            #      directory is configured (usually what you want)
+#   #                            #   3. ./captures/pi
 #   # Scheduling (choose one):
 #   interval_s: 30              # capture every 30 s
 #   # trigger_at: [60, 120, 180]   # capture at these specific runtime seconds

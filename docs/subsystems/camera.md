@@ -301,7 +301,7 @@ pi_cameras:
   hosts: [antares.laguna, sirius.laguna]
   ssh_user: ucrs
   ssh_key: ~/.ssh/id_rsa
-  output_dir: ./captures/pi
+  # output_dir: /mnt/frames   # optional — see "Where frames are written"
   interval_s: 60          # or trigger_at: [30, 90] or use_schedule: true
 
 dslr_cameras:
@@ -313,8 +313,37 @@ dslr_cameras:
       serial: "852078018710"
       imageformat: RAW + L
       exposure: {iso: "800", aperture: "5.6", shutter: "1/125"}
-      output_dir: ./captures/Hangang
+      # output_dir: ./captures/Hangang   # optional — see "Where frames are written"
 ```
+
+### Where frames are written
+
+Each subsystem resolves its output directory the same way, first match wins:
+
+1. **A configured `output_dir`** (`pi_cameras.output_dir`, or a DSLR camera's own
+   `output_dir`) — a deliberate choice such as a separate drive, so it beats
+   everything, run directory included.
+2. **The run directory**: `<timing.run_dir>/<run_id>/pi_cameras/` for the Pi array,
+   `.../dslr_cameras/<camera>/` for each DSLR, when `timing.run_dir` is set. This
+   keeps a run's frames, scans and event log in one folder.
+3. **The default**: `./captures/pi` (`DEFAULT_PI_OUTPUT_DIR` in
+   `laguna.camera.network`) and `./captures/<camera>`
+   (`DEFAULT_OUTPUT_DIR_TEMPLATE` in `laguna.camera.dslr`), relative to the working
+   directory. Each default is defined once and used by both the real and the
+   simulated subsystem.
+
+`setup_run()` applies this once at start-up. From a script you can read the answer
+instead of guessing: `lab.pi_cameras.output_dir` for the Pi array and
+`lab.dslr_cameras.output_dirs[name]` (read-only, taken live from the camera
+objects) for a DSLR. Capture code reads these at capture time, so moving one takes
+effect on the next capture.
+
+DSLR frames are recorded in the run manifest (`run.json`) as they are written; Pi
+frames are not, so list the Pi directory itself.
+
+In a `simulate=True` rehearsal no image files are written, but the paths each
+capture reports (event log, manifest) are the routed ones, so a wrongly routed
+directory shows up before a real run. Simulated names end in `_simulated.jpg`.
 
 With `use_schedule: true`, the schedule CSV's `pi_cameras` / `dslr_cameras`
 columns (if present) gate which scheduled time points actually fire a

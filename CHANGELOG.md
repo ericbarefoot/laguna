@@ -48,6 +48,20 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **Camera output directories have one source of truth (#95).** `DslrCameraSubsystem.output_dirs` is now a read-only
+  view taken live from the camera objects instead of a second copy that `set_output_root()` had to keep in step, and
+  the `./captures/...` defaults are defined once (`DEFAULT_PI_OUTPUT_DIR`, `DEFAULT_OUTPUT_DIR_TEMPLATE`) instead of in
+  three places each. `CameraArray` now honours `pi_cameras.output_dir` itself (it previously only took effect inside
+  `setup_run()`), so `CameraArray.from_config()` in a script writes where the config says.
+- **A simulated DSLR capture reports a path under its routed output directory** (was `<simulated>/...`), ending in
+  `_simulated.jpg`, so a rehearsal exercises the routing. No file is created.
+- **The tutorial notebook and docs no longer send you to `./captures/pi` (#96).** The camera docs explain the
+  three-way resolution (configured `output_dir`, then `<run>/pi_cameras/`, then the default); the tutorial's hardware
+  YAML drops its explicit camera `output_dir`s, which overrode the run directory, and the notebook reads the Pi
+  directory from `pi_cameras.output_dir` instead of hardcoding it. The example config's comment matches.
+- **Scheduled Pi and DSLR captures are tested end to end (#97).** `tests/test_capture_routing.py` fires the real
+  scheduled actions from `setup_run()` and checks where the frames and the records of them land (run directory,
+  configured `output_dir`, and no run directory), for both the simulated reports and the real write paths.
 - **Pi clock offsets were biased by tens of milliseconds.** `CameraArray` read each Pi's clock with a fresh
   `python3 -c` per sample, i.e. after interpreter start-up, while assuming the reading sat mid-round-trip, so every
   target time was shifted differently per Pi (offsets of 52-68 ms against a chrony-confirmed < 1 ms). It now measures

@@ -56,6 +56,11 @@ AGENT_SCRIPT = Path(__file__).parent / "agent.py"
 REMOTE_AGENT_PATH = "/tmp/laguna_camera_agent.py"
 REMOTE_CAPTURE_DIR = "/tmp/laguna_captures"
 
+#: Where fetched Pi frames go when neither ``pi_cameras.output_dir`` nor a run
+#: directory says otherwise. The one definition: ``CameraArray`` and
+#: ``setup_run()`` both read it from here.
+DEFAULT_PI_OUTPUT_DIR = "./captures/pi"
+
 DEFAULT_CAMERAS = ["antares.laguna", "sirius.laguna"]
 DEFAULT_SSH_USER = "pi"
 DEFAULT_LEAD_TIME = 5.0
@@ -175,6 +180,7 @@ class CameraArray(SubsystemLogging):
         event_log_verbosity: str = "INFO",
         simulated: bool = False,
         exposure: Optional[ExposureSettings] = None,
+        output_dir: Optional[str] = None,
     ):
         """Initialize a networked Pi camera array.
 
@@ -189,6 +195,9 @@ class CameraArray(SubsystemLogging):
                 results (default False; see laguna.simulation module docstring).
             exposure: Fixed exposure / white-balance settings (default: automatic,
                 the historical behaviour). See laguna.camera.exposure.
+            output_dir: Where fetched frames are written (default:
+                DEFAULT_PI_OUTPUT_DIR). ``setup_run()`` may route it under the
+                run directory unless this was set on purpose.
 
         Raises:
             ValueError: If ``exposure`` is a locked mode that has no controls for
@@ -204,9 +213,10 @@ class CameraArray(SubsystemLogging):
         self._simulated = simulated
         self.exposure = exposure if exposure is not None else ExposureSettings()
         self.exposure.validate_hosts(self.hosts)
-        #: Where fetched frames are written. setup_run() sets this from the
-        #: run directory, or leaves the historical ./captures/pi default.
-        self.output_dir = Path("./captures/pi")
+        #: Where fetched frames are written. Read at capture time, so changing
+        #: it takes effect on the next capture. setup_run() routes it under
+        #: the run directory unless ``output_dir`` was set on purpose.
+        self.output_dir = Path(output_dir or DEFAULT_PI_OUTPUT_DIR).expanduser()
 
     @classmethod
     def from_config(cls, config: "Config") -> "CameraArray":
@@ -228,6 +238,7 @@ class CameraArray(SubsystemLogging):
             event_log_verbosity=pi_cfg.get("event_log_verbosity", "INFO"),
             simulated=pi_cfg.get("simulated", False),
             exposure=ExposureSettings.from_config(pi_cfg.get("exposure")),
+            output_dir=pi_cfg.get("output_dir"),
         )
 
     def _connect(self, hostname: str) -> paramiko.SSHClient:

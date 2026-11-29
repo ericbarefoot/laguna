@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from laguna import FlumeLab
+from laguna.camera.network import DEFAULT_PI_OUTPUT_DIR
 from laguna.safety import SafetyState
 from laguna.schedule import ExperimentSchedule
 
@@ -392,11 +393,14 @@ def setup_run(
 
     if "pi_cameras" in lab._subsystems:
         # Same resolution as the scanner: a configured output_dir wins, a run
-        # directory gets pi_cameras/, and no run directory keeps ./captures/pi.
+        # directory gets pi_cameras/, and no run directory keeps the default.
+        # The array itself is the source of truth for a configured path (it
+        # has already expanded "~"), so it is not re-read from the YAML here.
+        pi_configured = bool(lab.config.get("pi_cameras").get("output_dir"))
         pi_output_dir = lab.run.path_for(
             "pi_cameras",
-            "./captures/pi",
-            configured_dir=lab.config.get("pi_cameras").get("output_dir"),
+            DEFAULT_PI_OUTPUT_DIR,
+            configured_dir=str(lab.pi_cameras.output_dir) if pi_configured else None,
         )
         pi_output_dir.mkdir(parents=True, exist_ok=True)
         lab.pi_cameras.output_dir = pi_output_dir

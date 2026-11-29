@@ -197,3 +197,49 @@ class TestCameraArrayFetchCleanup:
         assert paths["pi1.local"].read_bytes() == b"jpeg-bytes"
         assert sftp.removed == []
         assert "/tmp/laguna_captures/capture_1.jpg" in remote
+
+
+class TestOutputDir:
+    """#95: one default, and the array honours a configured output_dir itself."""
+
+    def test_default_is_the_single_constant(self):
+        from pathlib import Path
+
+        from laguna.camera.network import DEFAULT_PI_OUTPUT_DIR
+
+        assert CameraArray(hosts=["pi1.local"]).output_dir == Path(DEFAULT_PI_OUTPUT_DIR)
+
+    def test_runner_uses_the_same_constant(self):
+        import inspect
+
+        from laguna.experiment import runner
+
+        assert "./captures/pi" not in inspect.getsource(runner)
+
+    def test_explicit_output_dir_is_expanded(self, monkeypatch):
+        from pathlib import Path
+
+        monkeypatch.setenv("HOME", "/home/someone")
+        arr = CameraArray(hosts=["pi1.local"], output_dir="~/frames")
+        assert arr.output_dir == Path("/home/someone/frames")
+
+    def test_from_config_reads_output_dir(self, tmp_path):
+        import yaml
+
+        from laguna.config import Config
+
+        cfg_file = tmp_path / "c.yaml"
+        cfg_file.write_text(yaml.safe_dump({
+            "pi_cameras": {"hosts": ["a.local"], "output_dir": str(tmp_path / "drive")}}))
+        assert CameraArray.from_config(Config(str(cfg_file))).output_dir == tmp_path / "drive"
+
+    def test_from_config_without_output_dir_uses_the_default(self, tmp_path):
+        import yaml
+
+        from laguna.camera.network import DEFAULT_PI_OUTPUT_DIR
+        from laguna.config import Config
+
+        cfg_file = tmp_path / "c.yaml"
+        cfg_file.write_text(yaml.safe_dump({"pi_cameras": {"hosts": ["a.local"]}}))
+        arr = CameraArray.from_config(Config(str(cfg_file)))
+        assert str(arr.output_dir) == str(__import__("pathlib").Path(DEFAULT_PI_OUTPUT_DIR))
