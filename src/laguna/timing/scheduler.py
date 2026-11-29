@@ -3,7 +3,7 @@
 import logging
 import threading
 import time
-from typing import Callable, List, Optional, Any
+from typing import Any, Callable, Collection, List, Optional, Set
 
 from .clock import ExperimentClock
 from .event_log import EventLog
@@ -43,12 +43,20 @@ class Scheduler:
         self._event_log = event_log
         self._recurring: List[dict] = []
         self._oneshot: List[dict] = []
+        # Serialises preroll(): start()'s thread and a resume() during its
+        # pre-roll would otherwise both fire the same T=0 action.
+        self._preroll_lock = threading.Lock()
         # One Event per run() call, not one shared Event that run() clears:
         # with a shared one, a quick pause-then-resume cleared it before the
         # old loop's next poll saw it set, and two loops ran at once,
         # double-firing every action.
         self._stop_event = threading.Event()
         self._run_lock = threading.Lock()
+        # Threads of dispatched actions that have not finished. Registered
+        # before the thread starts, so a firing that has not yet reached its
+        # gate check still counts as in flight.
+        self._inflight: set = set()
+        self._inflight_lock = threading.Lock()
         self._running = False
         #: Asked immediately before every firing; a non-None return is the
         #: reason to skip it. FlumeLab sets this to refuse firings unless the
@@ -125,7 +133,9 @@ class Scheduler:
         Args:
             duration: Duration in experiment runtime seconds to run.
             on_complete: Optional callback invoked only when the duration expires
-                naturally (not when stop() is called externally).
+                naturally (not when stop() is called externally). It runs after
+                every action dispatched during the run has finished, however long
+                that takes; a stop() during that wait cancels the callback.
 
         Raises:
             RuntimeError: If the clock is not running, is paused, or another
@@ -147,6 +157,12 @@ class Scheduler:
         natural = False
         try:
             natural = self._loop(duration, stop_event)
+            if natural:
+                # Let actions dispatched up to the end (a long scan, a capture
+                # scheduled at exactly `duration`) finish before the run is
+                # reported over: on_complete ends the run, which would abort
+                # them and discard their data. A pause/stop/estop cuts the wait.
+                natural = self._drain(stop_event)
         except Exception as exc:
             # A crashed loop used to vanish silently with the clock still
             # running, so the run looked alive while nothing was collected.
@@ -234,6 +250,105 @@ class Scheduler:
             time.sleep(poll)
         return False
 
+    def pending(self, subsystems: Collection[str], up_to: float = 0.0) -> Set[str]:
+        """Names in `subsystems` with a one-shot due at or before `up_to` that has not fired."""
+        return {
+            e["subsystem"] for e in self._oneshot
+            if not e["_fired"] and e["subsystem"] in subsystems and e["runtime_s"] <= up_to
+        }
+
+    def preroll(
+        self,
+        subsystems: Collection[str],
+        up_to: float = 0.0,
+        gate: Optional[Callable[[], Optional[str]]] = None,
+    ) -> List[str]:
+        """Fire the one-shot actions `subsystems` have due at T=0, before the clock runs.
+
+        Lets a slow-to-settle subsystem (a pump) be commanded *ahead* of
+        T=0, so its spin-up lag elapses on the wall clock while runtime is
+        still frozen. Runs on the caller's thread, one action at a time,
+        because the caller must know whether the command went out before
+        it starts counting the lag — run() dispatches on daemon threads and
+        can't tell it. Each action goes through ``gate`` like any other
+        firing, and is marked fired so run() doesn't repeat it.
+
+        A slow or hung action blocks the caller (and so start()'s scheduler
+        thread, or resume()) for as long as the action takes, up to the VFD
+        command timeout (5 s by default). Concurrent callers are serialised,
+        so an action never fires twice; the second waits and then sees it fired.
+
+        Args:
+            subsystems: Only one-shot entries registered for these subsystem
+                names are fired.
+            up_to: Fire entries scheduled at or before this runtime.
+            gate: Veto check used instead of ``self.gate`` (which refuses
+                everything unless the rig is RUNNING, as it isn't during
+                ``resume()``). Returns a reason to skip, or None.
+
+        Returns:
+            One description per action that was skipped or raised; empty if
+            every action ran. An entry that did not complete is left
+            unfired, so a later resume() retries it rather than losing it.
+        """
+        with self._preroll_lock:
+            return self._preroll_locked(subsystems, up_to, gate)
+
+    def _preroll_locked(
+        self,
+        subsystems: Collection[str],
+        up_to: float,
+        gate: Optional[Callable[[], Optional[str]]],
+    ) -> List[str]:
+        problems: List[str] = []
+        now = self._clock.elapsed()
+        for entry in self._oneshot:
+            if entry["_fired"] or entry["subsystem"] not in subsystems:
+                continue
+            if entry["runtime_s"] > up_to:
+                continue
+            label = f"{entry['subsystem']}/{entry['name']}"
+            reason = None
+            check = gate if gate is not None else self.gate
+            if check is not None:
+                try:
+                    reason = check()
+                except Exception as exc:  # fail closed
+                    reason = f"gate check failed: {exc}"
+            if reason is not None:
+                problems.append(f"{label} skipped: {reason}")
+                continue
+            try:
+                entry["action"]()
+                entry["_fired"] = True
+            except Exception as exc:
+                logger.warning("Pre-roll action %s failed: %s", label, exc)
+                problems.append(f"{label} failed: {exc}")
+                if self._event_log:
+                    self._event_log.log(now, entry["subsystem"], entry["name"], f"error: {exc}")
+        return problems
+
+    def _drain(self, stop_event: threading.Event, poll: float = 0.05) -> bool:
+        """Wait for dispatched actions to finish. False if stop() cut the wait short."""
+        announced = False
+        while True:
+            with self._inflight_lock:
+                busy = [t.name for t in self._inflight]
+            if not busy:
+                return not stop_event.is_set()
+            if stop_event.is_set():
+                return False
+            if not announced:
+                announced = True
+                logger.info("Duration elapsed; waiting for %d action(s) in flight: %s",
+                            len(busy), ", ".join(sorted(busy)))
+                if self._event_log:
+                    self._event_log.log(
+                        self._clock.elapsed(), "scheduler", "waiting_for_actions",
+                        notes=", ".join(sorted(busy)),
+                    )
+            time.sleep(poll)
+
     def stop(self) -> None:
         """Interrupt run() and pause the experiment clock.
 
@@ -250,11 +365,14 @@ class Scheduler:
                 self._event_log.log(self._clock.elapsed(), "scheduler", "stop", "ok")
             self._clock.pause()
 
-    def run_async(self, duration: float) -> threading.Thread:
+    def run_async(
+        self, duration: float, on_complete: Optional[Callable[[], Any]] = None
+    ) -> threading.Thread:
         """Run the scheduler in a background daemon thread.
 
         Args:
             duration: Duration in experiment runtime seconds to run.
+            on_complete: Optional callback, as for run().
 
         Returns:
             The daemon thread so the caller can join() it if needed.
@@ -271,7 +389,11 @@ class Scheduler:
                 "Scheduler.run_async() needs a started, unpaused clock — resume it first"
             )
         t = threading.Thread(
-            target=self.run, args=(duration,), daemon=True, name="scheduler-main"
+            target=self.run,
+            args=(duration,),
+            kwargs={"on_complete": on_complete},
+            daemon=True,
+            name="scheduler-main",
         )
         t.start()
         return t
@@ -305,6 +427,13 @@ class Scheduler:
             stop_event: The dispatching run's stop token.
         """
         def _run():
+            try:
+                _run_checked()
+            finally:
+                with self._inflight_lock:
+                    self._inflight.discard(threading.current_thread())
+
+        def _run_checked():
             reason = None
             if stop_event is not None and stop_event.is_set():
                 reason = "scheduler stopped"
@@ -328,4 +457,7 @@ class Scheduler:
                     except Exception:
                         logger.exception("Could not record %s/%s's failure", subsystem, name)
 
-        threading.Thread(target=_run, daemon=True, name=f"sched-{subsystem}-{name}").start()
+        thread = threading.Thread(target=_run, daemon=True, name=f"sched-{subsystem}-{name}")
+        with self._inflight_lock:
+            self._inflight.add(thread)
+        thread.start()
