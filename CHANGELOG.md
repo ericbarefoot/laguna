@@ -24,6 +24,14 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **Pi captures are removed from the Pi once fetched.** `CameraArray.fetch_images()` deletes the remote file after a
+  non-empty copy is on the PC, so `/tmp` on the Pi does not fill up in a long run. Pass `delete_remote=False` to keep
+  it. An empty download is no longer logged as a capture, and the Pi copy is kept.
+- **`PumpCalibration.hz_for_lpm()` could command the wrong frequency.** When the fitted curve reached the target
+  twice, the lowest root was used even if it was far from any measurement. The root inside the measured frequencies
+  is now preferred.
+- **A null `dist_mm` from the water level gauge no longer raises a `TypeError`.** The last valid reading is kept;
+  before the first one, `read_mm()` raises `RuntimeError` and `get_status()` reports no elevation.
 - `examples/example_14_scheduled_tiled_scan_hook.py` reused one checkpoint across firings, so every firing after
   the first was a silent no-op; it now makes one per firing.
 - **Reverse WTT12L scans were mislabelled.** The Pi agent computed every sample's `pos_mm` as if the axis moved in
