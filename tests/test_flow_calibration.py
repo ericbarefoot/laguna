@@ -104,6 +104,17 @@ class TestHzForLpm:
         hz = cal.hz_for_lpm(1.0)
         assert hz < 20.0  # nowhere near saturating a 60 Hz drive for 1 L/min
 
+    def test_narrow_band_uses_the_measured_frequency(self):
+        """The 2026-11-03 pump fit is U-shaped, so 0.4 L/min is both
+        4.89 Hz and 16.90 Hz. The bucket measurements are 16.5–18 Hz, and
+        that is the frequency the drive must be commanded."""
+        cal = PumpCalibration(
+            device="my pump - main inlet",
+            coeffs=[0.015512988769010916, -0.33798300250234287, 1.681752775731487],
+            points=_points([(16.5, 0.33), (16.9, 0.38), (17.0, 0.44), (18.0, 0.62)]),
+        )
+        assert abs(cal.hz_for_lpm(0.4) - 16.89729083) < 1e-4
+
 
 class TestResiduals:
     def test_residuals_zero_for_exact_fit(self):
