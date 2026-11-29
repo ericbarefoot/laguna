@@ -180,13 +180,24 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
         """Drain the Massa topic and cache the latest message for our sensor_index."""
         for msg in self._mqtt.drain(self._topic):
             try:
-                self._last_read = {
-                    "dist_mm": msg["dist_mm"][self._sensor_index],
-                    "temperature_c": msg["massa temperature"][self._sensor_index],
-                    "signal_strength": msg["signal_strength"][self._sensor_index],
-                }
+                dist_mm = msg["dist_mm"][self._sensor_index]
+                temperature_c = msg["massa temperature"][self._sensor_index]
+                signal_strength = msg["signal_strength"][self._sensor_index]
             except (KeyError, IndexError, TypeError):
                 logger.warning("Malformed Massa_Ultrasonic message on %s: %r", self._topic, msg)
+                continue
+            if dist_mm is None:
+                logger.warning(
+                    "Massa distance is null on %s (sensor_index=%s); keeping the last valid reading",
+                    self._topic,
+                    self._sensor_index,
+                )
+                continue
+            self._last_read = {
+                "dist_mm": dist_mm,
+                "temperature_c": temperature_c,
+                "signal_strength": signal_strength,
+            }
 
     def read_mm(self) -> float:
         """Return the most recently published water surface elevation in mm.
@@ -200,11 +211,12 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
         if self._simulated:
             return float("nan")
         self._poll()
-        if self._last_read is None:
+        dist_mm = None if self._last_read is None else self._last_read.get("dist_mm")
+        if dist_mm is None:
             raise RuntimeError(
-                f"{self.__class__.__name__}: no reading received yet on {self._topic!r}"
+                f"{self.__class__.__name__}: no distance received yet on {self._topic!r}"
             )
-        elevation_mm = float(self._offset_mm) - float(self._last_read["dist_mm"])
+        elevation_mm = float(self._offset_mm) - float(dist_mm)
         # Operational log only, not the archival event log — a reading
         # measures the experiment's state without changing it, so it's
         # data, not a "step taken." A caller polling this on a schedule
@@ -249,7 +261,9 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
         temperature_c = None
         signal_strength = None
         if self._last_read is not None:
-            elevation_mm = float(self._offset_mm) - float(self._last_read["dist_mm"])
+            dist_mm = self._last_read.get("dist_mm")
+            if dist_mm is not None:
+                elevation_mm = float(self._offset_mm) - float(dist_mm)
             temperature_c = self._last_read.get("temperature_c")
             signal_strength = self._last_read.get("signal_strength")
         return {
