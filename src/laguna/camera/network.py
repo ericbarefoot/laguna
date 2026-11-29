@@ -645,9 +645,21 @@ class CameraArray(SubsystemLogging):
         return [r for r in results if r is not None]
 
     def fetch_images(
-        self, results: List[CaptureResult], output_dir: Path
+        self,
+        results: List[CaptureResult],
+        output_dir: Path,
+        *,
+        delete_remote: bool = True,
     ) -> Dict[str, Path]:
-        """SFTP-download captured images from each Pi to output_dir on the PC."""
+        """SFTP-download captured images from each Pi to output_dir on the PC.
+
+        Removes each remote file on the Pi once the local copy is non-empty
+        and the same size as the Pi file (unless ``delete_remote=False``), so
+        the Pi's ``/tmp`` does not fill up during long runs. Downloads go to a
+        ``.part`` file first. A failed, empty or short download is not
+        reported as a capture: the Pi file is left in place, and any
+        ``.part`` file is left behind for inspection.
+        """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         local_paths: Dict[str, Path] = {}
@@ -672,21 +684,51 @@ class CameraArray(SubsystemLogging):
             # (and independently of) the download: a failed fetch must not
             # also lose the record that the frame was wrongly exposed or late.
             self._log_frame_warnings(result)
+            client = None
+            sftp = None
             try:
                 client = self._connect(result.hostname)
                 sftp = client.open_sftp()
                 stem = Path(result.filename).name
                 local = output_dir / f"{result.hostname}_{stem}"
-                sftp.get(result.filename, str(local))
-                sftp.close()
-                client.close()
+                partial = local.with_name(local.name + ".part")
+                # get() only checks the bytes it wrote against the bytes it
+                # read, so a read that ends early passes. Ask the Pi instead.
+                remote_size = sftp.stat(result.filename).st_size
+                sftp.get(result.filename, str(partial))
+                local_size = partial.stat().st_size
+                if local_size == 0 or local_size != remote_size:
+                    raise OSError(
+                        f"incomplete download of {result.filename} "
+                        f"({local_size} of {remote_size} bytes); Pi copy kept"
+                    )
+                partial.replace(local)
                 local_paths[result.hostname] = local
                 self.log_event(
                     "capture", host=result.hostname, file=str(local),
                     **self._exposure_fields(result),
                 )
+                if delete_remote:
+                    try:
+                        sftp.remove(result.filename)
+                    except Exception as exc:
+                        logger.warning(
+                            "[%s] Fetched %s, but could not remove remote file %s: %s",
+                            result.hostname, local.name, result.filename, exc,
+                        )
             except Exception as exc:
                 print(f"  [warn] Could not fetch image from {result.hostname}: {exc}")
+            finally:
+                if sftp is not None:
+                    try:
+                        sftp.close()
+                    except Exception:
+                        pass
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
 
         failed = [r.hostname for r in results if not r.success]
         if failed:

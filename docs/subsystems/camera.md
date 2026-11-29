@@ -48,6 +48,11 @@ results = array.trigger_capture(lead_time=5.0)
 fetched = array.fetch_images(results, output_dir="./captures")  # SFTP pull
 ```
 
+`fetch_images()` deletes each frame from the Pi once the PC copy is the same
+size as the Pi file, so the Pi's `/tmp` does not fill up. Pass
+`delete_remote=False` to keep the Pi copies. A failed, empty or short download
+leaves the Pi file in place (and may leave a `.part` file on the PC).
+
 `check_clock_sync()` and `check_connectivity()` are worth running once
 before a real experiment — they exist specifically because SSH+NTP drift is
 the main failure mode here, not the capture itself.
@@ -191,7 +196,9 @@ values with AE/AWB **off**.
   `capture` row carries `exposure_mode`, `exposure_time_us`, `analogue_gain` and
   `colour_gains`; a frame that differs from what was commanded (beyond sensor
   quantisation, 5 %) also logs an `exposure_mismatch` warning. Those warnings
-  are logged before the image is downloaded, so a failed download does not lose them. `exposure_settings`
+  are logged before the image is downloaded, so a failed download does not lose them. They record the Pi-side path, which is
+  deleted once the download is verified, so match a warning to its local frame by host
+  and file name (local files are `<host>_<name>`). `exposure_settings`
   at run start records the mode and values in force.
 - In `auto` mode with the legacy path, per-frame values are not available.
 

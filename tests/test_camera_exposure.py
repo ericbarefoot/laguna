@@ -12,6 +12,7 @@ import sys
 import time
 import types
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -385,8 +386,14 @@ class TestCameraArrayExposure:
         arr.attach_event_log(log, _FakeClock())
 
         class _Sftp:
+            def stat(self, remote):
+                return SimpleNamespace(st_size=1)  # matches the one byte get() writes
+
             def get(self, remote, local):
                 Path(local).write_bytes(b"x")
+
+            def remove(self, remote):
+                pass
 
             def close(self):
                 pass
@@ -434,8 +441,14 @@ class TestCameraArrayExposure:
         arr.attach_event_log(log, _FakeClock())
 
         class _Sftp:
+            def stat(self, remote):
+                return SimpleNamespace(st_size=1)  # matches the one byte get() writes
+
             def get(self, remote, local):
                 Path(local).write_bytes(b"x")
+
+            def remove(self, remote):
+                pass
 
             def close(self):
                 pass
