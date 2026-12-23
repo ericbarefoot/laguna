@@ -25,6 +25,7 @@ from .protocol import ReportDecoder, encode_display
 logger = logging.getLogger(__name__)
 
 HID_ID = "000010CE:0000EB93"
+_MAX_REPORTS_PER_READ = 128  # hidraw itself buffers 64
 
 
 def find_receiver(sysfs: Path = Path("/sys/class/hidraw")) -> str | None:
@@ -104,7 +105,8 @@ class Whb04bPendant:
     def read(self, timeout_s: float = 0.1) -> list[Event]:
         """Return the events seen within ``timeout_s``.
 
-        Returns as soon as one report is decoded. After the receiver is lost,
+        Waits for a first report, then returns it together with every other
+        report already buffered. After the receiver is lost,
         later calls reopen it when it returns; the pendant counts as connected
         again only once a report arrives.
         """
@@ -114,17 +116,24 @@ class Whb04bPendant:
         if self._fd is None and not (self._wanted and self._try_open()):
             time.sleep(timeout_s)
             return []
+        # Take everything already buffered, not one report: a caller must be able
+        # to empty the backlog so that stale wheel clicks are never acted on later.
+        events = []
+        wait = timeout_s
         try:
-            if not select.select([self._fd], [], [], timeout_s)[0]:
-                return []
-            report = os.read(self._fd, 64)
-            if not report:
-                raise OSError("end of file")
+            for _ in range(_MAX_REPORTS_PER_READ):
+                if not select.select([self._fd], [], [], wait)[0]:
+                    break
+                report = os.read(self._fd, 64)
+                if not report:
+                    raise OSError("end of file")
+                events += self._decoder.feed(report)
+                wait = 0.0
         except OSError as exc:
             logger.warning("Pendant receiver read failed: %s", exc)
             self._close()
-            return self._decoder.lose(DisconnectReason.READ_ERROR, str(exc))
-        return self._decoder.feed(report)
+            events += self._decoder.lose(DisconnectReason.READ_ERROR, str(exc))
+        return events
 
     def write_display(self, mode: DisplayMode, coordinates: Sequence[float]) -> bool:
         """Show a mode label and three coordinates on the LCD.

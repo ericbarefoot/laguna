@@ -1,7 +1,8 @@
 # WHB04B wireless pendant
 
-`laguna.joystick` reads an XHC WHB04B pendant and writes its LCD. It commands
-no motion. Step jog control built on it is tracked in issue #71.
+`laguna.joystick` reads an XHC WHB04B pendant and writes its LCD. The drivers
+command no motion; `StepJogController` (below) does. The whole feature is
+tracked in issue #71.
 
 ## Setup (Linux)
 
@@ -42,3 +43,19 @@ The 60 % and 100 % positions have no step.
   out of range is untested.
 - The mode label and coordinates on the LCD are whatever the host last sent.
 - The pendant has no e-stop or dead-man switch.
+
+## Step jog
+
+`StepJogController(pendant, gantry, speed_mm_s=..., max_speed_mm_s=...)` moves one step per wheel
+click, after `enable()` and a press of **Step**. Moves are **not fence-checked**;
+the controller's soft limits, `safe_mode` and halts still apply. Clicks made
+during a move are dropped, never queued.
+
+**Move speed:** turn the axis knob to **A** and use the wheel. Each poll moves
+one rung (0.5, 1, 2, 5, 10, 20, 50, 100 ... mm/s) up to `max_speed_mm_s`;
+nothing moves while the knob is on A. The LCD shows the speed in the first row
+and the maximum in the second, in m/s. `enable()` returns to `speed_mm_s`.
+
+Not yet in place (#75): arming preconditions, pendant Stop and Reset, and the
+soft-limit override. Until then the pendant cannot stop a step in progress, so
+do not use it on the real gantry.

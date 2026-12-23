@@ -76,8 +76,8 @@ def test_wheel_ticks_are_signed_and_carry_knob_state(data, ticks):
     assert events[-1] == WheelTurned(ticks, "X", SpeedKnob.P2)
 
 
-@pytest.mark.parametrize("code", [0x00, 0x06, 0x14, 0x15, 0x16, 0x17, 0x99])
-def test_only_x_y_z_yield_an_axis(code):
+@pytest.mark.parametrize("code", [0x00, 0x06, 0x15, 0x16, 0x17, 0x99])
+def test_unused_knob_positions_yield_no_axis(code):
     decoder = connected_decoder()
     events = decoder.feed(bytes([4, 0x10, 0, 0, 0x0D, code, 1, 0x10]))
     assert AxisChanged(None) in events
