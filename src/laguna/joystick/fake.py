@@ -62,7 +62,7 @@ class FakePendant:
         return True
 
     def turn_axis_knob(self, axis: str | None) -> None:
-        """Set the axis knob to "X", "Y", "Z" or None (OFF)."""
+        """Set the axis knob to "X", "Y", "Z", "A" or None (OFF)."""
         self._axis_code = _AXIS_OFF if axis is None else _AXIS_TO_CODE[axis]
         self._report()
 
