@@ -190,20 +190,41 @@ segments themselves:
 
 ### Persisting the operational log to disk
 
-Set `timing.run_dir` and it's written automatically, alongside anything
-else the run produces:
-
-```yaml
-timing:
-  run_dir: ./runs
-```
+It is written automatically, alongside anything else the run produces. The
+run directory is on by default (`timing.run_dir: ./runs`):
 
 ```
 runs/20260805T120400Z-9f3a/laguna.log
 ```
 
-No `run_dir` configured → terminal only, exactly like before this system
-existed.
+Set `timing.run_dir: null` to turn it off → terminal only, and each subsystem
+writes to its own default directory.
+
+### One run folder per process: what that means after a crash
+
+Every `FlumeLab` (so every process start) gets a **new** `run_id` and folder.
+`run.json` is rewritten at start, at every pause and resume, whenever a subsystem
+records an output, and at a clean end. So after a crash you can see what the run
+had done: `RunContext.load("runs/<run_id>")` gives the pause intervals and the
+recorded outputs, a run that never ended has `ended_wall: null`, and its
+`laguna.log` is still there. A restart never writes into the crashed run's
+folder, so nothing in it is overwritten or mixed with the new run's files.
+
+What a restart does **not** do (as of this writing):
+
+- It does not re-attach to the crashed run's folder or `run_id`. The remainder of
+  the experiment lands in a new folder; nothing records that it continues the
+  first.
+- It does not restore the clock. Runtime restarts at 0, so a `t<runtime>` in the
+  new folder is not the same instant as the same `t<runtime>` in the old one, and
+  scheduled events start again from the beginning of the schedule.
+- The checkpoint and the event log are deliberately **not** in the run folder:
+  `timing.checkpoint_file` and `timing.event_log` stay at their cwd-relative
+  paths, because a new `run_id` could not find a checkpoint kept inside the old
+  folder. `lab.experiment(resume=True)` reloads the checkpoint; today only
+  surveys use it to skip completed passes.
+- Pi frames are not in `run.json` yet (see GH #104), so for those, list
+  `pi_cameras/*/`.
 
 ### `FlumeLab(debug=True)` — one switch, not N config edits
 

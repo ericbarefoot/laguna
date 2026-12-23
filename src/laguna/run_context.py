@@ -73,9 +73,9 @@ class RunContext:
 
     Args:
         root: Directory to create the run directory beneath. None disables
-            the run directory entirely, leaving each subsystem's configured
-            ``output_dir`` untouched — which is the default, so nothing moves
-            for a rig that has not opted in.
+            the run directory entirely, leaving each subsystem's own default
+            ``output_dir`` in force. FlumeLab passes ``timing.run_dir``, which
+            defaults to ``./runs``; a null there is what gives None here.
         run_id: Override the generated id.
     """
 

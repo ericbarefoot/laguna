@@ -179,8 +179,8 @@ how to turn up verbosity:
   its own `event_id` so a later note can point back at it.
 - Operational log — standard Python logging under the `laguna` logger
   hierarchy, INFO by default. Persisted to `<run_dir>/<run_id>/laguna.log`
-  automatically when `timing.run_dir` is configured; terminal-only
-  otherwise.
+  automatically (`timing.run_dir` defaults to `./runs`); terminal-only
+  if it is set to null.
 - `FlumeLab(debug=True)` sets every `laguna.*` logger to DEBUG at once
   (third-party libraries like paramiko stay pinned to WARNING regardless —
   "debug my code", not "debug every dependency") — turn this on rather

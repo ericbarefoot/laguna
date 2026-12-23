@@ -1,13 +1,19 @@
 """Tests for DslrCameraSubsystem: N cameras bound by serial, all-or-nothing
 connect, safety verbs, and the simulated path (see laguna.simulation)."""
 
+from pathlib import Path
+
 import pytest
 
-from laguna.camera.dslr import DslrCameraSubsystem
+from laguna.camera.dslr import DEFAULT_OUTPUT_DIR_TEMPLATE, DslrCameraSubsystem, default_output_dir
 
 from dslr_fixtures import FakeBody, FakeBus, install_fake_gphoto2
 
 EXPOSURE = {"iso": "800", "aperture": "5.6", "shutter": "1/125"}
+
+
+def dslr_default_dir(name):
+    return Path(default_output_dir(name)).expanduser()
 
 
 class _FakeEventLog:
@@ -109,6 +115,41 @@ class TestOutputRoot:
         dslr.set_output_root(tmp_path / "run")
         assert dslr.cameras["Geum"].output_dir == tmp_path / "run" / "Geum"
         assert dslr.cameras["Hangang"].output_dir == tmp_path / "Hangang"
+
+
+class TestOutputDirsHaveOneSourceOfTruth:
+    """#95: output_dirs is derived from the cameras, not a second copy."""
+
+    def test_changing_a_cameras_output_dir_is_reflected(self, bus, tmp_path):
+        dslr, _ = connected(tmp_path)
+        elsewhere = tmp_path / "moved"
+        dslr.cameras["Geum"].output_dir = elsewhere
+        assert dslr.output_dirs["Geum"] == elsewhere
+        assert dslr.output_dirs["Hangang"] == tmp_path / "Hangang"
+
+    def test_set_output_root_is_reflected_for_real_cameras(self, tmp_path):
+        cams = three_cameras(tmp_path)
+        del cams["Geum"]["output_dir"]
+        dslr = DslrCameraSubsystem(cameras=cams)
+        dslr.set_output_root(tmp_path / "run")
+        assert dslr.output_dirs["Geum"] == dslr.cameras["Geum"].output_dir == tmp_path / "run" / "Geum"
+        assert dslr.output_dirs["Hangang"] == tmp_path / "Hangang"  # explicit one still wins
+
+    def test_output_dirs_cannot_be_assigned_into(self, tmp_path):
+        dslr = DslrCameraSubsystem(cameras=three_cameras(tmp_path))
+        with pytest.raises(TypeError):
+            dslr.output_dirs["Geum"] = tmp_path / "nope"
+
+    def test_real_and_simulated_share_one_default(self, tmp_path):
+        cams = {"Cam": {"serial": "1", "exposure": EXPOSURE}}
+        real = DslrCameraSubsystem(cameras=cams)
+        simulated = DslrCameraSubsystem(cameras={"Cam": {}}, simulated=True)
+        assert real.output_dirs["Cam"] == simulated.output_dirs["Cam"]
+        assert real.output_dirs["Cam"] == Path(DEFAULT_OUTPUT_DIR_TEMPLATE.format(name="Cam"))
+
+    def test_a_real_subsystem_keeps_no_second_copy(self, tmp_path):
+        dslr = DslrCameraSubsystem(cameras=three_cameras(tmp_path))
+        assert dslr._simulated_output_dirs == {}
 
 
 class TestCaptureAll:
@@ -221,7 +262,18 @@ class TestSimulated:
     def test_capture_all_returns_a_placeholder_per_camera(self):
         records = self._connected().capture_all(runtime_s=3.0)
         assert set(records) == {"Camera1", "Camera2"}
-        assert str(records["Camera1"].files[0]).startswith("<simulated>/Camera1_t")
+        path = records["Camera1"].files[0]
+        # Under the camera's routed directory, so a rehearsal exercises the
+        # routing, but flagged as simulated and never created.
+        assert path.parent == dslr_default_dir("Camera1")
+        assert path.name.startswith("Camera1_t") and path.name.endswith("_simulated.jpg")
+        assert not path.exists()
+
+    def test_placeholder_follows_the_run_directory(self, tmp_path):
+        dslr = self._connected()
+        dslr.set_output_root(tmp_path / "run" / "dslr_cameras")
+        path = dslr.capture_all(runtime_s=3.0)["Camera2"].files[0]
+        assert path.parent == tmp_path / "run" / "dslr_cameras" / "Camera2"
 
     def test_capture_all_logs_each_camera(self):
         dslr = self._connected()

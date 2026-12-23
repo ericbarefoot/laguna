@@ -94,6 +94,8 @@ experiments/
 
 # Captured images and experiment output
 captures/
+# One folder per run (timing.run_dir default): frames, scans, run.json, laguna.log
+/runs/
 *.jpg
 *.jpeg
 *.png
