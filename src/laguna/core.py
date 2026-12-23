@@ -1429,6 +1429,11 @@ class FlumeLab:
     def rearm(self) -> bool:
         """Clear an ESTOPPED (or STOPPED) rig to PAUSED if safe — with the gantry in safe_mode.
 
+        Does nothing on a rig that isn't halted (RUNNING or PAUSED), so calling
+        it again is harmless. A gantry stopped or estopped on its own (e.g.
+        ``lab.gantry.estop()``) is still cleared there, without changing the
+        rig's state.
+
         Refuses while any trigger is still asserted (e.g., a sentinel file on
         disk or the VFD's hardware e-stop still latched), ensuring the rig
         cannot be brought back up into a live emergency.
@@ -1459,8 +1464,26 @@ class FlumeLab:
             )
             return False
 
-        logger.warning("Re-arming after emergency stop...")
         gantry = self._subsystems.get("gantry")
+        rig_halted = self._safety_state.severity > SafetyState.PAUSED.severity
+        if not rig_halted:
+            if getattr(gantry, "halted", None) not in ("stop", "estop"):
+                logger.info(
+                    "Nothing to re-arm: the rig is %s.", self._safety_state.name
+                )
+                return True
+            logger.warning("Re-arming the gantry; the rig stays %s.", self._safety_state.name)
+            try:
+                ok = bool(gantry.rearm())
+            except Exception as exc:
+                logger.error("Could not re-arm the gantry: %s", exc)
+                ok = False
+            self.event_log.log(
+                self.clock.elapsed(), "gantry", "rearm", result="ok" if ok else "failed"
+            )
+            return ok
+
+        logger.warning("Re-arming after emergency stop...")
         ok = True
         if gantry is not None and hasattr(gantry, "rearm"):
             try:

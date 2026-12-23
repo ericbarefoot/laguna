@@ -179,3 +179,74 @@ def test_resume_after_rearm_runs_the_spin_up_lag_before_the_clock():
     assert resumed is not None
     lab.pause()
     resumed.join(timeout=2)
+
+
+def test_rearm_on_a_running_rig_changes_nothing():
+    """Re-running a rearm() cell must not stop data collection."""
+    lab, pump = _lab(lag=0)
+    fired = []
+    lab.scheduler.repeat(every=0.05, action=lambda: fired.append(1), subsystem="flow", name="tick")
+    thread = lab.start(60)
+    assert _wait(lambda: fired), "the schedule never fired"
+
+    assert lab.rearm() is True
+
+    assert lab.safety_state is SafetyState.RUNNING
+    assert not lab.clock.is_paused and lab.scheduler.is_running
+    before = len(fired)
+    assert _wait(lambda: len(fired) > before), "scheduled actions stopped after rearm()"
+    assert pump.verbs == []
+    lab.pause()
+    thread.join(timeout=2)
+
+
+def test_rearm_on_a_paused_rig_changes_nothing():
+    lab, pump = _lab(lag=0)
+    thread = lab.start(60)
+    lab.pause(reason="test")
+    thread.join(timeout=2)
+    before = list(pump.verbs)
+
+    assert lab.rearm() is True
+
+    _assert_rearmed_but_idle(lab)
+    assert pump.verbs == before
+
+
+def test_a_second_rearm_after_resume_changes_nothing():
+    lab, pump = _lab(lag=0)
+    first = lab.start(60)
+    lab.estop(reason="test")
+    first.join(timeout=2)
+    assert lab.rearm() is True
+    assert lab.rearm() is True
+    thread = lab.resume()
+
+    assert lab.rearm() is True
+
+    assert lab.safety_state is SafetyState.RUNNING
+    assert lab.scheduler.is_running and not lab.clock.is_paused
+    lab.pause()
+    thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("latch", ["stop", "estop"])
+def test_rearm_clears_a_gantry_only_latch_without_pausing_the_rig(latch):
+    """``lab.gantry.estop()`` halts the gantry while the lab still reads RUNNING."""
+
+    class Gantry:
+        subsystem_name = "gantry"
+        halted = latch
+
+        def rearm(self):
+            self.halted = None
+            return True
+
+    lab, _ = _lab(lag=0)
+    gantry = Gantry()
+    lab.add(gantry)
+
+    assert lab.rearm() is True
+
+    assert gantry.halted is None
+    assert lab.safety_state is SafetyState.RUNNING
