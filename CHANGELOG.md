@@ -11,6 +11,8 @@ them into a dated release section when you cut a version.
 ## [Unreleased]
 
 ### Added
+- **`scripts/view_dem.py`** views post-processed DEMs: hillshaded plots, a difference map between two DEMs on the same
+  grid (`--diff`), and PNG export (`--save`).
 - **`resume_lag_s`: per-subsystem spin-up before the experiment clock runs.** Set it in any subsystem's config
   section (e.g. `flow: {resume_lag_s: 10}`) or as an attribute on the object. `lab.resume()` now resumes lagged
   subsystems first with the clock frozen and the rig `PAUSED`, blocks for the longest lag, then restarts the
