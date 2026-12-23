@@ -323,7 +323,7 @@ class TestRearm:
             lab.estop()
             sentinel.unlink()
             assert lab.rearm() is True
-            assert lab.safety_state is SafetyState.RUNNING
+            assert lab.safety_state is SafetyState.PAUSED
         finally:
             lab.safety_monitor.stop()
 
@@ -435,7 +435,7 @@ class TestEstopMonitorIntegration:
 
         flow_flag["vfd_estop"] = False
         assert lab.rearm() is True
-        assert lab.safety_state is SafetyState.RUNNING
+        assert lab.safety_state is SafetyState.PAUSED
 
 
 class TestDiscardsAreRecorded:
