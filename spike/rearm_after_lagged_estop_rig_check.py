@@ -150,16 +150,50 @@ def probe_channel(mqtt, commands_topic, replies_topic, command, args, n, timeout
     return result
 
 
-def watch_topic(mqtt, topic, seconds):
-    """Seconds between status messages on `topic` over a window; [] if silent."""
+def watch_topic(mqtt, topic, max_s, want=3):
+    """Watch `topic` until `want` messages arrive or `max_s` passes.
+
+    Adaptive on purpose: a drive polled over Modbus can publish every several
+    seconds, and a fixed short window mistakes that for silence.
+
+    Returns:
+        (gaps in seconds between consecutive messages, messages seen, seconds watched)
+    """
     mqtt.subscribe(topic)
     mqtt.drain(topic)
-    stamps, end = [], time.monotonic() + seconds
-    while time.monotonic() < end:
+    t0 = time.monotonic()
+    stamps = []
+    while time.monotonic() - t0 < max_s and len(stamps) < want:
         if mqtt.drain(topic):
             stamps.append(time.monotonic())
         time.sleep(0.05)
-    return [b - a for a, b in zip(stamps, stamps[1:])], len(stamps)
+    return [b - a for a, b in zip(stamps, stamps[1:])], len(stamps), time.monotonic() - t0
+
+
+def probe_estop_sequence(mqtt, flow, n, timeout, late_s):
+    """Send estop's own commands back to back, in estop's order, n times.
+
+    The per-channel probes cannot see a problem that only appears when
+    commands arrive in a burst (the failure seen on the rig was the qaux
+    close, third in this sequence, getting no reply).
+
+    Returns:
+        Per-step dicts like probe_channel()'s, in order.
+    """
+    steps = (
+        (flow._vfd_commands_topic, flow._vfd_replies_topic, "stop_motor", None),
+        (flow._valve_commands_topic, flow._valve_replies_topic, "set_io", {"channel": 0, "state": False}),
+        (flow._valve_commands_topic, flow._valve_replies_topic, "set_io", {"channel": 1, "state": False}),
+    )
+    out = [{"latencies_s": [], "timeouts": 0, "late": [], "rejected": []} for _ in steps]
+    for _ in range(n):
+        for acc, (ct, rt, cmd, cargs) in zip(out, steps):
+            r = probe_channel(mqtt, ct, rt, cmd, cargs, 1, timeout, late_s)
+            acc["latencies_s"] += r["latencies_s"]
+            acc["timeouts"] += r["timeouts"]
+            acc["late"] += r["late"]
+            acc["rejected"] += r["rejected"]
+    return out
 
 
 def preflight(lab, args):
@@ -188,10 +222,10 @@ def preflight(lab, args):
 
     status_ok = True
     for label, topic in (("vfd status", flow._vfd_status_topic), ("valve status", flow._valve_status_topic)):
-        gaps, count = watch_topic(mqtt, topic, args.watch_s)
-        detail = (f"{count} msgs in {args.watch_s:g}s, gap median {statistics.median(gaps):.2f}s max {max(gaps):.2f}s"
-                  if gaps else f"{count} msgs in {args.watch_s:g}s")
-        status_ok &= record(f"P {label} topic is publishing", count >= 2, detail)
+        gaps, count, watched = watch_topic(mqtt, topic, args.watch_s)
+        detail = (f"{count} msgs in {watched:.1f}s, gap median {statistics.median(gaps):.2f}s max {max(gaps):.2f}s"
+                  if gaps else f"{count} msgs in {watched:.1f}s")
+        status_ok &= record(f"P {label} topic is publishing (>=2 msgs within {args.watch_s:g}s)", count >= 2, detail)
 
     ok = status_ok
     for label, which, command, cargs in PROBES:
@@ -214,6 +248,15 @@ def preflight(lab, args):
         if r["rejected"]:
             extra.append(f"rejected: {r['rejected'][0]}")
         record(f"P {label} answers promptly", bool(healthy), "; ".join([stats] + extra))
+
+    seq = probe_estop_sequence(mqtt, flow, args.probe_n, flow._command_timeout_s, args.late_s)
+    for (label, *_), r in zip(PROBES, seq):
+        lat = r["latencies_s"]
+        healthy = not r["timeouts"] and not r["rejected"] and lat and max(lat) <= args.max_latency_s
+        ok &= bool(healthy)
+        stats = f"n={len(lat)} max {max(lat) * 1000:.0f} ms" if lat else "no replies"
+        extra = f"; {r['timeouts']} TIMEOUT(S), late {r['late']}" if r["timeouts"] else ""
+        record(f"P estop-order burst: {label}", bool(healthy), stats + extra)
 
     record("P broker connection stayed up", not drops, f"{len(drops)} unexpected disconnect(s): {drops}" if drops else "")
     return ok and not drops
@@ -335,7 +378,8 @@ def main():
     p.add_argument("--preflight-only", action="store_true",
                    help="with --rig: only diagnose the confluence node; never start the pump")
     p.add_argument("--probe-n", type=int, default=5, help="round trips per command channel in the preflight")
-    p.add_argument("--watch-s", type=float, default=6.0, help="seconds to watch each status topic")
+    p.add_argument("--watch-s", type=float, default=20.0,
+                   help="most seconds to wait for 3 status messages per topic (stops early once seen)")
     p.add_argument("--late-s", type=float, default=6.0, help="after a timeout, keep listening this long for a late reply")
     p.add_argument("--max-latency-s", type=float, default=1.0, help="slowest acceptable reply in the preflight")
     p.add_argument("--max-estop-s", type=float, default=2.0, help="slowest acceptable lab.estop() in the run")
