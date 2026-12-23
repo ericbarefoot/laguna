@@ -52,6 +52,9 @@ class Scheduler:
         # double-firing every action.
         self._stop_event = threading.Event()
         self._run_lock = threading.Lock()
+        # Set whenever no run() loop is active; see wait_stopped().
+        self._idle = threading.Event()
+        self._idle.set()
         # Threads of dispatched actions that have not finished. Registered
         # before the thread starts, so a firing that has not yet reached its
         # gate check still counts as in flight.
@@ -122,6 +125,24 @@ class Scheduler:
         """True while a run() loop is active (on any thread)."""
         return self._running
 
+    def wait_stopped(self, timeout: float = 2.0) -> bool:
+        """Wait for a run() loop that has been told to stop to finish exiting.
+
+        stop() only signals the loop, which takes up to one poll to leave.
+        Until it has, run() refuses to start another, and the outgoing loop
+        still pauses the clock on its way out. Call this before resuming the
+        clock. A loop that has not been told to stop is not waited for.
+
+        Args:
+            timeout: Longest wait, in real seconds.
+
+        Returns:
+            False if a stopped loop is still active after `timeout`.
+        """
+        if not self._running or not self._stop_event.is_set():
+            return True
+        return self._idle.wait(timeout)
+
     def run(self, duration: float, on_complete: Optional[Callable[[], Any]] = None) -> None:
         """Block for `duration` runtime seconds, firing registered actions as due.
 
@@ -151,6 +172,7 @@ class Scheduler:
                     "Clock is paused — resume it (lab.resume()) before running the schedule"
                 )
             self._running = True
+            self._idle.clear()
             stop_event = threading.Event()
             self._stop_event = stop_event
 
@@ -177,6 +199,7 @@ class Scheduler:
             stop_event.set()
             self._pause_clock()
             self._running = False
+            self._idle.set()
         if natural and on_complete is not None:
             on_complete()
 
