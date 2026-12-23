@@ -11,6 +11,15 @@ them into a dated release section when you cut a version.
 ## [Unreleased]
 
 ### Added
+- **`resume_lag_s`: per-subsystem spin-up before the experiment clock runs.** Set it in any subsystem's config
+  section (e.g. `flow: {resume_lag_s: 10}`) or as an attribute on the object. `lab.resume()` now resumes lagged
+  subsystems first with the clock frozen and the rig `PAUSED`, blocks for the longest lag, then restarts the
+  clock and resumes the rest. `lab.start()` does the same at T=0: the clock starts frozen, the lagged
+  subsystems' T=0 scheduled actions fire first (`Scheduler.preroll()`), then runtime starts after the lag. A
+  pause/stop/estop during the lag abandons it with the clock frozen and re-sends the verb to the lagged
+  subsystems. A lagged subsystem whose `resume()` raises or returns a note fails the resume (rig stays `PAUSED`,
+  clock frozen, `spinup_failed` logged). After an aborted start, `resume()` runs the pending T=0 actions before the
+  clock instead of calling `resume()`. With no lag configured, behaviour is unchanged. See `docs/subsystems/flow.md`.
 - **Fixed exposure and white balance for the Pi cameras.** Until now the Pi agent left libcamera's auto-exposure and
   auto-white-balance on, restarted for every frame, so brightness and colour drifted through a run. New
   `pi_cameras.exposure:` config (`mode: auto | manual | calibrated`; default `auto`, so existing configs are
