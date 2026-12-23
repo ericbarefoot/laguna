@@ -89,6 +89,9 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **`resume()` straight after `pause()` restarts the schedule.** The stopped scheduler loop takes up to one poll to
+  exit; `resume()` saw it as still running, started no new one and reported `RUNNING` while nothing was collected. It
+  now waits for the old loop first.
 - **Camera output directories have one source of truth (#95).** `DslrCameraSubsystem.output_dirs` is now a read-only
   view taken live from the camera objects instead of a second copy that `set_output_root()` had to keep in step, and
   the `./captures/...` defaults are defined once (`DEFAULT_PI_OUTPUT_DIR`, `DEFAULT_OUTPUT_DIR_TEMPLATE`) instead of in

@@ -897,6 +897,15 @@ class FlumeLab:
         Raises:
             RuntimeError: If the rig is ESTOPPED or STOPPED.
         """
+        # First, so the state checks below still see a verb that lands during
+        # the wait. Without it a resume() right after pause() found the old
+        # loop still "running", started none, and reported RUNNING.
+        if not self.scheduler.wait_stopped():
+            logger.error(
+                "Refusing to resume: the previous schedule loop has not exited. "
+                "Call resume() again."
+            )
+            return None
         if self._safety_state is SafetyState.ESTOPPED:
             raise RuntimeError(
                 "Cannot resume from an estop — call rearm() instead, once the "
