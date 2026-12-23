@@ -1427,11 +1427,18 @@ class FlumeLab:
             )
 
     def rearm(self) -> bool:
-        """Return from ESTOPPED (or STOPPED) to RUNNING if safe — with the gantry in safe_mode.
+        """Clear an ESTOPPED (or STOPPED) rig to PAUSED if safe — with the gantry in safe_mode.
 
         Refuses while any trigger is still asserted (e.g., a sentinel file on
         disk or the VFD's hardware e-stop still latched), ensuring the rig
         cannot be brought back up into a live emergency.
+
+        Lands in PAUSED, not RUNNING. An estop freezes the clock and stops the
+        scheduler, and nothing here restarts either, so reporting RUNNING left
+        a rig that looked healthy while collecting nothing. Call
+        :meth:`resume` to continue: it restores the subsystems (running any
+        ``resume_lag_s`` spin-up with the clock frozen), restarts the clock,
+        and restarts the schedule. Until then scheduled actions stay refused.
 
         Never re-enables gantry motion. It used to call
         gantry.set_safe_mode(False), so a run started in safe_mode came out
@@ -1464,12 +1471,15 @@ class FlumeLab:
 
         self.safety_monitor.rearm()
         with self._state_lock:
-            self._safety_state = SafetyState.RUNNING if ok else SafetyState.ESTOPPED
+            self._safety_state = SafetyState.PAUSED if ok else SafetyState.ESTOPPED
         self.event_log.log(
             self.clock.elapsed(), "flume_lab", "rearm",
             result="ok" if ok else "failed",
+            notes="rig PAUSED, clock frozen; call resume() to continue" if ok else "",
         )
-        if not ok:
+        if ok:
+            logger.warning("Re-armed. The rig is PAUSED with the clock frozen: call resume() to continue.")
+        else:
             logger.error(
                 "Re-arm incomplete — the rig is still ESTOPPED. Try a full "
                 "disconnect_all()/connect_all(); if the gantry lost its "

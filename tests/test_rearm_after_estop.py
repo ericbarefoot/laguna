@@ -1,11 +1,9 @@
 """What ``lab.rearm()`` leaves behind after an estop, with and without a spin-up lag.
 
-These are *characterisation* tests: they pin today's behaviour so a change to
-it is deliberate. Today ``rearm()`` returns the rig to RUNNING but leaves the
-clock frozen and the scheduler stopped, so nothing collects data until
-``lab.resume()``. The tests marked ``# OPEN`` assert that state; if
-``rearm()`` is changed to land in PAUSED (or to restart the schedule), update
-those assertions and the docstring of ``FlumeLab.rearm()`` together.
+``rearm()`` clears the estop and lands in PAUSED: the clock stays frozen and
+the scheduler stopped, so the rig does not claim to be RUNNING while it
+collects nothing. ``lab.resume()`` is the one way forward, and runs any
+``resume_lag_s`` spin-up first.
 """
 
 import threading
@@ -65,8 +63,9 @@ def _wait(pred, timeout=2.0):
 
 
 def _assert_rearmed_but_idle(lab):
-    """The state this module pins (OPEN: arguably should read PAUSED)."""
-    assert lab.safety_state is SafetyState.RUNNING
+    """Cleared, but honestly idle: PAUSED, clock frozen, nothing scheduled."""
+    assert lab.safety_state is SafetyState.PAUSED
+    assert "PAUSED" in lab._scheduler_gate(), "scheduled actions must stay refused until resume()"
     assert lab.clock.is_paused, "clock must stay frozen until resume()"
     assert not lab.scheduler.is_running, "nothing is collecting data"
 
@@ -89,7 +88,7 @@ def test_estop_then_rearm_without_any_lag():
 
     assert lab.rearm() is True
 
-    _assert_rearmed_but_idle(lab)  # OPEN: not specific to the lag
+    _assert_rearmed_but_idle(lab)
     _assert_resume_recovers(lab, pump)
 
 
@@ -112,7 +111,7 @@ def test_estop_during_a_resume_lag_then_rearm():
 
     assert lab.rearm() is True
 
-    _assert_rearmed_but_idle(lab)  # OPEN
+    _assert_rearmed_but_idle(lab)
     _assert_resume_recovers(lab, pump)
 
 
@@ -132,7 +131,7 @@ def test_estop_during_the_start_lag_then_rearm():
 
     assert lab.rearm() is True
 
-    _assert_rearmed_but_idle(lab)  # OPEN
+    _assert_rearmed_but_idle(lab)
     _assert_resume_recovers(lab, pump)
 
 
@@ -162,3 +161,21 @@ def test_rearm_does_not_resume_the_lagged_subsystem():
 
     assert pump.verbs == before
     assert "resume" not in pump.verbs
+
+
+def test_resume_after_rearm_runs_the_spin_up_lag_before_the_clock():
+    lab, pump = _lab(lag=0.3)
+    thread = lab.start(60)
+    lab.estop(reason="test")
+    thread.join(timeout=2)
+    assert lab.rearm() is True
+    frozen_at = lab.clock.elapsed()
+
+    t0 = time.monotonic()
+    resumed = lab.resume()
+
+    assert time.monotonic() - t0 >= 0.3, "resume() skipped the lag"
+    assert lab.clock.elapsed() - frozen_at < 0.2, "the lag was counted as experiment time"
+    assert resumed is not None
+    lab.pause()
+    resumed.join(timeout=2)

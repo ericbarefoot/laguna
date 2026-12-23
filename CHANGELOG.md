@@ -47,6 +47,11 @@ them into a dated release section when you cut a version.
   See `docs/subsystems/camera.md`.
 
 ### Changed
+- **`rearm()` now lands in `PAUSED`, not `RUNNING`.** An estop freezes the clock and stops the scheduler, and
+  `rearm()` restarts neither, so it used to report `RUNNING` while the rig collected nothing (most visibly after an
+  estop during a `resume_lag_s` spin-up). Call `lab.resume()` afterwards: it runs any spin-up lag with the clock
+  frozen, restarts the clock and restarts the schedule. Scheduled actions stay refused until then, and `rearm()`
+  still leaves the gantry in `safe_mode`. Scripts that relied on `RUNNING` after `rearm()` need a `resume()` call.
 - **Breaking: the run directory is on by default (`timing.run_dir: ./runs`).** Starting a run used to scatter files
   through the working directory (`./captures/...`, `./data/scans/`, no manifest, no `laguna.log`). Each run now gets
   `./runs/<run_id>/` holding `run.json`, `laguna.log`, `gocator/`, `dslr_cameras/<camera>/` and `pi_cameras/<host>/`.
