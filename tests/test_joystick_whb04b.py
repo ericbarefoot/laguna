@@ -144,6 +144,20 @@ def test_driver_reads_reports_from_the_device(fifo):
     assert not pendant.receiver_open and not pendant.connected
 
 
+def test_read_empties_the_whole_backlog(fifo, monkeypatch):
+    path, writer = fifo
+    pendant = Whb04bPendant(finder=lambda: path)
+    pendant.connect()
+    os.write(writer, TICK_UP * 3)
+    real_read = os.read
+    # hidraw returns one report per read; a pipe is a byte stream, so cap the size.
+    with monkeypatch.context() as patched:
+        patched.setattr(whb04b.os, "read", lambda fd, size: real_read(fd, 8))
+        events = pendant.read(1.0)
+    pendant.disconnect()
+    assert sum(isinstance(e, WheelTurned) for e in events) == 3
+
+
 def test_read_error_disconnects_and_a_later_read_reopens(fifo, monkeypatch):
     path, writer = fifo
     pendant = Whb04bPendant(finder=lambda: path)

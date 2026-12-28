@@ -41,6 +41,9 @@ The 60 % and 100 % positions have no step.
   means neither alive nor dead.
 - Switching off or removing a battery produces a `Disconnected` event. Walking
   out of range is untested.
+- Poll `read()` continuously. The kernel buffers 64 reports and, once full,
+  appears to drop new ones (from its source, not tested), so after a polling gap
+  a power-off report can be missing and `connected` can stay true.
 - The mode label and coordinates on the LCD are whatever the host last sent.
 - The pendant has no e-stop or dead-man switch.
 
