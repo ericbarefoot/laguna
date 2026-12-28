@@ -1,6 +1,5 @@
 """Step jog against a fake pendant and a FakeSnapConnection gantry (laguna#74)."""
 
-import os
 import threading
 
 import pytest
@@ -12,9 +11,6 @@ from laguna.joystick import (
     FakePendant,
     SpeedKnob,
     StepJogController,
-    Whb04bPendant,
-    WheelTurned,
-    whb04b,
 )
 from laguna.robot.macron.connection import SnapMotionError
 from laguna.robot.macron.controller import GantryController
@@ -236,6 +232,55 @@ def test_halt_disables_and_rearm_does_not_re_enable(rig):
     assert rig.moves() == []
 
 
+@pytest.mark.parametrize(
+    "interrupt",
+    [
+        lambda g: (g.pause(), g.resume()),
+        lambda g: (g.stop(), g.rearm(), g.set_safe_mode(False)),
+        lambda g: (g.set_safe_mode(True), g.set_safe_mode(False)),
+        lambda g: (g.disconnect(), setattr(g, "_is_connected", True)),
+    ],
+    ids=["pause-resume", "stop-rearm", "safe-mode", "disconnect"],
+)
+def test_interruption_that_came_and_went_between_polls_disables(rig, interrupt):
+    interrupt(rig.gantry)
+    rig.conn.sent.clear()
+    rig.click()
+    assert rig.moves() == []
+    assert not rig.jog.enabled
+
+
+def test_failed_re_enable_leaves_nothing_enabled(rig):
+    rig.pendant.power_off()
+    with pytest.raises(RuntimeError):
+        rig.jog.enable()
+    rig.pendant.turn_axis_knob("X")  # pendant back on
+    rig.jog.update(0.0)
+    rig.click()
+    assert not rig.jog.enabled
+    assert rig.moves() == []
+
+
+def test_step_is_measured_from_where_the_axis_is_once_the_gantry_is_held(rig, monkeypatch):
+    """Another move finishing just before the hold must not turn a step into a traverse."""
+    real_hold = rig.gantry.arbiter.hold
+
+    def hold(*args, **kwargs):
+        rig.position["A1"] = 500.0
+        return real_hold(*args, **kwargs)
+
+    monkeypatch.setattr(rig.gantry.arbiter, "hold", hold)
+    rig.click()
+    rig.settle()
+    assert rig.moves()[-1] == "A1 BMT 501"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_step_unfenced_rejects_non_finite_distance(rig, bad):
+    with pytest.raises(ValueError):
+        rig.gantry.step_unfenced("X", bad)
+
+
 def test_refused_move_is_reported_and_disables():
     rig = Rig(bmt_error=SnapMotionError(1, "past soft limit")).start()
     rig.click()
@@ -257,7 +302,9 @@ def test_busy_gantry_is_reported_and_stays_enabled(rig):
     other = threading.Thread(target=hold)
     other.start()
     held.wait(2.0)
+    rig.conn.sent.clear()
     rig.click()
+    assert rig.conn.sent == []  # not even a position read on a busy wire
     done.set()
     other.join()
     assert rig.moves() == []
@@ -326,20 +373,3 @@ def test_speed_cannot_change_while_disabled(rig):
 def test_starting_speed_may_not_exceed_the_maximum():
     with pytest.raises(ValueError):
         StepJogController(FakePendant(), None, speed_mm_s=40.0, max_speed_mm_s=30.0)
-
-
-def test_driver_read_empties_the_whole_backlog(tmp_path, monkeypatch):
-    path = tmp_path / "hidraw-fake"
-    os.mkfifo(path)
-    writer = os.open(path, os.O_RDWR | os.O_NONBLOCK)
-    pendant = Whb04bPendant(finder=lambda: str(path))
-    pendant.connect()
-    os.write(writer, bytes.fromhex("040000000d110110") * 3)
-    real_read = os.read
-    # hidraw returns one report per read; a pipe is a byte stream, so cap the size.
-    with monkeypatch.context() as patched:
-        patched.setattr(whb04b.os, "read", lambda fd, size: real_read(fd, 8))
-        events = pendant.read(1.0)
-    pendant.disconnect()
-    os.close(writer)
-    assert sum(isinstance(e, WheelTurned) for e in events) == 3

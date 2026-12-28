@@ -1,6 +1,6 @@
 """Step jog: one pendant wheel click, one fixed gantry step (laguna#74).
 
-Moves use ``GantryController.move_to_unfenced()``: **no fence check**. The
+Moves use ``GantryController.step_unfenced()``: **no fence check**. The
 controller's soft limits (NLT/PLT) still apply, as do ``safe_mode`` and the
 halt latch.
 
@@ -95,6 +95,7 @@ class StepJogController:
         self._axis: str | None = None
         self._inverted = frozenset(inverted_axes)
         self._enabled = False
+        self._interruptions = 0
         self._mode = DisplayMode.CON
         self._move: Any = None
         self._coords_m = [0.0, 0.0, 0.0]
@@ -113,6 +114,8 @@ class StepJogController:
         Raises:
             RuntimeError: No report has been received from the pendant.
         """
+        self.disable("re-enabling")  # a refusal below must not leave an old enable live
+        self._interruptions = self._gantry.motion_interruptions
         self._pendant.read(0.0)  # anything clicked before now does not count
         if not self._pendant.connected:
             raise RuntimeError("pendant not connected: turn a knob on it, then enable()")
@@ -166,6 +169,8 @@ class StepJogController:
 
     def _handle(self, events: list[Event], may_move: bool) -> None:
         redraw = False
+        if self._enabled and self._gantry.motion_interruptions != self._interruptions:
+            self.disable("the gantry was halted, disconnected or put in safe_mode")
         # A loss anywhere in the batch voids its clicks, even ones sent before it.
         may_move = may_move and not any(isinstance(e, Disconnected) for e in events)
         for event in events:
@@ -200,10 +205,7 @@ class StepJogController:
             direction = -direction
         step_mm = direction * STEP_SIZE_M[click.speed] * _MM_PER_M
         try:
-            current = self._gantry.cmd.get_actual_position(self._gantry.axis(click.axis))
-            self._move = self._gantry.move_to_unfenced(
-                click.axis, current + step_mm, speed=self._speed
-            )
+            self._move = self._gantry.step_unfenced(click.axis, step_mm, speed=self._speed)
         except MotionBusyError as exc:
             self._report(exc)
             return False
