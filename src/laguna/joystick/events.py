@@ -107,7 +107,7 @@ class ButtonReleased:
 
 @dataclass(frozen=True)
 class AxisChanged:
-    """The axis knob moved. ``axis`` is "X", "Y", "Z" or None (anything else)."""
+    """The axis knob moved. ``axis`` is "X", "Y", "Z", "A" or None (anything else)."""
 
     axis: str | None
 

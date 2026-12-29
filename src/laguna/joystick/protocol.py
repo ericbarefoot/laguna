@@ -29,9 +29,10 @@ INPUT_REPORT_ID = 0x04
 INPUT_REPORT_LENGTH = 8
 FEATURE_REPORT_ID = 0x06
 
-# A, B, C (0x14-0x16), OFF (0x06), the 0x17 seen between detents and any other
-# value deliberately map to no axis.
-AXIS_CODES = {0x11: "X", 0x12: "Y", 0x13: "Z"}
+# "A" is not a gantry axis: it is the knob position used to set move speed.
+# B, C (0x15, 0x16), OFF (0x06), the 0x17 seen between detents and any other
+# value deliberately map to nothing.
+AXIS_CODES = {0x11: "X", 0x12: "Y", 0x13: "Z", 0x14: "A"}
 _MAX_COORDINATE = 0xFFFF
 
 

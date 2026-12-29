@@ -79,6 +79,11 @@ class HaltLatch:
         """What tripped the latch, for error messages."""
         return self._reason
 
+    @property
+    def generation(self) -> int:
+        """How many halts have ever fired. Unlike `level`, a clear does not undo it."""
+        return self._generation
+
     def trip(self, level: HaltLevel, reason: str) -> None:
         """Latch `level` (or keep a more severe one) and cancel every in-flight move.
 
