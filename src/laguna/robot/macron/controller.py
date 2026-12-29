@@ -205,6 +205,9 @@ class GantryController:
         # Latched by pause()/stop()/estop(); refuses every motion path and
         # cancels in-flight moves until resume()/rearm(). See halt.py.
         self._halt = HaltLatch()
+        # Times motion permission was withdrawn other than by a halt — see
+        # motion_interruptions.
+        self._permission_losses = 0
         # Axes left jogging by jog_unfenced(). A jog runs with no thread and
         # no arbiter hold, so this is the only thing that knows about it —
         # see _require_motion_allowed().
@@ -587,6 +590,7 @@ class GantryController:
 
     def disconnect(self) -> None:
         """Close the connection to the Snap2Motion controller."""
+        self._permission_losses += 1
         self._connection.disconnect()
         self._is_connected = False
 
@@ -1089,6 +1093,51 @@ class GantryController:
 
         return self._run_motion(description, _prepare)
 
+    def step_unfenced(
+        self, axis: "Axis | AxisHandle | str", delta: float, speed: Optional[float] = None
+    ) -> MoveHandle:
+        """Move ONE axis by `delta` from where it is, WITHOUT checking fences. Non-blocking.
+
+        Same checks and limits as move_to_unfenced(). Use this rather than
+        reading the position and adding to it: here the read happens with the
+        gantry held, so another move cannot shift the axis in between and turn
+        a small step into a long traverse. A refused step sends nothing, not
+        even the read.
+
+        Args:
+            axis: Axis name ("X"), Axis, or AxisHandle.
+            delta: Signed distance, real mm (Theta: its own unit).
+            speed: Optional speed for this axis, mm/s.
+
+        Returns:
+            A MoveHandle; ``.wait()`` to block until it finishes.
+
+        Raises:
+            ValueError: Unknown axis, or a non-finite delta/speed.
+            SnapMotionError: If not connected, or safe_mode is on.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If another motion operation is in progress.
+        """
+        axis_obj = self._resolve_axis_handle(axis)._axis
+        if not math.isfinite(delta):
+            raise ValueError(f"step_unfenced(): delta must be finite, got {delta!r}")
+        self._require_valid_speed("step_unfenced", speed)
+        description = f"step_unfenced({axis_obj.name}{delta:+g})"
+
+        def _prepare(guard: MotionGuard) -> Callable[[], None]:
+            start = self.cmd.get_actual_position(axis_obj)
+            target = start + delta
+            logger.warning("%s from %.3f to %.3f — NO FENCE CHECK", description, start, target)
+
+            def _execute() -> None:
+                try:
+                    self._move_single_axis(axis_obj, target, speed, guard)
+                finally:
+                    self._sync_position_after_direct_motion(description)
+            return _execute
+
+        return self._run_motion(description, _prepare)
+
     def jog_unfenced(self, axis: "Axis | AxisHandle | str", speed: float) -> None:
         """Start ONE axis jogging at `speed` mm/s WITHOUT any fence check; 0 stops it.
 
@@ -1392,6 +1441,17 @@ class GantryController:
         """The latched halt tier ("pause", "stop", "estop"), or None if motion is allowed."""
         return self._halt.level.name.lower() if self._halt.level else None
 
+    @property
+    def motion_interruptions(self) -> int:
+        """Goes up each time a halt fires, safe_mode closes, or the link is closed.
+
+        For anything holding a standing permission to move, such as the
+        pendant: checking `halted` and safe_mode misses an interruption that
+        came and went between two checks. If this number has changed, the
+        permission is void, whatever the current state says.
+        """
+        return self._halt.generation + self._permission_losses
+
     def set_safe_mode(self, enabled: bool) -> bool:
         """Enable or disable safe_mode.
 
@@ -1441,6 +1501,8 @@ class GantryController:
                 "Cannot disable safe_mode while disconnected — call connect() first "
                 "(lab.connect_all() or gantry.connect()). Nothing was changed.",
             )
+        if enabled:
+            self._permission_losses += 1
         if enabled and self._is_connected and not self._safe_mode:
             # Stop and brake *before* the gate closes. Once safe_mode is on,
             # the transport's allowlist (and the relaunched Pi agent's) would
