@@ -459,6 +459,14 @@ class GantryController:
         # A fresh connection is a new run: a clean stop() from the last one
         # no longer applies. An estop does — that still needs rearm().
         self._halt.clear(up_to=HaltLevel.STOP)
+        return self._open_link()
+
+    def _open_link(self) -> bool:
+        """Connect without touching the halt latch.
+
+        set_safe_mode() relaunches the link through here: a stop pressed while
+        it does so must still be in force afterwards.
+        """
         try:
             self._connection.connect()
             self._is_connected = self._connection.is_connected
@@ -502,7 +510,7 @@ class GantryController:
         _enable_and_release_brakes(), a failure here is logged, not
         propagated — connect() itself must still succeed.
         """
-        self.restore_soft_limits()  # an earlier process may have left them wide
+        self._restore_soft_limits_now()  # an earlier process may have left them wide
         if not self._soft_limits:
             return
         applied: List[Axis] = []
@@ -549,9 +557,10 @@ class GantryController:
         With an unfenced move, nothing in software then prevents driving an
         axis into its end stop. For freeing or positioning an axis that a
         limit is blocking. The real limits come back with
-        restore_soft_limits(), and also on disconnect(), before safe_mode
-        closes, and at the next connect with motion enabled (which covers a
-        crash). See soft_limit_override.py.
+        restore_soft_limits(), and also in resume(), on disconnect(), before
+        safe_mode closes (so in rearm()), and at the next connect with motion
+        enabled (which covers a crash). Until then only the ``*_unfenced``
+        moves are allowed. See soft_limit_override.py.
 
         Raises:
             SnapMotionError: Not connected, safe_mode is on, no
@@ -561,17 +570,32 @@ class GantryController:
             OSError: If the real limits could not be saved first.
         """
         description = "override_soft_limits()"
-        self._require_motion_allowed(description)
+        self._require_motion_allowed(description, limits_off_ok=True)
         with self.arbiter.hold(description, timeout_s=0):
             self._limit_override.activate()
 
     def restore_soft_limits(self) -> bool:
         """Undo override_soft_limits(). Allowed while halted; never raises.
 
+        Refused while another motion operation holds the gantry: a burst of
+        commands during a coordinated move can make the controller stop
+        answering.
+
         Returns:
             True if the real limits are in force and confirmed. False if not,
             in which case the saved values are kept for another attempt.
         """
+        if not self._limit_override.active:
+            return True
+        try:
+            with self.arbiter.hold("restore_soft_limits()", timeout_s=0):
+                return self._restore_soft_limits_now()
+        except MotionBusyError as exc:
+            logger.error("Soft limits are still overridden: %s", exc)
+            return False
+
+    def _restore_soft_limits_now(self) -> bool:
+        """Restore whoever holds the gantry; for when motion has just been halted."""
         if not self._limit_override.active:
             return True
         if not self._is_connected or self._safe_mode:
@@ -658,7 +682,7 @@ class GantryController:
         """Close the connection to the Snap2Motion controller."""
         self._permission_losses += 1
         if self._is_connected and not self._safe_mode:
-            self.restore_soft_limits()
+            self._restore_soft_limits_now()
         self._connection.disconnect()
         self._is_connected = False
 
@@ -838,7 +862,9 @@ class GantryController:
     # directly reachable for anything these don't cover.
     # ------------------------------------------------------------------
 
-    def _require_motion_allowed(self, description: str, allow_jogging: bool = False) -> None:
+    def _require_motion_allowed(
+        self, description: str, allow_jogging: bool = False, limits_off_ok: bool = False
+    ) -> None:
         """Refuse motion unless connected, out of safe_mode, not halted, and nothing jogging.
 
         Checked client-side for every motion path, whatever the transport —
@@ -846,7 +872,9 @@ class GantryController:
         without this a fenced move_to() reached the wire under safe_mode.
 
         Raises:
-            SnapMotionError: If not connected, or safe_mode is on.
+            SnapMotionError: If not connected, safe_mode is on, or soft limits
+                are switched off (unless `limits_off_ok`: only the unfenced
+                moves are meant to run that way).
             MotionHalted: If pause()/stop()/estop() has latched the halt.
             MotionBusyError: If an axis is still jogging (and `allow_jogging`
                 is False) — the controller would refuse the move anyway
@@ -862,6 +890,10 @@ class GantryController:
                 0, f"{description} blocked by safe_mode — no-motion restriction active"
             )
         self._halt.require_clear(description)
+        if self._limit_override.active and not limits_off_ok:
+            raise SnapMotionError(
+                0, f"{description} refused: soft limits are off. Call restore_soft_limits() first"
+            )
         if self._motors_off:
             raise SnapMotionError(
                 0,
@@ -876,7 +908,10 @@ class GantryController:
             )
 
     def _run_motion(
-        self, description: str, prepare: Callable[[MotionGuard], Callable[[], Any]]
+        self,
+        description: str,
+        prepare: Callable[[MotionGuard], Callable[[], Any]],
+        limits_off_ok: bool = False,
     ) -> MoveHandle:
         """Run one motion operation: checks and planning now, the traverse in the background.
 
@@ -890,10 +925,10 @@ class GantryController:
         the whole thing runs inline instead — a background thread would wait
         forever on the hold its own caller is sitting in.
         """
-        self._require_motion_allowed(description)
+        self._require_motion_allowed(description, limits_off_ok=limits_off_ok)
 
         def _prepare() -> Callable[[], Any]:
-            self._require_motion_allowed(description)
+            self._require_motion_allowed(description, limits_off_ok=limits_off_ok)
             guard = self._halt.guard(description)
             execute = prepare(guard)
 
@@ -1160,7 +1195,7 @@ class GantryController:
                     self._sync_position_after_direct_motion(description)
             return _execute
 
-        return self._run_motion(description, _prepare)
+        return self._run_motion(description, _prepare, limits_off_ok=True)
 
     def step_unfenced(
         self, axis: "Axis | AxisHandle | str", delta: float, speed: Optional[float] = None
@@ -1209,7 +1244,7 @@ class GantryController:
                     self._sync_position_after_direct_motion(description)
             return _execute
 
-        return self._run_motion(description, _prepare)
+        return self._run_motion(description, _prepare, limits_off_ok=True)
 
     def _require_within_soft_limits(self, axis: Axis, start: float, target: float) -> None:
         """Refuse a target past NLT/PLT, unless it heads back in from outside."""
@@ -1261,7 +1296,7 @@ class GantryController:
                 self._sync_position_after_direct_motion("jog_unfenced(0)")
             return
         description = f"jog_unfenced({target.name}, {speed} mm/s)"
-        self._require_motion_allowed(description, allow_jogging=True)
+        self._require_motion_allowed(description, allow_jogging=True, limits_off_ok=True)
         logger.warning("%s — NO FENCE CHECK, NO SOFT LIMITS; stop with jog_unfenced(%r, 0) or pause()",
                        description, target.name)
         with self.arbiter.hold(description, timeout_s=0):
@@ -1479,7 +1514,12 @@ class GantryController:
 
         Motion is re-commanded by the caller, not resumed implicitly: the
         gantry has no notion of an interrupted move to pick back up.
+
+        Soft limits switched off before the pause are put back first; if that
+        cannot be confirmed the gantry stays paused.
         """
+        if self._halt.level is HaltLevel.PAUSE and not self._restore_soft_limits_now():
+            return "gantry still paused: soft limits could not be confirmed restored"
         if not self._halt.clear(up_to=HaltLevel.PAUSE):
             level = self._halt.level.name.lower()
             logger.warning("Gantry not resumed: it is %s — call rearm() instead", level)
@@ -1517,12 +1557,12 @@ class GantryController:
         which turns the motors back on and releases the brakes.
 
         Returns:
-            True if the latch is clear and safe_mode is on.
+            True if the latch is clear and safe_mode is on. False also if a
+            new halt fired while re-arming; that halt stays latched.
         """
         self._halt.clear(up_to=HaltLevel.ESTOP)
-        if self._safe_mode:
-            return True
-        return bool(self.set_safe_mode(True))
+        ok = self._safe_mode or bool(self.set_safe_mode(True))
+        return ok and self._halt.level is None
 
     @property
     def halted(self) -> Optional[str]:
@@ -1604,15 +1644,15 @@ class GantryController:
                 # Closing the gate matters more than a clean brake park —
                 # never leave motion enabled because a brake write failed.
                 logger.error("set_safe_mode(True): could not stop/brake before gating: %s", exc)
-            self.restore_soft_limits()  # limit writes are refused once the gate closes
+            self._restore_soft_limits_now()  # limit writes are refused once the gate closes
         self._safe_mode = enabled
         if hasattr(self._connection, "safe_mode"):
             self._connection.safe_mode = enabled
         if isinstance(self._connection, PiGantryConnection) and self._is_connected:
             self.disconnect()
-            # connect() releases the brakes and applies soft limits itself
+            # _open_link() releases the brakes and applies soft limits itself
             # when enabled=False (it checks self._safe_mode).
-            return bool(self.connect())
+            return self._open_link()
         if self._is_connected and not enabled:
             self._enable_and_release_brakes()
             self._apply_soft_limits()

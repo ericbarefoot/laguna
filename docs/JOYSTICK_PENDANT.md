@@ -69,7 +69,8 @@ jog.disarm()                       # then start the experiment as usual
 ```
 
 `jog.start()` polls on its own thread, so the REPL stays free. Call
-`jog.close()` before disconnecting.
+`jog.close()` before disconnecting. If a step is still moving, `close()` cancels
+it by pausing the gantry and leaves it paused.
 
 ## Buttons
 
@@ -141,10 +142,16 @@ Fn + Macro-10 sets NLT/PLT of X, Y and Z to +/-100 m, and the LCD label changes
 from `STP` to `MPG`. **Nothing in software then stops an axis before its
 mechanical end.** It needs `gantry.soft_limit_backup_file` in the config.
 
+While limits are off only the pendant and the `*_unfenced` moves run; `move_to`,
+scans and homing are refused.
+
 The real limits return on a second press, on leaving step mode, on any disarm
-or halt, on disconnect, and before `safe_mode` closes. A step in progress
-finishes first. After a crash they are restored the next time motion is enabled,
-from the backup file. If a restore cannot be confirmed the file stays and
+(so on any halt while armed), on disconnect, and before `safe_mode` closes. A
+step in progress, or another operation holding the gantry, finishes first. If
+they were switched off from a script, they return before `resume()` or `rearm()`
+allows motion again. After a crash they are restored the next time motion is enabled,
+from the backup file. Limits that already read as wide are never saved as the real
+ones: the override then refuses. If a restore cannot be confirmed the file stays and
 `arm()` refuses.
 
 Not yet checked on the real controller: that it accepts +/-100 m, what it does

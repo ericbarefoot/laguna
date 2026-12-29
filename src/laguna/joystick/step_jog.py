@@ -29,7 +29,9 @@ Reset          re-arm after stop/e-stop. The gantry stays in ``safe_mode``
 
 They travel by radio and so may not arrive. **They do not replace the hardware
 e-stop.** Each one runs on its own thread: a slow pause, or a resume waiting
-out a pump's spin-up, must not keep the next Stop from being read.
+out a pump's spin-up, must not keep the next Stop from being read. For the same
+reason ``run()`` reads the pendant on one thread and talks to the gantry on
+another: nothing on the reading side may touch the wire or wait for the lock.
 
 With the axis knob on A the wheel moves nothing; it steps the move speed up or
 down instead, never above the maximum the caller gave. The LCD's first row then
@@ -49,6 +51,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from typing import Any, Callable, Collection
 
 from ..robot.macron.connection import SnapMotionError, SoftLimitExceeded
@@ -136,11 +139,16 @@ class StepJogController:
         self._max_speed = max_speed_mm_s
         self._inverted = frozenset(inverted_axes)
 
-        self._lock = threading.RLock()  # one of: polling, arm(), disarm()
+        self._lock = threading.RLock()  # one of: acting on input, arm(), disarm()
+        self._input_lock = threading.Lock()  # reading the pendant; taken after _lock
+        #: Batches read but not acted on, as (read at, stale, [(event, chord)]).
+        self._inbox: deque[tuple[float, bool, list[tuple[Event, str | None]]]] = deque()
+        self._input_ready = threading.Event()
         self._thread: threading.Thread | None = None
         self._closing = threading.Event()
 
         self._armed = False
+        self._disarm_request: str | None = None
         self._interruptions = 0
         self._disarm_reason = "never armed"
         self._last_error: str | None = None
@@ -173,57 +181,139 @@ class StepJogController:
         self._thread.start()
 
     def close(self) -> None:
-        """Disarm, restore soft limits and stop polling. The buttons then do nothing."""
+        """Disarm, restore soft limits and stop polling. The buttons then do nothing.
+
+        A step in progress is cancelled by pausing the gantry, which then
+        stays paused: without the buttons nobody at it could stop the step.
+        """
         self._closing.set()
-        if self._thread is not None:
-            self._thread.join(_CLOSE_WAIT_S + 5.0)
-            self._thread = None
-        self.disarm("closed")
+        thread, self._thread = self._thread, None
+        if thread is None:
+            self._wind_down("closed")
+            return
+        thread.join(4 * _CLOSE_WAIT_S)
+        if thread.is_alive():
+            logger.critical("Pendant did not shut down; the gantry may still be moving")
 
     def run(self, stop: threading.Event, poll_s: float = 0.05) -> None:
-        """Poll on the calling thread until ``stop`` is set, then disarm."""
+        """Act on the pendant on the calling thread until ``stop`` is set, then disarm."""
+        reading_done = threading.Event()
+        reader = threading.Thread(
+            target=self._read_until, args=(reading_done, poll_s), daemon=True, name="pendant-reader"
+        )
+        reader.start()
         logger.info("Pendant safety buttons are live")
         try:
             while not stop.is_set():
+                self._input_ready.wait(poll_s)
+                self._input_ready.clear()
                 try:
-                    self.update(poll_s)
+                    with self._lock:
+                        self._act(busy=self._note_finished_move())
                 except Exception as exc:
-                    # Keep polling: this loop is what makes Stop work.
                     logger.exception("Pendant update failed")
-                    self.disarm(f"internal error: {exc!r}")
+                    self.request_disarm(f"internal error: {exc!r}")
                     stop.wait(poll_s)
                 stop.wait(0.001)  # let a waiting arm()/disarm() have the lock
         finally:
-            move = self._move
-            if move is not None:
-                with contextlib.suppress(Exception):  # already logged by the move itself
-                    move.wait(_CLOSE_WAIT_S)
-            self.disarm("polling ended")
+            self._wind_down("polling ended")  # with the buttons still live
+            reading_done.set()
+            reader.join(_CLOSE_WAIT_S)
             logger.warning("Pendant safety buttons are no longer live")
 
-    def update(self, timeout_s: float = 0.05) -> None:
-        """Handle whatever the pendant has sent; start at most one step."""
+    def _read_until(self, done: threading.Event, poll_s: float) -> None:
+        while not done.is_set():
+            try:
+                self._read_input(poll_s)
+            except Exception as exc:
+                # Keep reading: this loop is what makes Stop work.
+                logger.exception("Reading the pendant failed")
+                self.request_disarm(f"internal error: {exc!r}")
+                done.wait(poll_s)
+            done.wait(0.001)  # let arm() have the input lock
+
+    def _wind_down(self, reason: str) -> None:
+        if self._moving:
+            logger.warning("Pendant closing during a step: pausing the gantry, which stays paused")
+            try:
+                self._gantry.pause()
+            except Exception:
+                logger.critical("Could not pause the gantry; STOP IT BY HAND", exc_info=True)
         with self._lock:
+            if self._move is not None:
+                with contextlib.suppress(Exception):  # already logged by the move itself
+                    self._move.wait(_CLOSE_WAIT_S)
+            for halt in self._halts:
+                halt.join(_CLOSE_WAIT_S)
+            self._disarm(reason)
+            self._tend_limits(force=True)
+            self._draw()
+            if self._gantry.soft_limits_overridden:
+                logger.critical("Pendant closed with soft limits NOT confirmed restored")
+
+    def update(self, timeout_s: float = 0.05) -> None:
+        """Read the pendant and act on it once; start at most one step.
+
+        For a caller that polls by itself. While this waits for the gantry no
+        button is read, so prefer ``start()``.
+        """
+        with self._lock:
+            busy = self._note_finished_move()
+            # After a move, just empty the backlog built up during it.
+            self._read_input(0.0 if busy and self._move is None else timeout_s)
+            self._act(busy)
+
+    def _note_finished_move(self) -> bool:
+        """True if a step was in progress until now: input so far was made during it."""
+        if self._move is None:
+            return False
+        if self._move.done:
+            self._finish_move()
+        return True
+
+    def _read_input(self, timeout_s: float) -> None:
+        """Read the pendant, carry out the safety buttons, and queue all of it for _act()."""
+        with self._input_lock:
             stale = time.monotonic() - self._last_poll > _STALE_POLL_S
-            busy = self._move is not None
-            if busy and self._move.done:
-                self._finish_move()
-                timeout_s = 0.0  # just empty the backlog built up during the move
             events = self._pendant.read(timeout_s)
             self._last_poll = time.monotonic()
-            self._check_permission()
-            self._handle(events, busy=busy, stale=stale)
-            self._tend_limits()
-            self._follow_position()
-            if self._dirty:
-                self._draw()
+            if not events:
+                return
+            # A loss anywhere in the batch voids its other input, even what was
+            # sent before it. Halts are honoured however old, and come first.
+            trusted = not stale and not any(isinstance(e, Disconnected) for e in events)
+            chords = [self._chord(event) for event in events]
+            for tier in chords:
+                if tier in (STOP, ESTOP):
+                    self._halt(tier)
+            for chord in chords:
+                if chord == "start/pause":
+                    self._start_pause(trusted)
+                elif chord == "reset":
+                    self._reset(trusted)
+            self._inbox.append((self._last_poll, stale, list(zip(events, chords))))
+            self._input_ready.set()
+
+    def _act(self, busy: bool) -> None:
+        """Do everything that may talk to the gantry. ``busy`` voids clicks."""
+        now, stale, events = time.monotonic(), False, []
+        while self._inbox:
+            read_at, was_stale, batch = self._inbox.popleft()
+            stale |= was_stale or now - read_at > _STALE_POLL_S
+            events += batch
+        self._check_permission()
+        self._handle(events, busy=busy, stale=stale)
+        self._tend_limits()
+        self._follow_position()
+        if self._dirty:
+            self._draw()
 
     # -- arming ------------------------------------------------------------
 
     @property
     def armed(self) -> bool:
         """True while wheel clicks may move the gantry (in step mode)."""
-        return self._armed
+        return self._armed and self._disarm_request is None
 
     def arm(self) -> None:
         """Let the pendant move the gantry. The operator must then press Step.
@@ -234,6 +324,7 @@ class StepJogController:
         """
         with self._lock:
             self._disarm("re-arming")  # a refusal below must not leave an old arm live
+            self._disarm_request = None
             interruptions = self._gantry.motion_interruptions
             self._last_poll = -math.inf  # whatever is buffered was not meant for this arm
             self.update(0.0)
@@ -258,10 +349,17 @@ class StepJogController:
             self._tend_limits()
             self._draw()
 
+    def request_disarm(self, reason: str) -> None:
+        """Disarm at once without taking the lock; the acting thread does the rest.
+
+        For callers that are halting the rig and must not wait for the gantry.
+        """
+        self._disarm_request = reason
+
     def get_status(self) -> dict:
         """Return the controller state."""
         return {
-            "armed": self._armed,
+            "armed": self.armed,
             "polling": time.monotonic() - self._last_poll < _STALE_POLL_S,
             "mode": self._mode.name,
             "axis": self._axis,
@@ -269,7 +367,7 @@ class StepJogController:
             "speed_mm_s": self._speed,
             "soft_limits_overridden": self._gantry.soft_limits_overridden,
             "halted": self._rig.halted,
-            "disarm_reason": None if self._armed else self._disarm_reason,
+            "disarm_reason": None if self.armed else self._disarm_request or self._disarm_reason,
             "last_error": self._last_error,
         }
 
@@ -287,6 +385,8 @@ class StepJogController:
             (self._rig.experiment_active, "an experiment is running or paused"),
             (not self._pendant.connected, "no report from the pendant yet: turn a knob on it"),
             (self._moving, "a step is still in progress"),
+            (self._disarm_request is not None, "a halt was requested just now"),
+            (self._closing.is_set(), "the pendant is closed"),
             (gantry.soft_limits_overridden, "soft limits are not confirmed restored"),
         ]
         return [text for failed, text in checks if failed]
@@ -301,6 +401,9 @@ class StepJogController:
             self._restore_due = True
 
     def _check_permission(self) -> None:
+        if self._armed and self._disarm_request is not None:
+            self._disarm(self._disarm_request)
+            self._disarm_request = None
         if not self._armed:
             return
         if self._gantry.motion_interruptions != self._interruptions:
@@ -310,22 +413,12 @@ class StepJogController:
 
     # -- events ------------------------------------------------------------
 
-    def _handle(self, events: list[Event], busy: bool, stale: bool) -> None:
-        # A loss anywhere in the batch voids its other input, even what was sent
-        # before it. Halts are always honoured, however old, and come first.
-        trusted = not stale and not any(isinstance(e, Disconnected) for e in events)
-        chords = [self._chord(event) for event in events]
-        for tier in chords:
-            if tier in (STOP, ESTOP):
-                self._halt(tier)
-        may_move = trusted and not busy
+    def _handle(self, events: list[tuple[Event, str | None]], busy: bool, stale: bool) -> None:
+        lost = any(isinstance(event, Disconnected) for event, _ in events)
+        may_move = not (stale or lost or busy)
         redraw = False
-        for event, chord in zip(events, chords):
-            if chord == "start/pause":
-                self._start_pause(trusted)
-            elif chord == "reset":
-                self._reset(trusted)
-            elif chord == "limits":
+        for event, chord in events:
+            if chord == "limits":
                 if self._gantry.soft_limits_overridden:
                     self._restore_due = True  # the safe direction: never too old or too busy
                 elif may_move:
@@ -383,8 +476,7 @@ class StepJogController:
 
     @property
     def _halting(self) -> bool:
-        self._halts = [t for t in self._halts if t.is_alive()]
-        return bool(self._halts)
+        return any(halt.is_alive() for halt in self._halts)
 
     @property
     def _recovering(self) -> bool:
@@ -393,8 +485,9 @@ class StepJogController:
     def _halt(self, tier: str) -> None:
         # The halt goes out before anything that touches a disk or the wire.
         self._last_halt = time.monotonic()
-        self._halts.append(self._spawn(tier, lambda: self._rig.halt(tier)))
-        self._disarm(f"pendant {tier}")
+        halt = self._spawn(tier, lambda: self._rig.halt(tier))
+        self._halts = [t for t in self._halts if t.is_alive()] + [halt]
+        self.request_disarm(f"pendant {tier}")
         self._rig.log(f"button_{tier}")
 
     def _start_pause(self, trusted: bool) -> None:
@@ -469,8 +562,13 @@ class StepJogController:
         due = self._restore_due or (force and self._gantry.soft_limits_overridden)
         if not due or self._moving or self._halting or self._recovering:
             return
+        try:
+            with self._gantry.arbiter.hold("restore soft limits (pendant)", timeout_s=0):
+                restored = self._gantry.restore_soft_limits()
+        except MotionBusyError:
+            return  # still due; tried again on the next poll
         self._restore_due = False
-        if self._gantry.restore_soft_limits():
+        if restored:
             self._rig.log("soft_limits_on")
         else:
             self._last_error = "soft limits could not be restored; see the log"
@@ -483,7 +581,7 @@ class StepJogController:
 
     def _step(self, click: WheelTurned) -> bool:
         """Start one step for this click if allowed. True if a move started."""
-        if not (self._armed and self._mode is DisplayMode.STEP and self._pendant.connected):
+        if not (self.armed and self._mode is DisplayMode.STEP and self._pendant.connected):
             return False
         if self._restore_due or click.axis not in _AXES or click.speed not in STEP_SIZE_M:
             return False

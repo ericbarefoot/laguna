@@ -63,6 +63,8 @@ class SoftLimitOverride:
         Raises:
             SnapMotionError: No backup file is configured, or the controller
                 refused a command. Whatever had been widened is put back.
+                Also if a limit is already wide: saving that as the real
+                value would lose the real one for good.
             OSError: The backup could not be written; nothing was changed.
         """
         if self._path is None:
@@ -72,13 +74,18 @@ class SoftLimitOverride:
         with self._lock:
             if self.active:
                 return
-            saved = {
-                name: (
-                    self._cmd._pos_to_raw(axis, self._cmd.get_negative_limit(axis)),
-                    self._cmd._pos_to_raw(axis, self._cmd.get_positive_limit(axis)),
-                )
-                for name, axis in self._axes.items()
-            }
+            saved = {}
+            for name, axis in self._axes.items():
+                limits = self._cmd.get_negative_limit(axis), self._cmd.get_positive_limit(axis)
+                # Half, because a changed coordinate_offset shifts what reads back.
+                if max(abs(limit) for limit in limits) >= WIDE_LIMIT_MM / 2:
+                    raise SnapMotionError(
+                        0,
+                        f"soft limits not overridden: {name}'s are already wide ({limits[0]:g} to "
+                        f"{limits[1]:g} mm), left so by a process with another backup file. "
+                        "Set the real NLT/PLT first",
+                    )
+                saved[name] = tuple(self._cmd._pos_to_raw(axis, limit) for limit in limits)
             self._save(saved)
             logger.warning("SOFT LIMITS OFF for %s (were, raw units: %s)", list(saved), saved)
             try:

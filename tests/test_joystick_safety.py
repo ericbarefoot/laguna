@@ -494,6 +494,144 @@ def test_stop_still_works_after_an_internal_error(monkeypatch):
     rig.jog.close()
 
 
+def test_estop_is_not_held_up_by_a_gantry_that_answers_slowly(backup):
+    rig = Rig(gantry_kwargs={"soft_limit_backup_file": str(backup)})
+    entered, unblock = threading.Event(), threading.Event()
+    real = rig.gantry.override_soft_limits
+
+    def hang():
+        entered.set()
+        unblock.wait(5.0)
+        real()
+
+    rig.gantry.override_soft_limits = hang
+    rig.jog.start(poll_s=0.01)
+    try:
+        rig.jog.arm()
+        rig.pendant.turn_axis_knob("X")
+        rig.pendant.press(Button.STEP)
+        rig.pendant.release(Button.STEP)
+        _until(lambda: rig.jog.get_status()["mode"] == "STEP")
+        rig.pendant.press(Button.FN)
+        rig.pendant.press(Button.MACRO_10)
+        assert entered.wait(3.0)
+        rig.pendant.release(Button.MACRO_10)
+        rig.pendant.press(Button.STOP)
+        _until(lambda: rig.gantry.halted == "estop")
+        assert not unblock.is_set() and not rig.jog.armed
+        unblock.set()
+        _until(lambda: not rig.gantry.soft_limits_overridden)
+    finally:
+        unblock.set()
+        rig.jog.close()
+    assert_limits_real(rig, backup)
+
+
+def test_clicks_queued_while_the_gantry_was_slow_are_not_acted_on(rig):
+    rig.pendant.turn_wheel(1)
+    rig.jog._read_input(0.0)
+    read_at, stale, batch = rig.jog._inbox.pop()
+    rig.jog._inbox.append((read_at - 1.0, stale, batch))
+    rig.jog.update(0.0)
+    assert rig.moves() == []
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_closing_during_a_step_stops_it_and_restores_the_limits(rig, backup, background):
+    limits_off(rig)
+    rig.click_slow()
+    if background:
+        rig.jog.start(poll_s=0.01)
+    real = rig.gantry.pause
+
+    def pause():
+        real()
+        rig.release_move.set()  # the axis comes to rest
+
+    rig.gantry.pause = pause
+    rig.jog.close()
+    assert "A1 BST" in rig.conn.sent
+    assert rig.gantry.halted == "pause"
+    assert_limits_real(rig, backup)
+    with pytest.raises(RuntimeError, match="closed"):
+        rig.jog.arm()
+
+
+# -- review findings on the override and on recovery -----------------------
+
+
+def test_wide_limits_are_never_saved_as_the_real_ones(rig, backup, tmp_path):
+    limits_off(rig)
+    other = GantryController(
+        connection=rig.conn, coordinate_offset_mm={"X": 500.0}, soft_limit_backup_file=str(tmp_path / "b.json")
+    )
+    other._is_connected, other._safe_mode = True, False
+    with pytest.raises(SnapMotionError, match="already wide"):
+        other.override_soft_limits()
+    assert not (tmp_path / "b.json").exists()
+    assert rig.gantry.restore_soft_limits()
+    assert_limits_real(rig, backup)
+
+
+def test_restore_waits_while_another_operation_holds_the_gantry(rig, backup):
+    limits_off(rig)
+    held, done = threading.Event(), threading.Event()
+
+    def hold():
+        with rig.gantry.arbiter.hold("scan", timeout_s=0):
+            held.set()
+            done.wait(5.0)
+
+    other = threading.Thread(target=hold)
+    other.start()
+    assert held.wait(5.0)
+    rig.conn.sent.clear()
+    rig.jog.disarm()
+    assert rig.gantry.restore_soft_limits() is False
+    assert rig.conn.sent == []
+    done.set()
+    other.join()
+    rig.jog.update(0.0)
+    assert_limits_real(rig, backup)
+
+
+def test_only_unfenced_moves_run_with_limits_off(rig, backup):
+    limits_off(rig)
+    rig.conn.sent.clear()
+    with pytest.raises(SnapMotionError, match="soft limits are off"):
+        rig.gantry.move_to(X=120.0)
+    assert rig.moves() == []
+    rig.gantry.move_to_unfenced("X", 120.0).wait()
+    assert rig.moves() == ["A1 BMT 120"]
+
+
+def test_limits_come_back_before_motion_is_allowed_after_a_halt(backup):
+    rig = Rig(gantry_kwargs={"soft_limit_backup_file": str(backup)})  # no pendant involved
+    rig.gantry.override_soft_limits()
+    rig.gantry.pause()
+    rig.limit_error = SnapMotionError(70, "node timeout")
+    assert "still paused" in rig.gantry.resume()
+    assert rig.gantry.halted == "pause"
+    rig.limit_error = None
+    assert rig.gantry.resume() is None
+    assert rig.gantry.halted is None
+    assert_limits_real(rig, backup)
+
+
+def test_halt_during_gantry_rearm_survives_the_relaunched_link(rig, monkeypatch):
+    rig.gantry.estop()
+    real = rig.gantry._open_link
+
+    def relaunch():
+        rig.gantry.stop()
+        return real()
+
+    monkeypatch.setattr("laguna.robot.macron.controller.PiGantryConnection", type(rig.conn))
+    monkeypatch.setattr(rig.gantry, "_open_link", relaunch)
+    assert rig.gantry.rearm() is False
+    assert rig.gantry.halted == "stop"
+
+
 # -- through a real FlumeLab (simulated hardware) --------------------------
 
 
@@ -555,3 +693,24 @@ def test_pendant_actions_reach_the_event_log(lab_rig, tmp_path):
     press(lab_rig, Button.STOP)
     log = next(tmp_path.glob("*simulated*.csv")).read_text()
     assert ",joystick,arm," in log and ",joystick,button_stop," in log
+
+
+@pytest.mark.parametrize("halt", ["pause", "end_run", "estop"])
+@pytest.mark.parametrize("first", ["end_run", "estop"])
+def test_a_halt_during_rearm_wins(lab_rig, monkeypatch, first, halt):
+    lab, gantry = lab_rig.lab, lab_rig.gantry
+    getattr(lab, first)()
+    real = gantry.rearm
+
+    def rearm():
+        ok = real()
+        getattr(lab, halt)()
+        return ok
+
+    monkeypatch.setattr(gantry, "rearm", rearm)
+    assert lab.rearm() is False
+    assert lab.safety_state.value in ("stopped", "estopped")
+    assert gantry.halted is not None
+    monkeypatch.undo()
+    assert lab.rearm() is True
+    assert lab.safety_state.value == "running"
