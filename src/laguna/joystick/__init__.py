@@ -1,7 +1,7 @@
 """Wireless pendant: input drivers, and step jog built on them.
 
 The drivers command no motion. Only ``StepJogController`` moves the gantry,
-and only after ``enable()``.
+and only after ``arm()``.
 """
 
 from .events import (
