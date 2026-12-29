@@ -93,7 +93,9 @@ it by pausing the gantry and leaves it paused.
   paused, press Stop.
 - Resume and Reset are ignored for 1 s after a halt button, and when the press
   may be old.
-- After Reset, motion needs `lab.gantry.set_safe_mode(False)` at the keyboard.
+- Reset leaves a stopped rig **paused**, clock frozen; Start/Pause (or
+  `lab.resume()`) then continues it. Motion also needs
+  `lab.gantry.set_safe_mode(False)` at the keyboard.
 
 ## Arming
 

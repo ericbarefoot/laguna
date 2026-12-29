@@ -11,6 +11,8 @@ them into a dated release section when you cut a version.
 ## [Unreleased]
 
 ### Added
+- **`scripts/view_dem.py`** views post-processed DEMs: hillshaded plots, a difference map between two DEMs on the same
+  grid (`--diff`), and PNG export (`--save`).
 - **`resume_lag_s`: per-subsystem spin-up before the experiment clock runs.** Set it in any subsystem's config
   section (e.g. `flow: {resume_lag_s: 10}`) or as an attribute on the object. `lab.resume()` now resumes lagged
   subsystems first with the clock frozen and the rig `PAUSED`, blocks for the longest lag, then restarts the
@@ -47,6 +49,12 @@ them into a dated release section when you cut a version.
   See `docs/subsystems/camera.md`.
 
 ### Changed
+- **`rearm()` now lands in `PAUSED`, not `RUNNING`.** An estop freezes the clock and stops the scheduler, and
+  `rearm()` restarts neither, so it used to report `RUNNING` while the rig collected nothing (most visibly after an
+  estop during a `resume_lag_s` spin-up). Call `lab.resume()` afterwards: it runs any spin-up lag with the clock
+  frozen, restarts the clock and restarts the schedule. Scheduled actions stay refused until then, and `rearm()`
+  still leaves the gantry in `safe_mode`. Scripts that relied on `RUNNING` after `rearm()` need a `resume()` call.
+  On a rig that isn't halted, `rearm()` now does nothing (it still clears a gantry-only stop or estop).
 - **Breaking: the run directory is on by default (`timing.run_dir: ./runs`).** Starting a run used to scatter files
   through the working directory (`./captures/...`, `./data/scans/`, no manifest, no `laguna.log`). Each run now gets
   `./runs/<run_id>/` holding `run.json`, `laguna.log`, `gocator/`, `dslr_cameras/<camera>/` and `pi_cameras/<host>/`.
@@ -83,6 +91,9 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **`resume()` straight after `pause()` restarts the schedule.** The stopped scheduler loop takes up to one poll to
+  exit; `resume()` saw it as still running, started no new one and reported `RUNNING` while nothing was collected. It
+  now waits for the old loop first.
 - **Camera output directories have one source of truth (#95).** `DslrCameraSubsystem.output_dirs` is now a read-only
   view taken live from the camera objects instead of a second copy that `set_output_root()` had to keep in step, and
   the `./captures/...` defaults are defined once (`DEFAULT_PI_OUTPUT_DIR`, `DEFAULT_OUTPUT_DIR_TEMPLATE`) instead of in

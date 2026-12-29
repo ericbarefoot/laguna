@@ -897,6 +897,15 @@ class FlumeLab:
         Raises:
             RuntimeError: If the rig is ESTOPPED or STOPPED.
         """
+        # First, so the state checks below still see a verb that lands during
+        # the wait. Without it a resume() right after pause() found the old
+        # loop still "running", started none, and reported RUNNING.
+        if not self.scheduler.wait_stopped():
+            logger.error(
+                "Refusing to resume: the previous schedule loop has not exited. "
+                "Call resume() again."
+            )
+            return None
         if self._safety_state is SafetyState.ESTOPPED:
             raise RuntimeError(
                 "Cannot resume from an estop — call rearm() instead, once the "
@@ -1439,11 +1448,23 @@ class FlumeLab:
             )
 
     def rearm(self) -> bool:
-        """Return from ESTOPPED (or STOPPED) to RUNNING if safe — with the gantry in safe_mode.
+        """Clear an ESTOPPED (or STOPPED) rig to PAUSED if safe — with the gantry in safe_mode.
+
+        Does nothing on a rig that isn't halted (RUNNING or PAUSED), so calling
+        it again is harmless. A gantry stopped or estopped on its own (e.g.
+        ``lab.gantry.estop()``) is still cleared there, without changing the
+        rig's state.
 
         Refuses while any trigger is still asserted (e.g., a sentinel file on
         disk or the VFD's hardware e-stop still latched), ensuring the rig
         cannot be brought back up into a live emergency.
+
+        Lands in PAUSED, not RUNNING. An estop freezes the clock and stops the
+        scheduler, and nothing here restarts either, so reporting RUNNING left
+        a rig that looked healthy while collecting nothing. Call
+        :meth:`resume` to continue: it restores the subsystems (running any
+        ``resume_lag_s`` spin-up with the clock frozen), restarts the clock,
+        and restarts the schedule. Until then scheduled actions stay refused.
 
         Never re-enables gantry motion. It used to call
         gantry.set_safe_mode(False), so a run started in safe_mode came out
@@ -1466,8 +1487,26 @@ class FlumeLab:
             )
             return False
 
-        logger.warning("Re-arming after emergency stop...")
         gantry = self._subsystems.get("gantry")
+        rig_halted = self._safety_state.severity > SafetyState.PAUSED.severity
+        if not rig_halted:
+            if getattr(gantry, "halted", None) not in ("stop", "estop"):
+                logger.info(
+                    "Nothing to re-arm: the rig is %s.", self._safety_state.name
+                )
+                return True
+            logger.warning("Re-arming the gantry; the rig stays %s.", self._safety_state.name)
+            try:
+                ok = bool(gantry.rearm())
+            except Exception as exc:
+                logger.error("Could not re-arm the gantry: %s", exc)
+                ok = False
+            self.event_log.log(
+                self.clock.elapsed(), "gantry", "rearm", result="ok" if ok else "failed"
+            )
+            return ok
+
+        logger.warning("Re-arming after emergency stop...")
         ok = True
         if gantry is not None and hasattr(gantry, "rearm"):
             try:
@@ -1480,10 +1519,15 @@ class FlumeLab:
         with self._state_lock:
             halted_again = self._spinup_gen != halts_before
             if not halted_again:
-                self._safety_state = SafetyState.RUNNING if ok else SafetyState.ESTOPPED
+                self._safety_state = SafetyState.PAUSED if ok else SafetyState.ESTOPPED
+        if halted_again:
+            result, notes = "halted again", f"rig stays {self._safety_state.name}"
+        elif ok:
+            result, notes = "ok", "rig PAUSED, clock frozen; call resume() to continue"
+        else:
+            result, notes = "failed", ""
         self.event_log.log(
-            self.clock.elapsed(), "flume_lab", "rearm",
-            result="halted again" if halted_again else "ok" if ok else "failed",
+            self.clock.elapsed(), "flume_lab", "rearm", result=result, notes=notes
         )
         if halted_again:
             logger.error("Re-arm void: the rig was halted again meanwhile. It stays %s.",
@@ -1493,7 +1537,9 @@ class FlumeLab:
             if gantry is not None and getattr(gantry, "halted", "unknown") is None:
                 gantry.stop()
             return False
-        if not ok:
+        if ok:
+            logger.warning("Re-armed. The rig is PAUSED with the clock frozen: call resume() to continue.")
+        else:
             logger.error(
                 "Re-arm incomplete — the rig is still ESTOPPED. Try a full "
                 "disconnect_all()/connect_all(); if the gantry lost its "

@@ -713,4 +713,4 @@ def test_a_halt_during_rearm_wins(lab_rig, monkeypatch, first, halt):
     assert gantry.halted is not None
     monkeypatch.undo()
     assert lab.rearm() is True
-    assert lab.safety_state.value == "running"
+    assert lab.safety_state.value == "paused"
