@@ -46,10 +46,18 @@ class SoftLimitOverride:
             axes: Configured axes; the rotary one is skipped.
             backup_file: Where the real limits are kept while widened. None
                 disables the override.
+
+        Raises:
+            ValueError: ``backup_file`` is a relative path. After a crash, a
+                session started from another folder would not find it, and the
+                limits would stay off with nothing to say so.
         """
+        path = Path(backup_file).expanduser() if backup_file else None
+        if path is not None and not path.is_absolute():
+            raise ValueError(f"gantry.soft_limit_backup_file must be an absolute path, got {backup_file!r}")
         self._cmd = cmd
         self._axes = {axis.name: axis for axis in axes if cmd._is_linear(axis)}
-        self._path = Path(backup_file).expanduser().resolve() if backup_file else None
+        self._path = path.resolve() if path is not None else None
         self._lock = threading.RLock()
 
     @property

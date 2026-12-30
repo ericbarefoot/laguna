@@ -776,3 +776,82 @@ class TestLateResendFromAnAbandonedStart:
         assert pump.verbs()[-1] == "resume"
         lab.end_run()
         second.join(5)
+
+
+HALTS = [("pause", SafetyState.PAUSED), ("end_run", SafetyState.STOPPED), ("estop", SafetyState.ESTOPPED)]
+SENT = {"pause": "pause", "end_run": "stop", "estop": "estop"}
+
+
+class TestHaltDuringResume:
+    """A halt pressed while resume() is still running must win (laguna#119)."""
+
+    @pytest.fixture
+    def rig(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        lab = FlumeLab()
+        first, last = Probe(lab, "camera"), Probe(lab, "scanner")
+        lab.add(first).add(last)
+        yield lab, first, last
+        lab.pause()
+
+    @pytest.mark.parametrize("lag", [None, 0.02])
+    @pytest.mark.parametrize("verb, state", HALTS)
+    def test_everything_is_halted_again(self, rig, verb, state, lag):
+        lab, first, last = rig
+        if lag:
+            lab.add(Probe(lab, "flow", lag))
+        lab.start(60)
+        time.sleep(0.1)
+        lab.pause()
+        frozen = lab.clock.elapsed()
+        first.on_resume = getattr(lab, verb)  # reaches `last` before its resume() does
+        assert lab.resume() is None
+        assert lab.safety_state is state
+        assert lab.clock.is_paused and not lab.scheduler.is_running
+        assert lab.clock.elapsed() - frozen < 0.1
+        for probe in lab._subsystems.values():
+            assert probe.verbs()[-1] == SENT[verb], probe.subsystem_name
+
+    def test_the_next_resume_works(self, rig):
+        lab, first, _ = rig
+        lab.start(60)
+        time.sleep(0.05)
+        lab.pause()
+        first.on_resume = lab.pause
+        lab.resume()
+        first.on_resume = None
+        assert lab.resume() is not None
+        assert lab.safety_state is SafetyState.RUNNING and not lab.clock.is_paused
+
+    def test_before_anything_resumed_nothing_is_sent(self, rig, monkeypatch):
+        lab, first, _ = rig
+        lab.start(60)
+        lab.pause()
+        sent = len(first.calls)
+        monkeypatch.setattr(lab, "_confirm_soft_limits", lab.pause)
+        assert lab.resume() is None
+        assert first.verbs()[sent:] == ["pause"]
+        assert lab.safety_state is SafetyState.PAUSED and lab.clock.is_paused
+
+    def test_just_before_the_schedule_restarts(self, rig, monkeypatch):
+        lab, _, _ = rig
+        fired = []
+        lab.scheduler.at(0.2, lambda: fired.append(1), subsystem="camera", name="shot")
+        lab.start(60)
+        time.sleep(0.05)
+        lab.pause()
+        real = lab.scheduler.run_async
+
+        def halted_first(*args, **kwargs):
+            lab.pause()
+            return real(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lab.scheduler, "run_async", halted_first)
+            thread = lab.resume()
+        thread.join(2)
+        assert not thread.is_alive() and not lab.scheduler.is_running
+        assert lab.safety_state is SafetyState.PAUSED and lab.clock.is_paused and not fired
+        lab.resume()
+        time.sleep(0.4)
+        assert fired == [1]

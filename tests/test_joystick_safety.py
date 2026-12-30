@@ -946,3 +946,84 @@ def test_a_halt_during_rearm_wins(lab_rig, monkeypatch, first, halt):
     monkeypatch.undo()
     assert lab.rearm() is True
     assert lab.safety_state.value == "paused"
+
+
+def test_start_pause_during_a_resume_pauses_and_the_next_press_resumes(lab_rig, monkeypatch):
+    lab = lab_rig.lab
+    lab.start(duration=60.0)
+    press(lab_rig, Button.START)
+    real = lab_rig.gantry.resume
+
+    def pressed_again():
+        note = real()
+        lab_rig.jog._rig.halt("pause")
+        return note
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab_rig.gantry, "resume", pressed_again)
+        press(lab_rig, Button.START)
+    assert lab.safety_state.value == "paused" and lab.clock.is_paused
+    assert lab_rig.gantry.halted == "pause"
+    press(lab_rig, Button.START)
+    assert lab.safety_state.value == "running" and lab.scheduler.is_running
+
+
+class _LimitsOff:
+    """Stands in for an override that a script switched on."""
+
+    def __init__(self, restorable=True):
+        self.active, self.restorable = True, restorable
+
+    def restore(self):
+        self.active = not self.restorable
+        return self.restorable
+
+
+def test_an_experiment_block_puts_soft_limits_back(lab_rig, monkeypatch):
+    lab_rig.gantry.set_safe_mode(False)
+    override = _LimitsOff()
+    monkeypatch.setattr(lab_rig.gantry, "_limit_override", override)
+    with lab_rig.lab.experiment():
+        assert not override.active
+
+
+def test_an_experiment_block_refused_over_the_gantry_keeps_the_checkpoint(lab_rig, monkeypatch, tmp_path):
+    checkpoint = tmp_path / "cp.json"
+    checkpoint.write_text('{"events": []}')
+    lab_rig.gantry.set_safe_mode(False)
+    monkeypatch.setattr(lab_rig.gantry, "_limit_override", _LimitsOff(restorable=False))
+    with pytest.raises(RuntimeError, match="soft limits"), lab_rig.lab.experiment(checkpoint_file=str(checkpoint)):
+        pass
+    assert not lab_rig.lab.clock.is_running
+    assert [p.name for p in tmp_path.glob("cp.json*")] == ["cp.json"]
+
+
+def test_a_relative_limit_backup_is_refused():
+    with pytest.raises(ValueError, match="absolute"):
+        Rig(gantry_kwargs={"soft_limit_backup_file": "limits.json"})
+
+
+def test_the_gantry_does_not_resume_while_a_step_runs_with_limits_off(rig, backup, monkeypatch):
+    limits_off_by_script = rig.gantry.override_soft_limits
+    rig.gantry.set_safe_mode(False)
+    limits_off_by_script()
+    rig.gantry.pause()
+    held, done = threading.Event(), threading.Event()
+
+    def step():
+        with rig.gantry.arbiter.hold("a pendant step"):
+            held.set()
+            done.wait(10)
+
+    thread = threading.Thread(target=step)
+    thread.start()
+    assert held.wait(2)
+    try:
+        assert "still paused" in rig.gantry.resume()
+        assert set(rig.limits.values()) == {-WIDE, WIDE}, "limits were written during the step"
+        assert rig.gantry.halted == "pause"
+    finally:
+        done.set()
+        thread.join(2)
+    assert rig.gantry.resume() is None
+    assert_limits_real(rig, backup)

@@ -162,8 +162,8 @@ class Scheduler:
                 naturally (not when stop() is called externally). It runs after
                 every action dispatched during the run has finished, however long
                 that takes; a stop() during that wait cancels the callback.
-            cancelled: Optional check made once, as soon as stop() can reach
-                this run. True means a halt landed just before that, when
+            cancelled: Optional check made as soon as stop() can reach this
+                run, and if the clock is found paused. True means a halt landed just before that, when
                 stop() had no loop to signal: run() returns without firing
                 anything, leaving the clock to whoever halted it.
 
@@ -177,6 +177,8 @@ class Scheduler:
             if not self._clock.is_running:
                 raise RuntimeError("Scheduler.run() needs a started clock")
             if self._clock.is_paused:
+                if cancelled is not None and cancelled():
+                    return
                 raise RuntimeError(
                     "Clock is paused — resume it (lab.resume()) before running the schedule"
                 )
@@ -403,13 +405,18 @@ class Scheduler:
             self._clock.pause()
 
     def run_async(
-        self, duration: float, on_complete: Optional[Callable[[], Any]] = None
+        self,
+        duration: float,
+        on_complete: Optional[Callable[[], Any]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> threading.Thread:
         """Run the scheduler in a background daemon thread.
 
         Args:
             duration: Duration in experiment runtime seconds to run.
             on_complete: Optional callback, as for run().
+            cancelled: Optional check, as for run(). If a halt has already
+                landed, the thread returned ends without firing anything.
 
         Returns:
             The daemon thread so the caller can join() it if needed.
@@ -421,14 +428,15 @@ class Scheduler:
         """
         if self._running:
             raise RuntimeError("Scheduler is already running — stop() it first")
-        if not self._clock.is_running or self._clock.is_paused:
+        halted = cancelled is not None and cancelled()
+        if not self._clock.is_running or (self._clock.is_paused and not halted):
             raise RuntimeError(
                 "Scheduler.run_async() needs a started, unpaused clock — resume it first"
             )
         t = threading.Thread(
             target=self.run,
             args=(duration,),
-            kwargs={"on_complete": on_complete},
+            kwargs={"on_complete": on_complete, "cancelled": cancelled},
             daemon=True,
             name="scheduler-main",
         )

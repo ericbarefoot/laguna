@@ -227,7 +227,7 @@ not finish it.
 
 Fn + Macro-10 sets NLT/PLT of X, Y and Z to +/-100 m, and the LCD names the
 axes `X1 Y1 Z1`. **Nothing in software then stops an axis before its
-mechanical end.** It needs `gantry.soft_limit_backup_file` in the config.
+mechanical end.** It needs `gantry.soft_limit_backup_file`, an absolute path, in the config.
 
 While limits are off only the pendant and the `*_unfenced` moves run; `move_to`,
 scans and homing are refused.

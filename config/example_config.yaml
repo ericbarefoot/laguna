@@ -196,8 +196,8 @@ gantry:                       # Modusystems OEM-2T gantry (Snap2Motion ASCII pro
   coordinate_offset: {X: 0.0, Y: 0.0, Z: 0.0, Theta: 0.0}
   position_checkpoint_file: "./gantry_position.json"
   # Holds the real soft limits (NLT/PLT) while the pendant has them switched off.
-  # The next connect restores from it after a crash, so use an absolute path if
-  # scripts are started from different folders. Leave unset to forbid the override.
+  # Motion restores them from it after a crash, so it must be an absolute path.
+  # Leave unset to forbid the override.
   # soft_limit_backup_file: /home/you/.laguna/gantry_soft_limits.json
 
 # Wireless pendant for positioning the gantry, with pause/stop buttons for the

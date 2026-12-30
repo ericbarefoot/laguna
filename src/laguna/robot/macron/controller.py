@@ -1556,10 +1556,20 @@ class GantryController:
         gantry has no notion of an interrupted move to pick back up.
 
         Soft limits switched off before the pause are put back first; if that
-        cannot be confirmed the gantry stays paused.
+        cannot be confirmed the gantry stays paused. That includes a pendant
+        step under way during the pause: writing limits while an axis moves
+        can make the controller stop answering.
         """
-        if self._halt.level is HaltLevel.PAUSE and not self._restore_soft_limits_now():
-            return "gantry still paused: soft limits could not be confirmed restored"
+        if self._halt.level is HaltLevel.PAUSE and self._limit_override.active:
+            try:
+                # Long enough for a move that the pause has just cut short.
+                with self.arbiter.hold("resume()", timeout_s=2.0):
+                    restored = self._restore_soft_limits_now()
+            except MotionBusyError as exc:
+                logger.error("Gantry not resumed: %s", exc)
+                restored = False
+            if not restored:
+                return "gantry still paused: soft limits could not be confirmed restored"
         if not self._halt.clear(up_to=HaltLevel.PAUSE):
             level = self._halt.level.name.lower()
             logger.warning("Gantry not resumed: it is %s — call rearm() instead", level)
