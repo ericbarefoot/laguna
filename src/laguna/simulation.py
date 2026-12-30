@@ -184,6 +184,10 @@ class SimulatedSnapConnection:
             return "0"
         if verb == "MIF":                        # move finished?
             return "1"                           # instantly, by construction
+        if verb in ("NLT", "PLT"):               # stored, never enforced
+            if args:
+                axis[verb] = float(args[0])
+            return f"{axis.get(verb, -1000.0 if verb == 'NLT' else 1000.0):.4f}"
         if verb == "MTR":
             if args:
                 axis["mtr"] = bool(int(args[0]))
@@ -249,6 +253,10 @@ def simulate_config(config: Dict[str, Any]) -> Dict[str, Any]:
         # Motion must be permitted, or every move is refused and the
         # rehearsal only proves the safety gate works.
         gantry["safe_mode"] = False
+        if gantry.get("soft_limit_backup_file"):
+            # The real controller is restored from this file on its next
+            # connect, so a rehearsal must never write to the same one.
+            gantry["soft_limit_backup_file"] += ".simulated"
         out["gantry"] = gantry
     if "gocator" in out:
         gocator = dict(out["gocator"])

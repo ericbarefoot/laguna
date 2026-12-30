@@ -1,6 +1,10 @@
-"""Step jog against a fake pendant and a FakeSnapConnection gantry (laguna#74)."""
+"""Step jog against a fake pendant and a FakeSnapConnection gantry (laguna#74).
+
+Arming, safety buttons and the soft-limit override are in test_joystick_safety.py.
+"""
 
 import threading
+import time
 
 import pytest
 from macron_fixtures import FakeSnapConnection
@@ -11,33 +15,37 @@ from laguna.joystick import (
     FakePendant,
     SpeedKnob,
     StepJogController,
+    step_jog,
 )
 from laguna.robot.macron.connection import SnapMotionError
 from laguna.robot.macron.controller import GantryController
 from laguna.robot.macron.halt import HaltLevel
+from laguna.robot.motion_arbiter import MotionArbiter
 
 MOVE_VERBS = ("BMT", "MVT", "BMB", "MVB", "JOG", "SPD")
 
 
 class Rig:
-    """An enabled controller in step mode, X selected, 1 mm steps."""
+    """A step-jog controller on a fake gantry; start() arms it in step mode, X, 1 mm."""
 
     def __init__(self, safe_mode=False, bmt_error=None, gantry_kwargs=None, **jog_kwargs):
+        self.limits = {f"{a} {v}": x for a in ("A1", "A2", "A5") for v, x in (("NLT", -5.0), ("PLT", 5000.0))}
+        self.limit_error = None
         self.position = {"A1": 100.0, "A2": 200.0, "A5": 10.0, "A6": 0.0}
         self.release_move = threading.Event()
         self.release_move.set()
         self.conn = _Snap(self, bmt_error)
-        self.gantry = GantryController(connection=self.conn, **(gantry_kwargs or {}))
+        self.gantry = GantryController(connection=self.conn, arbiter=MotionArbiter(), **(gantry_kwargs or {}))
+        self.conn.connect()
         self.gantry._is_connected = True
         self.gantry._safe_mode = safe_mode
         self.pendant = FakePendant()
         self.pendant.connect()
-        self.pendant.turn_axis_knob("X")
         self.jog = StepJogController(self.pendant, self.gantry, speed_mm_s=5.0, max_speed_mm_s=30.0, **jog_kwargs)
 
     def start(self):
-        self.jog.enable()
-        self.jog.update(0.0)
+        self.jog.arm()
+        self.pendant.turn_axis_knob("X")
         self.press_step()
         return self
 
@@ -49,6 +57,16 @@ class Rig:
     def click(self, ticks=1):
         self.pendant.turn_wheel(ticks)
         self.jog.update(0.0)
+
+    def click_slow(self):
+        """Click, and return once the move is on the wire and unfinished."""
+        self.release_move.clear()
+        before = len(self.conn.sent)
+        self.click()
+        deadline = time.monotonic() + 2.0
+        while not any("MIF" in c for c in self.conn.sent[before:]):
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
 
     def settle(self):
         """Let the move in progress end and have the controller notice."""
@@ -78,6 +96,12 @@ class _Snap(FakeSnapConnection):
             if self.bmt_error:
                 raise self.bmt_error
             self.rig.position[prefix] = float(args[0])
+        if verb in ("NLT", "PLT"):
+            if args[0]:
+                if self.rig.limit_error:
+                    raise self.rig.limit_error
+                self.rig.limits[f"{prefix} {verb}"] = float(args[0])
+            return f"{self.rig.limits[f'{prefix} {verb}']:.6g}"
         if verb == "MIF":
             return "1" if self.rig.release_move.wait(2.0) else "0"
         return "0"
@@ -153,8 +177,7 @@ def test_several_reports_in_one_poll_move_one_step(rig):
 
 
 def test_clicks_during_a_move_are_dropped_not_queued(rig):
-    rig.release_move.clear()
-    rig.click()
+    rig.click_slow()
     for _ in range(3):
         rig.click()
     rig.pendant.turn_wheel(1)  # still unread when the move ends
@@ -172,15 +195,16 @@ def test_clicks_buffered_while_nobody_polled_are_dropped(rig):
     assert rig.moves() == []
 
 
-def test_clicks_before_enable_are_dropped():
+def test_clicks_before_arm_are_dropped():
     rig = Rig()
     rig.pendant.turn_wheel(1)
     rig.start()
     assert rig.moves() == []
 
 
-def test_nothing_moves_before_enable():
+def test_nothing_moves_before_arm():
     rig = Rig()
+    rig.pendant.turn_axis_knob("X")
     rig.press_step()
     rig.click()
     assert rig.moves() == []
@@ -193,9 +217,10 @@ def test_con_mode_does_not_move(rig):
     assert rig.pendant.displays[-1][0] is DisplayMode.CON
 
 
-def test_enable_requires_step_to_be_pressed_again(rig):
-    rig.jog.enable()
-    rig.jog.update(0.0)
+def test_arm_requires_step_to_be_pressed_again(rig):
+    rig.pendant.turn_axis_knob(None)
+    rig.jog.arm()
+    rig.pendant.turn_axis_knob("X")
     rig.click()
     assert rig.moves() == []
 
@@ -214,19 +239,11 @@ def test_no_axis_or_no_step_size_does_not_move(rig, setup):
     assert rig.moves() == []
 
 
-def test_safe_mode_sends_no_motion_and_disables():
-    rig = Rig(safe_mode=True).start()
-    rig.click()
-    assert rig.moves() == []
-    assert not rig.jog.enabled
-    assert "safe_mode" in rig.jog.get_status()["last_error"]
-
-
-def test_halt_disables_and_rearm_does_not_re_enable(rig):
+def test_halt_disarms_and_rearm_does_not_arm(rig):
     rig.gantry._halt.trip(HaltLevel.ESTOP, "test estop")
     rig.click()
     assert rig.moves() == []
-    assert not rig.jog.enabled
+    assert not rig.jog.armed
     rig.gantry._halt.clear(HaltLevel.ESTOP)
     rig.click()
     assert rig.moves() == []
@@ -242,22 +259,22 @@ def test_halt_disables_and_rearm_does_not_re_enable(rig):
     ],
     ids=["pause-resume", "stop-rearm", "safe-mode", "disconnect"],
 )
-def test_interruption_that_came_and_went_between_polls_disables(rig, interrupt):
+def test_interruption_that_came_and_went_between_polls_disarms(rig, interrupt):
     interrupt(rig.gantry)
     rig.conn.sent.clear()
     rig.click()
     assert rig.moves() == []
-    assert not rig.jog.enabled
+    assert not rig.jog.armed
 
 
-def test_failed_re_enable_leaves_nothing_enabled(rig):
+def test_failed_re_arm_leaves_nothing_armed(rig):
     rig.pendant.power_off()
     with pytest.raises(RuntimeError):
-        rig.jog.enable()
+        rig.jog.arm()
     rig.pendant.turn_axis_knob("X")  # pendant back on
     rig.jog.update(0.0)
     rig.click()
-    assert not rig.jog.enabled
+    assert not rig.jog.armed
     assert rig.moves() == []
 
 
@@ -281,16 +298,16 @@ def test_step_unfenced_rejects_non_finite_distance(rig, bad):
         rig.gantry.step_unfenced("X", bad)
 
 
-def test_refused_move_is_reported_and_disables():
+def test_refused_move_is_reported_and_disarms():
     rig = Rig(bmt_error=SnapMotionError(1, "past soft limit")).start()
     rig.click()
     rig.settle()
-    assert not rig.jog.enabled
+    assert not rig.jog.armed
     assert "soft limit" in rig.jog.get_status()["last_error"]
     rig.jog.update(0.0)  # the loop carries on
 
 
-def test_busy_gantry_is_reported_and_stays_enabled(rig):
+def test_busy_gantry_is_reported_and_stays_armed(rig):
     held = threading.Event()
     done = threading.Event()
 
@@ -308,15 +325,15 @@ def test_busy_gantry_is_reported_and_stays_enabled(rig):
     done.set()
     other.join()
     assert rig.moves() == []
-    assert rig.jog.enabled
+    assert rig.jog.armed
 
 
-def test_pendant_loss_disables_and_voids_buffered_clicks(rig):
+def test_pendant_loss_disarms_and_voids_buffered_clicks(rig):
     rig.pendant.turn_wheel(1)
     rig.pendant.power_off()
     rig.jog.update(0.0)
     assert rig.moves() == []
-    assert not rig.jog.enabled
+    assert not rig.jog.armed
     rig.pendant.turn_wheel(1)  # pendant back on
     rig.jog.update(0.0)
     assert rig.moves() == []
@@ -354,17 +371,18 @@ def test_chosen_speed_is_used_for_the_next_step(rig):
     assert rig.moves() == ["A1 SPD 10", "A1 BMT 101"]
 
 
-def test_speed_bottoms_out_and_enable_restores_the_starting_speed(rig):
+def test_speed_bottoms_out_and_arm_restores_the_starting_speed(rig):
     rig.pendant.turn_axis_knob("A")
     for _ in range(9):
         rig.click(-1)
     assert rig.jog.get_status()["speed_mm_s"] == 0.5
-    rig.jog.enable()
+    rig.pendant.turn_axis_knob(None)
+    rig.jog.arm()
     assert rig.jog.get_status()["speed_mm_s"] == 5.0
 
 
-def test_speed_cannot_change_while_disabled(rig):
-    rig.jog.disable()
+def test_speed_cannot_change_while_disarmed(rig):
+    rig.jog.disarm()
     rig.pendant.turn_axis_knob("A")
     rig.click()
     assert rig.jog.get_status()["speed_mm_s"] == 5.0
@@ -373,3 +391,111 @@ def test_speed_cannot_change_while_disabled(rig):
 def test_starting_speed_may_not_exceed_the_maximum():
     with pytest.raises(ValueError):
         StepJogController(FakePendant(), None, speed_mm_s=40.0, max_speed_mm_s=30.0)
+
+
+# -- position on the display -----------------------------------------------
+
+
+@pytest.fixture
+def query_now(monkeypatch):
+    monkeypatch.setattr(step_jog, "_POSITION_POLL_S", 0.0)
+
+
+def shown(rig):
+    return rig.pendant.displays[-1][1]
+
+
+def test_display_follows_the_axis_during_a_step(rig, query_now):
+    rig.click_slow()
+    rig.position["A1"] = 100.4  # part way
+    rig.jog.update(0.0)
+    assert shown(rig)[0] == pytest.approx(0.1004)
+    rig.settle()
+
+
+def test_display_shows_where_a_cancelled_step_came_to_rest(rig, query_now):
+    rig.click_slow()
+    rig.position["A1"] = 100.4
+    rig.gantry.pause()
+    rig.settle()
+    assert shown(rig)[0] == pytest.approx(0.1004)
+    rig.position["A1"] = 100.6  # slowed to a stop after the pause returned
+    rig.jog.update(0.0)
+    assert shown(rig)[0] == pytest.approx(0.1006)
+
+
+def test_display_follows_moves_made_without_the_pendant(query_now):
+    rig = Rig()
+    rig.jog.update(0.0)
+    assert shown(rig) == pytest.approx((0.1, 0.2, 0.01))  # real, not zeros, before arming
+    rig.position["A2"] = 300.0
+    for _ in range(3):
+        rig.jog.update(0.0)
+    assert shown(rig)[1] == pytest.approx(0.3)
+
+
+def test_position_is_queried_sparsely(rig):
+    rig.click_slow()
+    rig.conn.sent.clear()
+    for _ in range(20):
+        rig.jog.update(0.0)
+    assert not [c for c in rig.conn.sent if "ACP" in c]
+    rig.settle()
+
+
+def test_no_position_query_while_another_operation_holds_the_gantry(rig, query_now):
+    held, done = threading.Event(), threading.Event()
+
+    def hold():
+        with rig.gantry.arbiter.hold("scan", timeout_s=0):
+            held.set()
+            done.wait(2.0)
+
+    other = threading.Thread(target=hold)
+    other.start()
+    held.wait(2.0)
+    rig.conn.sent.clear()
+    rig.jog.update(0.0)
+    done.set()
+    other.join()
+    assert rig.conn.sent == []
+
+
+def test_failed_position_read_does_not_disarm(rig, query_now, monkeypatch):
+    def fail(axis):
+        raise SnapMotionError(70, "timeout")
+
+    monkeypatch.setattr(rig.gantry.cmd, "get_actual_position", fail)
+    rig.jog.update(0.0)
+    assert rig.jog.armed
+
+
+@pytest.mark.parametrize(("ticks", "limit"), [(1, "PLT"), (-1, "NLT")])
+def test_step_past_a_soft_limit_is_refused_but_stays_armed(rig, ticks, limit):
+    rig.limits[f"A1 {limit}"] = 100.0 + 0.5 * ticks
+    rig.click(ticks)
+    assert rig.moves() == []
+    assert rig.jog.armed
+    assert "soft limit" in rig.jog.get_status()["last_error"]
+    assert rig.pendant.displays[-1][0] is DisplayMode.STEP
+    rig.click(-ticks)  # the other way is still open
+    rig.settle()
+    assert rig.moves()[-1] == f"A1 BMT {100 - ticks}"
+
+
+def test_axis_already_past_a_limit_may_step_back_in(rig):
+    rig.limits["A1 PLT"] = 50.0
+    rig.click(1)
+    assert rig.moves() == []
+    rig.click(-1)
+    rig.settle()
+    assert rig.moves()[-1] == "A1 BMT 99"
+
+
+def test_label_says_con_whenever_the_wheel_is_dead(rig):
+    rig.gantry.pause()
+    rig.jog.update(0.0)
+    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    rig.gantry.resume()
+    rig.press_step()  # not armed: must not claim STP
+    assert rig.pendant.displays[-1][0] is DisplayMode.CON

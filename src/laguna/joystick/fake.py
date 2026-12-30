@@ -7,6 +7,7 @@ rehearsal exercises the same parsing as the hardware does.
 from __future__ import annotations
 
 import time
+from collections import deque
 from typing import Sequence
 
 from .events import Button, DisconnectReason, DisplayMode, Event, SpeedKnob
@@ -22,7 +23,7 @@ class FakePendant:
     def __init__(self) -> None:
         """Start with the axis knob OFF and the speed knob at its first position."""
         self._decoder = ReportDecoder()
-        self._queue: list[Event] = []
+        self._queue: deque[Event] = deque()  # scripted on one thread, polled on another
         self._axis_code = _AXIS_OFF
         self._speed_code = int(SpeedKnob.P2)
         self._held: list[Button] = []
@@ -44,11 +45,13 @@ class FakePendant:
         """Close the fake and forget pendant state."""
         self.is_open = False
         self._decoder = ReportDecoder()
-        self._queue = []
+        self._queue.clear()
 
     def read(self, timeout_s: float = 0.0) -> list[Event]:
         """Return queued events, or wait ``timeout_s`` and return nothing."""
-        events, self._queue = self._queue, []
+        events = []
+        while self._queue:
+            events.append(self._queue.popleft())
         if not events:
             time.sleep(timeout_s)
         return events
@@ -92,11 +95,11 @@ class FakePendant:
 
     def fail_read(self) -> None:
         """Behave as if the receiver was unplugged."""
-        self._queue += self._decoder.lose(DisconnectReason.READ_ERROR, "scripted")
+        self._queue.extend(self._decoder.lose(DisconnectReason.READ_ERROR, "scripted"))
 
     def feed(self, report: bytes) -> None:
         """Inject a raw input report, for replaying captures."""
-        self._queue += self._decoder.feed(report)
+        self._queue.extend(self._decoder.feed(report))
 
     def _report(self, ticks: int = 0) -> None:
         keys = [int(b) for b in self._held] + [0, 0]

@@ -15,6 +15,7 @@ import fcntl
 import logging
 import os
 import select
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Sequence
@@ -66,6 +67,7 @@ class Whb04bPendant:
         self._fd: int | None = None
         self._wanted = False
         self._pending: list[Event] = []
+        self._lock = threading.RLock()  # read() and write_display() come from two threads
 
     @property
     def connected(self) -> bool:
@@ -97,10 +99,11 @@ class Whb04bPendant:
 
     def disconnect(self) -> None:
         """Close the receiver and forget pendant state."""
-        self._wanted = False
-        self._close()
-        self._decoder = ReportDecoder()
-        self._pending = []
+        with self._lock:
+            self._wanted = False
+            self._close()
+            self._decoder = ReportDecoder()
+            self._pending = []
 
     def read(self, timeout_s: float = 0.1) -> list[Event]:
         """Return the events seen within ``timeout_s``.
@@ -110,6 +113,10 @@ class Whb04bPendant:
         later calls reopen it when it returns; the pendant counts as connected
         again only once a report arrives.
         """
+        with self._lock:
+            return self._read(timeout_s)
+
+    def _read(self, timeout_s: float) -> list[Event]:
         if self._pending:
             events, self._pending = self._pending, []
             return events
@@ -143,6 +150,10 @@ class Whb04bPendant:
             receiver, and the next ``read()`` reports the disconnect.
         """
         reports = encode_display(mode, coordinates)
+        with self._lock:
+            return self._write(reports)
+
+    def _write(self, reports: Sequence[bytes]) -> bool:
         if self._fd is None:
             return False
         try:

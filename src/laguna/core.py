@@ -1312,11 +1312,23 @@ class FlumeLab:
         with self._state_lock:
             if state.severity >= self._safety_state.severity:
                 self._safety_state = state
+            # Under the lock with the state: rearm() uses it to notice a halt.
+            self._spinup_gen += 1
         # After the update, so a spin-up woken by this reads the new state. Set
         # on every escalation, even a long-after PAUSED -> STOPPED: start() and
         # resume() clear it, so a stale flag can't outlive the run it belongs to.
-        self._spinup_gen += 1
         self._spinup_abort.set()
+
+    def _refused_by_estop(self) -> bool:
+        """True if ESTOPPED, which a lesser halt must not downgrade.
+
+        The attempt still counts as a halt: a rearm() in progress is void.
+        """
+        with self._state_lock:
+            if self._safety_state is not SafetyState.ESTOPPED:
+                return False
+            self._spinup_gen += 1
+            return True
 
     def _on_safety_trigger(self, tier: SafetyTier, name: str) -> None:
         """Dispatch a monitor trip to the matching verb."""
@@ -1356,7 +1368,7 @@ class FlumeLab:
         Args:
             reason: Annotation for the event log.
         """
-        if self._safety_state is SafetyState.ESTOPPED:
+        if self._refused_by_estop():
             logger.error(
                 "Refusing to pause: the rig is ESTOPPED. Call rearm() first."
             )
@@ -1381,7 +1393,7 @@ class FlumeLab:
         Args:
             reason: Annotation for the event log.
         """
-        if self._safety_state is SafetyState.ESTOPPED:
+        if self._refused_by_estop():
             logger.error(
                 "Refusing to end the run: the rig is ESTOPPED. Call rearm() first."
             )
@@ -1462,9 +1474,11 @@ class FlumeLab:
         checking the rig, not a side effect of clearing the fault.
 
         Returns:
-            True if re-arm succeeded, False if a trigger is still asserted or
-            the gantry could not be cleared.
+            True if re-arm succeeded, False if a trigger is still asserted,
+            the gantry could not be cleared, or anything halted the rig
+            again meanwhile; the rig then stays halted.
         """
+        halts_before = self._spinup_gen
         tripped = self.safety_monitor.tripped_by()
         if tripped is not None:
             logger.error(
@@ -1503,12 +1517,26 @@ class FlumeLab:
 
         self.safety_monitor.rearm()
         with self._state_lock:
-            self._safety_state = SafetyState.PAUSED if ok else SafetyState.ESTOPPED
+            halted_again = self._spinup_gen != halts_before
+            if not halted_again:
+                self._safety_state = SafetyState.PAUSED if ok else SafetyState.ESTOPPED
+        if halted_again:
+            result, notes = "halted again", f"rig stays {self._safety_state.name}"
+        elif ok:
+            result, notes = "ok", "rig PAUSED, clock frozen; call resume() to continue"
+        else:
+            result, notes = "failed", ""
         self.event_log.log(
-            self.clock.elapsed(), "flume_lab", "rearm",
-            result="ok" if ok else "failed",
-            notes="rig PAUSED, clock frozen; call resume() to continue" if ok else "",
+            self.clock.elapsed(), "flume_lab", "rearm", result=result, notes=notes
         )
+        if halted_again:
+            logger.error("Re-arm void: the rig was halted again meanwhile. It stays %s.",
+                         self._safety_state.name)
+            # The lab may have refused that halt as redundant, after the
+            # gantry's own latch had already been cleared above.
+            if gantry is not None and getattr(gantry, "halted", "unknown") is None:
+                gantry.stop()
+            return False
         if ok:
             logger.warning("Re-armed. The rig is PAUSED with the clock frozen: call resume() to continue.")
         else:
