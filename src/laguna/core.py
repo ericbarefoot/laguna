@@ -460,6 +460,14 @@ class FlumeLab:
         clock.elapsed(), etc. directly inside the with-block. A CheckpointStore
         is created automatically.
 
+        Refuses unless the rig is RUNNING, for the same reason as
+        :meth:`start`: the clock would run while every scheduled action was
+        refused. A refusal starts nothing and leaves an existing checkpoint
+        file where it is, unless the halt lands while the checkpoint is being
+        opened: with ``resume=False`` the old file is then already renamed to
+        ``.bak`` (never deleted). Like start(), it also refuses once a run
+        has begun on this FlumeLab, even a finished one.
+
         Args:
             resume: If True, reload a previous checkpoint file rather than
                 starting fresh.
@@ -470,13 +478,26 @@ class FlumeLab:
             ExperimentClock: The experiment's clock for this run. The
             checkpoint store is ``lab.checkpoint`` — it used to be created
             and then dropped, so nothing could ever record into it.
+
+        Raises:
+            RuntimeError: If the rig is PAUSED, STOPPED or ESTOPPED, or a run
+                has already begun on this FlumeLab.
         """
+        # Before the CheckpointStore, which moves an existing checkpoint aside.
+        refusal = self._start_refusal("lab.experiment()")
+        if refusal is not None:
+            raise RuntimeError(refusal)
         cp_path = checkpoint_file or self.config.get_value(
             "timing.checkpoint_file", "./experiment_checkpoint.json"
         )
         self.checkpoint = CheckpointStore(cp_path, resume=resume)
 
-        with self._gantry_from_pendant():
+        # Checked again with the clock started under the same lock hold, for a
+        # halt that landed meanwhile; see start().
+        with self._gantry_from_pendant(), self._state_lock:
+            refusal = self._start_refusal("lab.experiment()")
+            if refusal is not None:
+                raise RuntimeError(refusal)
             self.clock.start()
         self.run.started()
         self.event_log.log(
@@ -528,6 +549,16 @@ class FlumeLab:
         slowest subsystem is up. A pause/stop/estop during the wait ends it
         with the clock still frozen at 0; :meth:`resume` carries on from there.
 
+        Refuses unless the rig is RUNNING. On a halted rig every scheduled
+        action is refused, so a run started there would let experiment time
+        pass and collect nothing. It never resumes the rig itself: that stays
+        a human's explicit call. Nothing is started or written by a refusal,
+        so start() can be called again once the rig is resumed.
+
+        A FlumeLab holds one run (one run_id, one clock, one schedule), so
+        this also refuses once a run has begun on it, even a finished one.
+        For the next run, disconnect_all() and create a new FlumeLab.
+
         Args:
             duration: How long to run the scheduler, in experiment-time seconds.
                 Stored so that resume() with no arguments continues for the
@@ -541,17 +572,31 @@ class FlumeLab:
             action. A pause/stop/estop during that wait cancels the auto-end.
 
         Raises:
-            RuntimeError: The gantry could not be taken back from the pendant
-                (see :meth:`resume`). Nothing was started.
+            RuntimeError: If the rig is PAUSED, STOPPED or ESTOPPED, a run has
+                already begun on this FlumeLab, or the gantry could not be
+                taken back from the pendant (see :meth:`resume`).
         """
+        # Before the gantry is taken: a refusal must not end manual mode.
+        refusal = self._start_refusal("lab.start()")
+        if refusal is not None:
+            raise RuntimeError(refusal)
         lagged = self._lagged_subsystems()
+        # Checked again and started under one lock hold: a halt landing first is
+        # refused here, and one landing later finds a running clock to freeze
+        # and changes _spinup_gen, which tells the scheduler thread to stand
+        # down. File writes and the gantry stay outside, so an estop never
+        # queues behind them.
         with self._gantry_from_pendant():
             self._confirm_soft_limits()
-            self._duration = duration
-            self._start_wall = time.time()
-            self._spinup_abort.clear()
-            gen = self._spinup_gen
-            self.clock.start()
+            with self._state_lock:
+                refusal = self._start_refusal("lab.start()")
+                if refusal is not None:
+                    raise RuntimeError(refusal)
+                self._spinup_abort.clear()
+                gen = self._spinup_gen
+                self._duration = duration
+                self._start_wall = time.time()
+                self.clock.start()
         self.run.started()
         if lagged:
             self.clock.pause()
@@ -607,6 +652,38 @@ class FlumeLab:
         gantry = self._subsystems.get("gantry")
         if getattr(gantry, "soft_limits_overridden", False) is True and not gantry.restore_soft_limits():
             raise RuntimeError("soft limits are off and could not be confirmed restored")
+
+    def _start_refusal(self, entry_point: str) -> Optional[str]:
+        """Why a run must not begin, with what to call instead; None if it may.
+
+        Args:
+            entry_point: The call being refused, named in the recovery advice.
+        """
+        state = self._safety_state
+        # experiment() stops the clock on exit, so the clock alone would let a
+        # second run in to overwrite this run's start time in run.json.
+        begun = self.clock.is_running or self.run.started_wall is not None
+        over = state is SafetyState.STOPPED or self.run.ended_wall is not None
+        new_run = "For a new run, call lab.disconnect_all() and create a new FlumeLab."
+        if state is SafetyState.RUNNING:
+            if begun:
+                return f"Cannot start: a run has already begun on this FlumeLab. {new_run}"
+            return None
+        if begun and over:
+            return f"Cannot start: the rig is {state.name} and its run is over. {new_run}"
+        if state is SafetyState.PAUSED:
+            recovery = "lab.resume()"
+        else:
+            recovery = "lab.rearm() and then lab.resume()"
+        if begun:
+            return (
+                f"Cannot start: the rig is {state.name} partway through a run. "
+                f"Call {recovery} to continue it. {new_run}"
+            )
+        return (
+            f"Cannot start: the rig is {state.name}, so no scheduled action would "
+            f"run and no data would be collected. Call {recovery}, then {entry_point} again."
+        )
 
     def _resume_lag_s(self, name: str, subsystem: Any) -> float:
         """Spin-up time, in seconds, `subsystem` needs before runtime may count.
@@ -765,9 +842,11 @@ class FlumeLab:
 
         `gen` is ``_spinup_gen`` as start() saw it. If a safety verb has landed
         since, whoever called it owns the way forward (resume() runs its own
-        spin-up), so this thread returns rather than race it.
+        spin-up and schedule), so this thread returns rather than race it.
         """
         try:
+            if self._spinup_gen != gen:
+                return
             if lagged:
                 problems = self.scheduler.preroll(lagged)
                 if self._spinup_gen != gen:
@@ -781,7 +860,10 @@ class FlumeLab:
                     return
                 if not self._release_clock(lagged):
                     return
-            self.scheduler.run(duration, on_complete=on_complete)
+            self.scheduler.run(
+                duration, on_complete=on_complete,
+                cancelled=lambda: self._spinup_gen != gen,
+            )
         except Exception as exc:
             # Otherwise the thread dies silently with the pump possibly on
             # and the rig still reporting RUNNING.

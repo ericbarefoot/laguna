@@ -866,6 +866,25 @@ def test_start_pause_pauses_an_experiment_whose_rig_says_it_is_paused(lab_rig):
     assert lab.clock.is_paused
 
 
+@pytest.mark.parametrize("begin", ["start", "experiment"])
+def test_a_refused_run_leaves_manual_mode_alone(lab_rig, begin):
+    lab = lab_rig.lab
+    lab.pause(reason="a script")
+    lab_rig.gantry.set_safe_mode(False)
+    lab_rig.pendant.turn_axis_knob("X")
+    lab_rig.jog.arm()
+    press(lab_rig, Button.MACRO_1)
+    assert lab_rig.jog.manual
+    with pytest.raises(RuntimeError, match="PAUSED"):
+        if begin == "start":
+            lab.start(duration=60.0)
+        else:
+            with lab.experiment():
+                pass
+    assert lab_rig.jog.manual
+    assert not lab.clock.is_running
+
+
 def test_start_pause_pauses_and_resumes_a_running_experiment(lab_rig):
     lab = lab_rig.lab
     lab.start(duration=60.0)
