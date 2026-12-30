@@ -986,6 +986,24 @@ class FlumeLab:
                 return self._resume_from_pause(remaining_s)
         return self._resume_from_pause(remaining_s)
 
+    def _resume_gantry(self) -> bool:
+        """Resume the gantry, before the clock: halted, it would fail every scheduled scan.
+
+        Returns:
+            False if it did not resume; the lab is then paused again.
+        """
+        notes: Dict[str, str] = {}
+        failed = self._for_each_subsystem("resume", only={"gantry"}, notes=notes)
+        if not failed and not notes:
+            return True
+        detail = notes.get("gantry", "gantry.resume() raised")
+        logger.error("Staying PAUSED: the gantry did not resume (%s)", detail)
+        self.event_log.log(
+            self.clock.elapsed(), "flume_lab", "resume_failed", result="error", notes=detail
+        )
+        self.pause(reason="the gantry did not resume")
+        return False
+
     def _resume_from_pause(self, remaining_s: Optional[float]) -> Optional[threading.Thread]:
         """Body of resume(), once nothing forbids it."""
         self._confirm_soft_limits()
@@ -1008,11 +1026,22 @@ class FlumeLab:
             # so after a monitor-driven pause a repeat trip during the lag would be ignored.
             try:
                 self.safety_monitor.rearm()
-                if not self._resume_lagged(lagged) or not self._release_clock(lagged):
+                if not self._resume_lagged(lagged):
+                    return None
+                # Last, so that it stays halted during the spin-up. Not if a
+                # halt has landed since, which resuming would undo.
+                if "gantry" not in lagged and self._spin_up_halted() is None and not self._resume_gantry():
+                    return None
+                if not self._release_clock(lagged):
+                    # A pause may have landed just before the gantry resumed. Not
+                    # if a newer resume() has taken over: the gantry is then its.
+                    with self._spinup_resend_lock:
+                        if self._spinup_owner is threading.current_thread():
+                            self._for_each_subsystem("pause", only={"gantry"})
                     return None
             except BaseException:
                 logger.critical("resume() interrupted during spin-up; re-pausing %s.", ", ".join(sorted(lagged)))
-                self._for_each_subsystem("pause", only=lagged)
+                self._for_each_subsystem("pause", only={"gantry", *lagged})
                 self.event_log.log(
                     self.clock.elapsed(), "flume_lab", "spinup_aborted",
                     notes="resume() interrupted (exception); lagged subsystems re-paused",
@@ -1020,17 +1049,7 @@ class FlumeLab:
                 if self.clock.is_running and not self.clock.is_paused:
                     self.clock.pause()
                 raise
-        # The gantry before the clock: were it to stay halted, every scheduled
-        # scan would fail while the experiment ran on.
-        notes: Dict[str, str] = {}
-        failed = self._for_each_subsystem("resume", only={"gantry"} - set(lagged), notes=notes)
-        if failed or notes:
-            detail = notes.get("gantry", "gantry.resume() raised")
-            logger.error("Staying PAUSED: the gantry did not resume (%s)", detail)
-            self.event_log.log(
-                self.clock.elapsed(), "flume_lab", "resume_failed", result="error", notes=detail
-            )
-            self.pause(reason="the gantry did not resume")
+        elif not self._resume_gantry():
             return None
         if self.clock.is_running and self.clock.is_paused:
             self.clock.resume()

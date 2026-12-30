@@ -175,7 +175,8 @@ pauses, manual mode and re-arming; a new connection starts at `speed_mm_s`.
 
 The controller keeps the last speed each axis was given, and a scripted move
 without `speed=` uses it. So when manual mode ends, each axis gets back the speed
-it had before, unless a script has set another since. An experiment does not
+it had before, unless a script has set another since. Until then a scripted move
+without `speed=` runs at the pendant's speed. An experiment does not
 start or resume if that fails.
 
 ## Position on the LCD

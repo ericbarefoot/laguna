@@ -139,6 +139,68 @@ class TestResumeWithLag:
         assert a.calls[0][:2] == ("resume", False), "clock must resume before subsystems"
 
 
+class TestGantryResumesBeforeTheClock:
+    """Halted, the gantry would fail every scheduled scan while runtime passed."""
+
+    @pytest.fixture
+    def rig(self):
+        lab, pump, _ = _lab(lag=0.05)
+        gantry = Probe(lab, "gantry")
+        lab.add(gantry)
+        lab.clock.start()
+        lab.pause()
+        pump.calls.clear(), gantry.calls.clear()
+        return lab, pump, gantry
+
+    def test_after_the_lag_with_the_clock_still_frozen(self, rig):
+        lab, pump, gantry = rig
+        gantry.on_resume = lambda: resumed_at.append(time.monotonic())
+        resumed_at, began = [], time.monotonic()
+        lab.resume()
+        assert gantry.calls == [("resume", True, SafetyState.PAUSED)]
+        assert resumed_at[0] - began >= 0.05
+        assert lab.safety_state is SafetyState.RUNNING and not lab.clock.is_paused
+
+    @pytest.mark.parametrize("failure", ["still paused", RuntimeError("no answer")])
+    def test_a_gantry_that_does_not_resume_keeps_the_clock_frozen(self, rig, monkeypatch, failure):
+        lab, pump, gantry = rig
+        restarted = []
+        clock_resume = lab.clock.resume
+        monkeypatch.setattr(lab.clock, "resume", lambda: (restarted.append(1), clock_resume()))
+        gantry.resume_result = failure
+        lab.resume()
+        assert restarted == []
+        assert lab.safety_state is SafetyState.PAUSED and lab.clock.is_paused
+        assert pump.verbs() == ["resume", "pause"]
+        gantry.resume_result = None
+        lab.resume()
+        assert lab.safety_state is SafetyState.RUNNING and restarted == [1]
+
+    def test_a_pause_landing_as_the_gantry_resumes_is_not_undone(self, rig):
+        lab, pump, gantry = rig
+        gantry.on_resume = lab.pause
+        lab.resume()
+        assert lab.safety_state is SafetyState.PAUSED and lab.clock.is_paused
+        assert gantry.verbs() == ["resume", "pause", "pause"]
+        assert pump.verbs()[-1] == "pause"
+
+    def test_a_halt_during_the_lag_leaves_the_gantry_halted(self, rig):
+        lab, pump, gantry = rig
+        pump.on_resume = lab.pause
+        lab.resume()
+        assert "resume" not in gantry.verbs()
+        assert lab.clock.is_paused
+
+    def test_ctrl_c_as_the_gantry_resumes_pauses_it_again(self, rig):
+        lab, pump, gantry = rig
+        gantry.resume_result = KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt):
+            lab.resume()
+        assert gantry.verbs() == ["resume", "pause"]
+        assert pump.verbs() == ["resume", "pause"]
+        assert lab.clock.is_paused
+
+
 class TestAbortDuringLag:
     def _resume_in_background(self, lab):
         out = {}
