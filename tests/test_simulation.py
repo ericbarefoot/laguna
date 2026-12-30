@@ -92,11 +92,12 @@ class TestSimulateConfig:
         cfg = {
             "gantry": {}, "gocator": {}, "weir": {}, "flow": {}, "gauge": {},
             "pi_cameras": {}, "dslr_cameras": {}, "od2000": {}, "wtt12l": {},
+            "joystick": {},
         }
         out = simulate_config(cfg)
         assert set(out) == set(cfg)
         for section in ("weir", "flow", "gauge", "pi_cameras", "dslr_cameras",
-                        "od2000", "wtt12l"):
+                        "od2000", "wtt12l", "joystick"):
             assert out[section]["simulated"] is True
 
     def test_every_registered_subsystem_is_simulated_or_explicitly_dropped(self):
@@ -194,6 +195,7 @@ class TestSetupRunSimulation:
             "dslr_cameras": {"cameras": {"Camera1": {}}},
             "od2000": {"pdin_port": 2},
             "wtt12l": {"pdin_port": 7},
+            "joystick": {"speed_mm_s": 10, "max_speed_mm_s": 100},
         }))
 
         lab = setup_run(str(path), simulate=True)

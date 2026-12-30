@@ -210,8 +210,9 @@ class TestHaltDuringStart:
 
         def check(entry_point):
             result = real(entry_point)
-            halt.start()
-            time.sleep(0.05)
+            if lab._state_lock.locked():  # not the first check, made before taking the gantry
+                halt.start()
+                time.sleep(0.05)
             return result
 
         monkeypatch.setattr(lab, "_start_refusal", check)

@@ -27,14 +27,15 @@ physical unknown.
 
 **Simulated — every subsystem in laguna.registry.SUBSYSTEM_REGISTRY**
 (gantry, gocator, weir, flow, gauge, pi_cameras, dslr_cameras, od2000,
-wtt12l): commands succeed and log exactly as they would against real
+wtt12l, joystick): commands succeed and log exactly as they would against real
 hardware — this is what actually exercises a schedule end to end, proving
 the right commands fire in the right order. Readings come back as NaN (or
 an equivalent "unknown" placeholder for non-numeric fields), never a
 fabricated physically-plausible number — a rehearsal checks that the
 script and plan are well-formed and execute as scheduled, not physical
 feasibility. Physical-limit checking is fences.py's job (real, see above),
-not this module's. Gantry moves complete instantly, a simulated Gocator
+not this module's. The joystick becomes a ``FakePendant`` that a test drives
+through ``lab.joystick.pendant``; left alone it does nothing. Gantry moves complete instantly, a simulated Gocator
 scan is a small fixed-size synthetic surface (~80,000 cells, not scaled to
 whatever a real scan's config asks for — see
 laguna.scanner.simulation.SIM_ROWS/SIM_COLS — so a rehearsal with scans on
@@ -173,7 +174,7 @@ class SimulatedSnapConnection:
         if verb == "SPD":
             if args:
                 axis["spd"] = float(args[0])
-            return f"{axis['spd']:.4f}"
+            return f"{int(axis['spd'] * 1000) / 1000:.3f}"  # the real one cuts here too
         if verb in ("BMT", "MVT"):               # absolute move
             if args:
                 axis["acp"] = float(args[0])
@@ -184,6 +185,10 @@ class SimulatedSnapConnection:
             return "0"
         if verb == "MIF":                        # move finished?
             return "1"                           # instantly, by construction
+        if verb in ("NLT", "PLT"):               # stored, never enforced
+            if args:
+                axis[verb] = float(args[0])
+            return f"{axis.get(verb, -1000.0 if verb == 'NLT' else 1000.0):.4f}"
         if verb == "MTR":
             if args:
                 axis["mtr"] = bool(int(args[0]))
@@ -217,7 +222,8 @@ def simulated_gocator_lib() -> Any:
 #: laguna.registry.SUBSYSTEM_REGISTRY — simulate=True rehearses the whole
 #: opt-in rig, not a subset of it.
 _SIMULATED_SECTIONS = ("gantry", "gocator", "weir", "flow", "gauge",
-                        "pi_cameras", "dslr_cameras", "od2000", "wtt12l")
+                        "pi_cameras", "dslr_cameras", "od2000", "wtt12l",
+                        "joystick")
 
 #: Sections that would otherwise construct a real hardware controller with
 #: no simulated backend to fall back to. Empty today — kept as the
@@ -249,6 +255,10 @@ def simulate_config(config: Dict[str, Any]) -> Dict[str, Any]:
         # Motion must be permitted, or every move is refused and the
         # rehearsal only proves the safety gate works.
         gantry["safe_mode"] = False
+        if gantry.get("soft_limit_backup_file"):
+            # The real controller is restored from this file on its next
+            # connect, so a rehearsal must never write to the same one.
+            gantry["soft_limit_backup_file"] += ".simulated"
         out["gantry"] = gantry
     if "gocator" in out:
         gocator = dict(out["gocator"])

@@ -139,6 +139,68 @@ class TestResumeWithLag:
         assert a.calls[0][:2] == ("resume", False), "clock must resume before subsystems"
 
 
+class TestGantryResumesBeforeTheClock:
+    """Halted, the gantry would fail every scheduled scan while runtime passed."""
+
+    @pytest.fixture
+    def rig(self):
+        lab, pump, _ = _lab(lag=0.05)
+        gantry = Probe(lab, "gantry")
+        lab.add(gantry)
+        lab.clock.start()
+        lab.pause()
+        pump.calls.clear(), gantry.calls.clear()
+        return lab, pump, gantry
+
+    def test_after_the_lag_with_the_clock_still_frozen(self, rig):
+        lab, pump, gantry = rig
+        gantry.on_resume = lambda: resumed_at.append(time.monotonic())
+        resumed_at, began = [], time.monotonic()
+        lab.resume()
+        assert gantry.calls == [("resume", True, SafetyState.PAUSED)]
+        assert resumed_at[0] - began >= 0.05
+        assert lab.safety_state is SafetyState.RUNNING and not lab.clock.is_paused
+
+    @pytest.mark.parametrize("failure", ["still paused", RuntimeError("no answer")])
+    def test_a_gantry_that_does_not_resume_keeps_the_clock_frozen(self, rig, monkeypatch, failure):
+        lab, pump, gantry = rig
+        restarted = []
+        clock_resume = lab.clock.resume
+        monkeypatch.setattr(lab.clock, "resume", lambda: (restarted.append(1), clock_resume()))
+        gantry.resume_result = failure
+        lab.resume()
+        assert restarted == []
+        assert lab.safety_state is SafetyState.PAUSED and lab.clock.is_paused
+        assert pump.verbs() == ["resume", "pause"]
+        gantry.resume_result = None
+        lab.resume()
+        assert lab.safety_state is SafetyState.RUNNING and restarted == [1]
+
+    def test_a_pause_landing_as_the_gantry_resumes_is_not_undone(self, rig):
+        lab, pump, gantry = rig
+        gantry.on_resume = lab.pause
+        lab.resume()
+        assert lab.safety_state is SafetyState.PAUSED and lab.clock.is_paused
+        assert gantry.verbs() == ["resume", "pause", "pause"]
+        assert pump.verbs()[-1] == "pause"
+
+    def test_a_halt_during_the_lag_leaves_the_gantry_halted(self, rig):
+        lab, pump, gantry = rig
+        pump.on_resume = lab.pause
+        lab.resume()
+        assert "resume" not in gantry.verbs()
+        assert lab.clock.is_paused
+
+    def test_ctrl_c_as_the_gantry_resumes_pauses_it_again(self, rig):
+        lab, pump, gantry = rig
+        gantry.resume_result = KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt):
+            lab.resume()
+        assert gantry.verbs() == ["resume", "pause"]
+        assert pump.verbs() == ["resume", "pause"]
+        assert lab.clock.is_paused
+
+
 class TestAbortDuringLag:
     def _resume_in_background(self, lab):
         out = {}
@@ -210,7 +272,8 @@ class TestStartWithLag:
         time.sleep(0.15)
         assert lab.clock.is_paused and lab.clock.elapsed() < 0.01
         deadline = time.monotonic() + 2
-        while lab.clock.is_paused and time.monotonic() < deadline:
+        # The clock is released a moment before the schedule loop starts.
+        while (lab.clock.is_paused or not lab.scheduler.is_running) and time.monotonic() < deadline:
             time.sleep(0.01)
 
         assert seen["paused"] is True and seen["runtime"] < 0.01
@@ -713,3 +776,82 @@ class TestLateResendFromAnAbandonedStart:
         assert pump.verbs()[-1] == "resume"
         lab.end_run()
         second.join(5)
+
+
+HALTS = [("pause", SafetyState.PAUSED), ("end_run", SafetyState.STOPPED), ("estop", SafetyState.ESTOPPED)]
+SENT = {"pause": "pause", "end_run": "stop", "estop": "estop"}
+
+
+class TestHaltDuringResume:
+    """A halt pressed while resume() is still running must win (laguna#119)."""
+
+    @pytest.fixture
+    def rig(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        lab = FlumeLab()
+        first, last = Probe(lab, "camera"), Probe(lab, "scanner")
+        lab.add(first).add(last)
+        yield lab, first, last
+        lab.pause()
+
+    @pytest.mark.parametrize("lag", [None, 0.02])
+    @pytest.mark.parametrize("verb, state", HALTS)
+    def test_everything_is_halted_again(self, rig, verb, state, lag):
+        lab, first, last = rig
+        if lag:
+            lab.add(Probe(lab, "flow", lag))
+        lab.start(60)
+        time.sleep(0.1)
+        lab.pause()
+        frozen = lab.clock.elapsed()
+        first.on_resume = getattr(lab, verb)  # reaches `last` before its resume() does
+        assert lab.resume() is None
+        assert lab.safety_state is state
+        assert lab.clock.is_paused and not lab.scheduler.is_running
+        assert lab.clock.elapsed() - frozen < 0.1
+        for probe in lab._subsystems.values():
+            assert probe.verbs()[-1] == SENT[verb], probe.subsystem_name
+
+    def test_the_next_resume_works(self, rig):
+        lab, first, _ = rig
+        lab.start(60)
+        time.sleep(0.05)
+        lab.pause()
+        first.on_resume = lab.pause
+        lab.resume()
+        first.on_resume = None
+        assert lab.resume() is not None
+        assert lab.safety_state is SafetyState.RUNNING and not lab.clock.is_paused
+
+    def test_before_anything_resumed_nothing_is_sent(self, rig, monkeypatch):
+        lab, first, _ = rig
+        lab.start(60)
+        lab.pause()
+        sent = len(first.calls)
+        monkeypatch.setattr(lab, "_confirm_soft_limits", lab.pause)
+        assert lab.resume() is None
+        assert first.verbs()[sent:] == ["pause"]
+        assert lab.safety_state is SafetyState.PAUSED and lab.clock.is_paused
+
+    def test_just_before_the_schedule_restarts(self, rig, monkeypatch):
+        lab, _, _ = rig
+        fired = []
+        lab.scheduler.at(0.2, lambda: fired.append(1), subsystem="camera", name="shot")
+        lab.start(60)
+        time.sleep(0.05)
+        lab.pause()
+        real = lab.scheduler.run_async
+
+        def halted_first(*args, **kwargs):
+            lab.pause()
+            return real(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lab.scheduler, "run_async", halted_first)
+            thread = lab.resume()
+        thread.join(2)
+        assert not thread.is_alive() and not lab.scheduler.is_running
+        assert lab.safety_state is SafetyState.PAUSED and lab.clock.is_paused and not fired
+        lab.resume()
+        time.sleep(0.4)
+        assert fired == [1]
