@@ -30,15 +30,15 @@ restored after a crash; `85ae0c6` Start/Pause during an experiment;
 |---|---|---|---|
 | 1 | One click each way on X, Y, Z | Right axis, right direction, 1 mm | 2026-12-30, `ff12e12`, Y and Z with 10 mm steps |
 | 2 | One click at 0.01, 0.1 and 1.0 on X | 10 mm, 100 mm, 1 m | 2026-12-30, `ff12e12` |
-| 3 | Start/Pause during a 100 mm step, at 5, 20, 50 and 100 mm/s | Stops; note the distance. Pressed again, the wheel is back and the rest of the step is not made | 2026-12-30, `18282a7`. **Repeat** |
+| 3 | Start/Pause during a 100 mm step, at 5, 20, 50 and 100 mm/s | Stops; note the distance. Pressed again, the wheel is back and the rest of the step is not made | 2026-12-30, `18282a7`; again at 2 mm/s only with `6029e0d` |
 | 4 | Stop during a step | Stops. Reset, then the keyboard, then Macro-1 are needed to move again | 2026-12-30, `18282a7` |
 | 5 | Fn + Stop during a step | The same, with a harder stop | 2026-12-30, `18282a7` |
 | 6 | A step past a soft limit | Refused; the opposite direction still works | 2026-12-30, `ff12e12` |
 | 7 | Pendant switched off in manual mode | Manual mode ends. Back on, the wheel is dead until Macro-1 | 2026-12-30, `9697cc4` |
 | 8 | Pendant switched off **during** a slow 10 mm step | The step finishes, then nothing more | 2026-12-30, `9697cc4` |
 | 9 | Receiver unplugged in manual mode, then plugged back in | As 7 | 2026-12-30, `9697cc4` |
-| 10 | `lab.start(600)`, Start/Pause, Macro-1, move, Macro-1, Start/Pause | The experiment resumes with its clock where it stopped | 2026-12-30, `ee65865`, with the pump running. **Repeat** |
-| 11 | `lab.pause(reason="test")` during an experiment, then Start/Pause | Refused until Macro-1 has been pressed twice | 2026-12-30, `ff12e12`. **Repeat** |
+| 10 | `lab.start(600)`, Start/Pause, Macro-1, move, Macro-1, Start/Pause | The experiment resumes with its clock where it stopped | 2026-12-30, `6029e0d` |
+| 11 | `lab.pause(reason="test")` during an experiment, then Start/Pause | Refused until Macro-1 has been pressed twice | 2026-12-30, `6029e0d` |
 | 12 | Note `lab.gantry.cmd.get_speed(lab.gantry.x)`, step X at another speed, leave manual mode, read it again | The first value is back | 2026-12-30, `9697cc4` |
 | 16 | At 2 mm/s, lose the network to the gantry during a 100 mm step, hardware e-stop in reach: **nothing else can stop it** | The step finishes at its target. Nothing moves when the network returns | 2026-12-30, `ee65865`: ended within 0.01 mm of the target. The program noticed only once the step was due to end |
 
