@@ -516,6 +516,16 @@ class FlumeLab:
         slowest subsystem is up. A pause/stop/estop during the wait ends it
         with the clock still frozen at 0; :meth:`resume` carries on from there.
 
+        Refuses unless the rig is RUNNING. On a halted rig every scheduled
+        action is refused, so a run started there would let experiment time
+        pass and collect nothing. It never resumes the rig itself: that stays
+        a human's explicit call. Nothing is started or written by a refusal,
+        so start() can be called again once the rig is resumed.
+
+        A FlumeLab holds one run (one run_id, one clock, one schedule), so
+        this also refuses once a run has begun on it, even a finished one.
+        For the next run, disconnect_all() and create a new FlumeLab.
+
         Args:
             duration: How long to run the scheduler, in experiment-time seconds.
                 Stored so that resume() with no arguments continues for the
@@ -527,13 +537,25 @@ class FlumeLab:
             in flight (a scan, a capture) to finish, then the run ends itself via
             end_run() so the pump stops and the flow valves close without further
             action. A pause/stop/estop during that wait cancels the auto-end.
+
+        Raises:
+            RuntimeError: If the rig is PAUSED, STOPPED or ESTOPPED, or a run
+                has already begun on this FlumeLab.
         """
         lagged = self._lagged_subsystems()
-        self._duration = duration
-        self._start_wall = time.time()
-        self._spinup_abort.clear()
-        gen = self._spinup_gen
-        self.clock.start()
+        # Checked and started under one lock hold: a halt landing first is
+        # refused here, and one landing later finds a running clock to freeze
+        # and changes _spinup_gen, which tells the scheduler thread to stand
+        # down. File writes stay outside, so an estop never queues behind them.
+        with self._state_lock:
+            refusal = self._start_refusal()
+            if refusal is not None:
+                raise RuntimeError(refusal)
+            self._spinup_abort.clear()
+            gen = self._spinup_gen
+            self._duration = duration
+            self._start_wall = time.time()
+            self.clock.start()
         self.run.started()
         if lagged:
             self.clock.pause()
@@ -554,6 +576,31 @@ class FlumeLab:
         logger.info("  lab.resume(N)       — resume for N more seconds")
         logger.info("  lab.disconnect_all() — clean shutdown when finished")
         return thread
+
+    def _start_refusal(self) -> Optional[str]:
+        """Why start() must refuse, with what to call instead; None if it may go ahead."""
+        state = self._safety_state
+        begun = self.clock.is_running
+        new_run = "For a new run, call lab.disconnect_all() and create a new FlumeLab."
+        if state is SafetyState.RUNNING:
+            if begun:
+                return f"Cannot start: a run has already begun on this FlumeLab. {new_run}"
+            return None
+        if begun and state is SafetyState.STOPPED:
+            return f"Cannot start: the rig is STOPPED and its run is over. {new_run}"
+        if state is SafetyState.PAUSED:
+            recovery = "lab.resume()"
+        else:
+            recovery = "lab.rearm() and then lab.resume()"
+        if begun:
+            return (
+                f"Cannot start: the rig is {state.name} partway through a run. "
+                f"Call {recovery} to continue it. {new_run}"
+            )
+        return (
+            f"Cannot start: the rig is {state.name}, so no scheduled action would "
+            f"run and no data would be collected. Call {recovery}, then lab.start() again."
+        )
 
     def _resume_lag_s(self, name: str, subsystem: Any) -> float:
         """Spin-up time, in seconds, `subsystem` needs before runtime may count.
@@ -712,9 +759,11 @@ class FlumeLab:
 
         `gen` is ``_spinup_gen`` as start() saw it. If a safety verb has landed
         since, whoever called it owns the way forward (resume() runs its own
-        spin-up), so this thread returns rather than race it.
+        spin-up and schedule), so this thread returns rather than race it.
         """
         try:
+            if self._spinup_gen != gen:
+                return
             if lagged:
                 problems = self.scheduler.preroll(lagged)
                 if self._spinup_gen != gen:
@@ -728,7 +777,10 @@ class FlumeLab:
                     return
                 if not self._release_clock(lagged):
                     return
-            self.scheduler.run(duration, on_complete=on_complete)
+            self.scheduler.run(
+                duration, on_complete=on_complete,
+                cancelled=lambda: self._spinup_gen != gen,
+            )
         except Exception as exc:
             # Otherwise the thread dies silently with the pump possibly on
             # and the rig still reporting RUNNING.

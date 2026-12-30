@@ -143,7 +143,12 @@ class Scheduler:
             return True
         return self._idle.wait(timeout)
 
-    def run(self, duration: float, on_complete: Optional[Callable[[], Any]] = None) -> None:
+    def run(
+        self,
+        duration: float,
+        on_complete: Optional[Callable[[], Any]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> None:
         """Block for `duration` runtime seconds, firing registered actions as due.
 
         Never resumes a paused clock itself. It used to, which let a bare
@@ -157,6 +162,10 @@ class Scheduler:
                 naturally (not when stop() is called externally). It runs after
                 every action dispatched during the run has finished, however long
                 that takes; a stop() during that wait cancels the callback.
+            cancelled: Optional check made once, as soon as stop() can reach
+                this run. True means a halt landed just before that, when
+                stop() had no loop to signal: run() returns without firing
+                anything, leaving the clock to whoever halted it.
 
         Raises:
             RuntimeError: If the clock is not running, is paused, or another
@@ -175,6 +184,11 @@ class Scheduler:
             self._idle.clear()
             stop_event = threading.Event()
             self._stop_event = stop_event
+            if cancelled is not None and cancelled():
+                stop_event.set()
+                self._running = False
+                self._idle.set()
+                return
 
         natural = False
         try:
