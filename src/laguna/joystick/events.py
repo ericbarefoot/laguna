@@ -18,6 +18,7 @@ class Button(IntEnum):
     STOP = 0x02
     START = 0x03
     FEED_PLUS = 0x04
+    MACRO_1 = FEED_PLUS  # one key with two labels
     FEED_MINUS = 0x05
     SPINDLE_PLUS = 0x06
     SPINDLE_MINUS = 0x07

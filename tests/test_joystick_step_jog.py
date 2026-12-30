@@ -19,6 +19,7 @@ from laguna.joystick import (
 )
 from laguna.robot.macron.connection import SnapMotionError
 from laguna.robot.macron.controller import GantryController
+from laguna.robot.macron.commands import X_AXIS
 from laguna.robot.macron.halt import HaltLevel
 from laguna.robot.motion_arbiter import MotionArbiter
 
@@ -26,7 +27,7 @@ MOVE_VERBS = ("BMT", "MVT", "BMB", "MVB", "JOG", "SPD")
 
 
 class Rig:
-    """A step-jog controller on a fake gantry; start() arms it in step mode, X, 1 mm."""
+    """A step-jog controller on a fake gantry; start() arms it and enters manual mode: X, 1 mm."""
 
     def __init__(self, safe_mode=False, bmt_error=None, gantry_kwargs=None, **jog_kwargs):
         self.limits = {f"{a} {v}": x for a in ("A1", "A2", "A5") for v, x in (("NLT", -5.0), ("PLT", 5000.0))}
@@ -46,13 +47,19 @@ class Rig:
     def start(self):
         self.jog.arm()
         self.pendant.turn_axis_knob("X")
-        self.press_step()
+        self.press_manual()
         return self
 
-    def press_step(self):
-        self.pendant.press(Button.STEP)
-        self.pendant.release(Button.STEP)
+    def tap(self, button):
+        self.pendant.press(button)
+        self.pendant.release(button)
         self.jog.update(0.0)
+
+    def press_step(self):
+        self.tap(Button.STEP)
+
+    def press_manual(self):
+        self.tap(Button.MACRO_1)
 
     def click(self, ticks=1):
         self.pendant.turn_wheel(ticks)
@@ -217,7 +224,7 @@ def test_con_mode_does_not_move(rig):
     assert rig.pendant.displays[-1][0] is DisplayMode.CON
 
 
-def test_arm_requires_step_to_be_pressed_again(rig):
+def test_arming_again_ends_manual_mode(rig):
     rig.pendant.turn_axis_knob(None)
     rig.jog.arm()
     rig.pendant.turn_axis_knob("X")
@@ -259,12 +266,12 @@ def test_halt_disarms_and_rearm_does_not_arm(rig):
     ],
     ids=["pause-resume", "stop-rearm", "safe-mode", "disconnect"],
 )
-def test_interruption_that_came_and_went_between_polls_disarms(rig, interrupt):
+def test_interruption_that_came_and_went_between_polls_ends_manual_mode(rig, interrupt):
     interrupt(rig.gantry)
     rig.conn.sent.clear()
     rig.click()
     assert rig.moves() == []
-    assert not rig.jog.armed
+    assert not rig.jog.manual
 
 
 def test_failed_re_arm_leaves_nothing_armed(rig):
@@ -298,11 +305,11 @@ def test_step_unfenced_rejects_non_finite_distance(rig, bad):
         rig.gantry.step_unfenced("X", bad)
 
 
-def test_refused_move_is_reported_and_disarms():
+def test_refused_move_is_reported_and_ends_manual_mode():
     rig = Rig(bmt_error=SnapMotionError(1, "past soft limit")).start()
     rig.click()
     rig.settle()
-    assert not rig.jog.armed
+    assert not rig.jog.manual
     assert "soft limit" in rig.jog.get_status()["last_error"]
     rig.jog.update(0.0)  # the loop carries on
 
@@ -325,15 +332,15 @@ def test_busy_gantry_is_reported_and_stays_armed(rig):
     done.set()
     other.join()
     assert rig.moves() == []
-    assert rig.jog.armed
+    assert rig.jog.manual
 
 
-def test_pendant_loss_disarms_and_voids_buffered_clicks(rig):
+def test_pendant_loss_ends_manual_mode_and_voids_buffered_clicks(rig):
     rig.pendant.turn_wheel(1)
     rig.pendant.power_off()
     rig.jog.update(0.0)
     assert rig.moves() == []
-    assert not rig.jog.armed
+    assert not rig.jog.manual
     rig.pendant.turn_wheel(1)  # pendant back on
     rig.jog.update(0.0)
     assert rig.moves() == []
@@ -371,14 +378,35 @@ def test_chosen_speed_is_used_for_the_next_step(rig):
     assert rig.moves() == ["A1 SPD 10", "A1 BMT 101"]
 
 
-def test_speed_bottoms_out_and_arm_restores_the_starting_speed(rig):
+def test_speed_bottoms_out_at_the_lowest_rung(rig):
     rig.pendant.turn_axis_knob("A")
     for _ in range(9):
         rig.click(-1)
     assert rig.jog.get_status()["speed_mm_s"] == 0.5
-    rig.pendant.turn_axis_knob(None)
-    rig.jog.arm()
-    assert rig.jog.get_status()["speed_mm_s"] == 5.0
+
+
+@pytest.mark.parametrize("again", ["pause", "macro-1", "arm"])
+def test_chosen_speed_is_kept(rig, monkeypatch, again):
+    monkeypatch.setattr(step_jog, "_HALT_SETTLE_S", 0.0)
+    rig.pendant.turn_axis_knob("A")
+    rig.click()
+    rig.pendant.turn_axis_knob("X")
+    if again == "pause":
+        for _ in range(2):
+            rig.tap(Button.START)
+            for thread in [*rig.jog._halts, *filter(None, [rig.jog._recovery])]:
+                thread.join(5.0)
+            rig.jog.update(0.0)
+    else:
+        rig.press_manual()
+        if again == "arm":
+            rig.jog.disarm()
+            rig.jog.arm()
+        rig.press_manual()
+    assert rig.jog.manual
+    rig.click()
+    rig.settle()
+    assert rig.moves() == ["A1 SPD 10", "A1 BMT 101"]
 
 
 def test_speed_cannot_change_while_disarmed(rig):
@@ -467,15 +495,15 @@ def test_failed_position_read_does_not_disarm(rig, query_now, monkeypatch):
 
     monkeypatch.setattr(rig.gantry.cmd, "get_actual_position", fail)
     rig.jog.update(0.0)
-    assert rig.jog.armed
+    assert rig.jog.manual
 
 
 @pytest.mark.parametrize(("ticks", "limit"), [(1, "PLT"), (-1, "NLT")])
-def test_step_past_a_soft_limit_is_refused_but_stays_armed(rig, ticks, limit):
+def test_step_past_a_soft_limit_is_refused_but_stays_in_manual_mode(rig, ticks, limit):
     rig.limits[f"A1 {limit}"] = 100.0 + 0.5 * ticks
     rig.click(ticks)
     assert rig.moves() == []
-    assert rig.jog.armed
+    assert rig.jog.manual
     assert "soft limit" in rig.jog.get_status()["last_error"]
     assert rig.pendant.displays[-1][0] is DisplayMode.STEP
     rig.click(-ticks)  # the other way is still open
@@ -499,3 +527,17 @@ def test_label_says_con_whenever_the_wheel_is_dead(rig):
     rig.gantry.resume()
     rig.press_step()  # not armed: must not claim STP
     assert rig.pendant.displays[-1][0] is DisplayMode.CON
+
+
+def test_axes_the_gantry_does_not_have_are_skipped(query_now):
+    rig = Rig(gantry_kwargs={"axes": [X_AXIS]}).start()
+    for _ in range(4):
+        rig.jog.update(0.0)
+    assert shown(rig) == pytest.approx((0.1, 0.0, 0.0))
+    rig.pendant.turn_axis_knob("Y")
+    rig.click()
+    assert rig.moves() == []
+    rig.pendant.turn_axis_knob("X")
+    rig.click()
+    rig.settle()
+    assert rig.moves()[-1] == "A1 BMT 101"

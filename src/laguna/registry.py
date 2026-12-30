@@ -28,6 +28,7 @@ from .camera.dslr import DslrCameraSubsystem
 from .camera.network import CameraArray
 from .flow.controller import SaflFlowController
 from .gauge.sensor import SaflWaterLevelSensor
+from .joystick.subsystem import JoystickSubsystem
 from .rangefinder.subsystem import OD2000Rangefinder, WTT12LRangefinder
 from .robot.macron.controller import GantryController
 from .scanner.gocator import GocatorScanner
@@ -43,4 +44,5 @@ SUBSYSTEM_REGISTRY: Dict[str, Type] = {
     "wtt12l": WTT12LRangefinder,
     "pi_cameras": CameraArray,
     "dslr_cameras": DslrCameraSubsystem,
+    "joystick": JoystickSubsystem,
 }

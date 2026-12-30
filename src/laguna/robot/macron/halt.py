@@ -124,13 +124,15 @@ class HaltLatch:
             self._reason = None
             return True
 
-    def require_clear(self, description: str) -> None:
+    def require_clear(self, description: str, allow_paused: bool = False) -> None:
         """Raise :class:`MotionHalted` if the latch is tripped.
 
         Args:
             description: The motion being attempted, for the error message.
+            allow_paused: Let this one through a PAUSE (never a stop or
+                estop). Only for GantryController's ``paused_permit``.
         """
-        if self._level is not None:
+        if self._level is not None and not (allow_paused and self._level is HaltLevel.PAUSE):
             raise MotionHalted(
                 f"{description} refused: gantry is halted ({self._level.name.lower()}: "
                 f"{self._reason}). "
@@ -141,17 +143,19 @@ class HaltLatch:
                 )
             )
 
-    def guard(self, description: str) -> "MotionGuard":
+    def guard(self, description: str, allow_paused: bool = False) -> "MotionGuard":
         """Snapshot the current generation for a move that is about to start.
 
         Args:
             description: The motion being started, for error messages.
+            allow_paused: See require_clear().
 
         Raises:
             MotionHalted: If the latch is already tripped.
         """
-        self.require_clear(description)
-        return MotionGuard(self, self._generation, description)
+        generation = self._generation  # first: a halt landing after this must void the guard
+        self.require_clear(description, allow_paused)
+        return MotionGuard(self, generation, description)
 
 
 class MotionGuard:

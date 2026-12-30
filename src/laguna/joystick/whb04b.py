@@ -11,7 +11,6 @@ Two hardware behaviours shape this driver (laguna#72):
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import os
 import select
@@ -42,6 +41,8 @@ def find_receiver(sysfs: Path = Path("/sys/class/hidraw")) -> str | None:
 
 
 def _set_feature(fd: int, report: bytes) -> None:
+    import fcntl  # POSIX only; laguna.registry must import everywhere
+
     # HIDIOCSFEATURE(len): _IOC(_IOC_WRITE | _IOC_READ, 'H', 0x06, len)
     fcntl.ioctl(fd, (3 << 30) | (len(report) << 16) | (ord("H") << 8) | 0x06, report)
 

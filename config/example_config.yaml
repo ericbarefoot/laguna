@@ -200,6 +200,16 @@ gantry:                       # Modusystems OEM-2T gantry (Snap2Motion ASCII pro
   # scripts are started from different folders. Leave unset to forbid the override.
   # soft_limit_backup_file: /home/you/.laguna/gantry_soft_limits.json
 
+# Wireless pendant for positioning the gantry, with pause/stop buttons for the
+# whole rig. See docs/JOYSTICK_PENDANT.md. Its moves are NOT fence-checked, and
+# nothing moves until lab.joystick.arm(). Needs the USB receiver plugged in, or
+# connect_all() reports a failure.
+# joystick:
+#   speed_mm_s: 10               # required: step speed until changed at the pendant
+#   max_speed_mm_s: 100          # required: the most the pendant can select
+#   inverted_axes: []            # e.g. [Y] to reverse that axis's wheel direction
+#   connect_timeout_s: 25        # the idle receiver leaves USB for ~10 s at a time
+
 # OD2000 / WTT12L PowerProx rangefinders, via an ifm AL1342 IO-Link master.
 # Add one block per sensor in use — od2000 and wtt12l use the same shape,
 # paired with laguna.rangefinder.OD2000Rangefinder / WTT12LRangefinder.

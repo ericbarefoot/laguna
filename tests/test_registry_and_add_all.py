@@ -75,7 +75,7 @@ class TestRegistry:
     def test_covers_the_documented_subsystems(self):
         assert set(SUBSYSTEM_REGISTRY) == {
             "gantry", "weir", "gauge", "flow", "gocator",
-            "od2000", "wtt12l", "pi_cameras", "dslr_cameras",
+            "od2000", "wtt12l", "pi_cameras", "dslr_cameras", "joystick",
         }
 
     def test_mqtt_is_deliberately_not_registered(self):
@@ -149,6 +149,7 @@ class TestFromConfigAcrossEveryRegistrySubsystem:
             "wtt12l": {"topic": "laguna/wtt12l", "al1342_host": "192.168.1.251"},
             "gantry": {"axes": [{"name": "X", "index": 1}]},
             "gocator": {"ip": "192.168.1.10"},
+            "joystick": {"speed_mm_s": 10, "max_speed_mm_s": 100},
         }
         path = tmp_path / "cfg.yaml"
         path.write_text(yaml.safe_dump(cfg))
