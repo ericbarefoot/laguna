@@ -812,6 +812,24 @@ def test_halt_during_gantry_rearm_survives_the_relaunched_link(rig, monkeypatch)
     assert rig.gantry.halted == "stop"
 
 
+def test_enabling_motion_does_not_try_to_restore_limits_through_the_old_gate(rig, backup, monkeypatch):
+    """That agent still refuses limit writes: restoring there only raised a false alarm."""
+    limits_off(rig)
+    rig.gantry._safe_mode = True  # as after a crash and a new connection
+    monkeypatch.setattr("laguna.robot.macron.controller.PiGantryConnection", type(rig.conn))
+    connected, restore = [], rig.gantry._limit_override.restore
+    open_link = rig.gantry._open_link
+    monkeypatch.setattr(rig.gantry, "_open_link", lambda: (connected.append(1), open_link())[1])
+
+    def restoring():
+        assert connected, "restored through the old connection"
+        return restore()
+
+    monkeypatch.setattr(rig.gantry._limit_override, "restore", restoring)
+    rig.gantry.set_safe_mode(False)
+    assert_limits_real(rig, backup)
+
+
 # -- through a real FlumeLab (simulated hardware) --------------------------
 
 

@@ -590,23 +590,26 @@ def test_step_past_a_soft_limit_is_refused_but_stays_in_manual_mode(rig, ticks, 
     assert rig.moves()[-1] == f"A1 BMT {100 - ticks}"
 
 
-def test_axis_already_past_a_limit_may_step_back_in(rig):
+@pytest.mark.parametrize("ticks", [1, -1])
+@pytest.mark.parametrize("speed", [SpeedKnob.P2, SpeedKnob.P5])  # 1 mm ends outside, 10 mm inside
+def test_outside_the_limits_nothing_moves_until_they_are_off(rig, ticks, speed):
     rig.limits["A1 PLT"] = 95.0
-    rig.click(1)
-    assert rig.moves() == []
-    rig.pendant.turn_speed_knob(SpeedKnob.P5)  # 10 mm: ends inside
-    rig.click(-1)
-    rig.settle()
-    assert rig.moves()[-1] == "A1 BMT 90"
-
-
-def test_a_step_back_in_that_ends_outside_is_refused_with_advice(rig):
-    """The controller refuses it too, but as an error that ends manual mode."""
-    rig.limits["A1 PLT"] = 95.0
-    rig.click(-1)
+    rig.pendant.turn_speed_knob(speed)
+    rig.click(ticks)
     assert rig.moves() == []
     assert rig.jog.manual
-    assert "larger step in" in rig.jog.get_status()["last_error"]
+    assert "Switch the limits off" in rig.jog.get_status()["last_error"]
+    rig.limits["A1 PLT"] = 1e5  # off
+    rig.click(-1)
+    rig.settle()
+    assert "BMT" in rig.moves()[-1]
+
+
+def test_an_axis_resting_on_its_limit_may_step_back_in(rig):
+    rig.limits["A1 PLT"] = 99.985  # the position reads back a little past it
+    rig.click(-1)
+    rig.settle()
+    assert rig.moves()[-1] == "A1 BMT 99"
 
 
 def test_label_says_con_whenever_the_wheel_is_dead(rig):

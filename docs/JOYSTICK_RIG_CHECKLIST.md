@@ -22,7 +22,8 @@ the keyboard.
 Do them in this order. "Last done" is the date it last passed on the rig, and the
 commit it was tested with. **Repeat** marks a check whose code has changed since:
 after `d3aa952`, commits `d1b6e4a` and `cd83f6a` changed Start/Pause, arming, move
-speed and how an experiment resumes.
+speed and how an experiment resumes; a later one refuses every step from outside
+the soft limits.
 
 | # | Check | Expect | Last done |
 |---|---|---|---|
@@ -32,12 +33,12 @@ speed and how an experiment resumes.
 | 4 | Stop during a step | Stops. Reset, then the keyboard, then Macro-1 are needed to move again | 2026-12-30, `d3aa952`. **Repeat** |
 | 5 | Fn + Stop during a step | The same, with a harder stop | 2026-12-30, `d3aa952`. **Repeat** |
 | 6 | A step past a soft limit | Refused; the opposite direction still works | 2026-12-30, `d3aa952`. |
-| 7 | Pendant switched off in manual mode | Manual mode ends. Back on, the wheel is dead until Macro-1 | not yet |
-| 8 | Pendant switched off **during** a slow 10 mm step | The step finishes, then nothing more | not yet |
-| 9 | Receiver unplugged in manual mode, then plugged back in | As 7 | not yet |
+| 7 | Pendant switched off in manual mode | Manual mode ends. Back on, the wheel is dead until Macro-1 | 2026-12-30, `9697cc4` |
+| 8 | Pendant switched off **during** a slow 10 mm step | The step finishes, then nothing more | 2026-12-30, `9697cc4` |
+| 9 | Receiver unplugged in manual mode, then plugged back in | As 7 | 2026-12-30, `9697cc4` |
 | 10 | `lab.start(600)`, Start/Pause, Macro-1, move, Macro-1, Start/Pause | The experiment resumes with its clock where it stopped | 2026-12-30, `d3aa952`. **Repeat** |
-| 11 | `lab.pause(reason="test")` during an experiment, then Start/Pause | Refused until Macro-1 has been pressed twice | not yet |
-| 12 | Note `lab.gantry.cmd.get_speed(lab.gantry.x)`, step X at another speed, leave manual mode, read it again | The first value is back | not yet |
+| 11 | `lab.pause(reason="test")` during an experiment, then Start/Pause | Refused until Macro-1 has been pressed twice | 2026-12-30, `a690f10` |
+| 12 | Note `lab.gantry.cmd.get_speed(lab.gantry.x)`, step X at another speed, leave manual mode, read it again | The first value is back | 2026-12-30, `9697cc4` |
 
 ## Soft limits off
 
@@ -47,8 +48,8 @@ Needs `gantry.soft_limit_backup_file` in the config.
 | # | Check | Expect | Last done |
 |---|---|---|---|
 | 13 | Fn + Macro-10 on, step past a limit, step back inside, Fn + Macro-10 off | LCD label `MPG`, then `STP`. The log says `Soft limits restored and confirmed` | 2026-12-30, `d3aa952`. |
-| 14 | As 13, but switch limits back on while still outside, then step back in | Unknown: note what the controller does | not yet |
-| 15 | Limits off, nothing moving, `kill -9` the program. Start it again and enable motion | The log says the limits were restored; a step past one is refused | not yet |
+| 14 | As 13, but switch limits back on while still outside, then try to step either way | Nothing moves when they return. Every step is refused, in or out, until the limits are off again | 2026-12-30, `9697cc4`: nothing moved, 1 mm steps refused both ways. **Repeat** with a 10 mm step in |
+| 15 | Limits off, nothing moving, `kill -9` the program. Start it again and enable motion | The log says the limits were restored; a step past one is refused | 2026-12-30, `a690f10`: limits restored and read back. The step past one was not tried |
 
 For 15: `kill -9` skips the normal shutdown, so the brakes stay released with the
 motors holding the axes, and the limits stay off until the program next enables
