@@ -99,6 +99,9 @@ _STALE_POLL_S = 0.5
 _HALT_SETTLE_S = 1.0
 #: One position query per this interval; see "Move-completion polling" in commands.py.
 _POSITION_POLL_S = 0.5
+#: The pendant draws over the LCD by itself: Macro-1 is also its Feed+ button and
+#: brings up "F:0" (seen 2026-12-30). Sending the screen again takes it back.
+_REDRAW_S = 0.3
 #: After a cut-short step, keep watching that axis this long: it is still slowing down.
 _SETTLE_WATCH_S = 5.0
 #: How long close() waits for a step in progress.
@@ -186,6 +189,7 @@ class StepJogController:
         self._mode = DisplayMode.CON
         self._dirty = False  # LCD needs a redraw
         self._drawn: tuple[DisplayMode, bool] | None = None
+        self._drawn_at = -math.inf
         self._axis: str | None = None
         self._held: set[Button] = set()
         self._move: Any = None
@@ -350,7 +354,8 @@ class StepJogController:
         with contextlib.suppress(SnapMotionError):  # already logged; tried again later
             self._return_speeds()
         self._follow_position()
-        if self._dirty or self._drawn != self._screen():
+        overdue = self._pendant.connected and time.monotonic() - self._drawn_at >= _REDRAW_S
+        if self._dirty or overdue or self._drawn != self._screen():
             self._draw()
 
     # -- arming ------------------------------------------------------------
@@ -945,6 +950,7 @@ class StepJogController:
         if self._axis == _SPEED_KNOB_AXIS:
             values = [self._speed / _MM_PER_M, self._max_speed / _MM_PER_M, 0.0]
         self._drawn = label, limits_off = self._screen()
+        self._drawn_at = time.monotonic()
         self._pendant.write_display(label, values, numbered=limits_off)
 
     def _screen(self) -> tuple[DisplayMode, bool]:

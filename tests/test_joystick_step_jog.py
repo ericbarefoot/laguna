@@ -612,6 +612,20 @@ def test_an_axis_resting_on_its_limit_may_step_back_in(rig):
     assert rig.moves()[-1] == "A1 BMT 99"
 
 
+def test_screen_is_sent_again_because_the_pendant_draws_over_it(rig, monkeypatch):
+    monkeypatch.setattr(step_jog, "_REDRAW_S", 0.0)
+    before = len(rig.pendant.displays)
+    rig.jog.update(0.0)
+    rig.jog.update(0.0)
+    assert len(rig.pendant.displays) >= before + 2
+    assert rig.pendant.displays[-1][0] is DisplayMode.STEP
+    rig.pendant.power_off()
+    rig.jog.update(0.0)
+    after = len(rig.pendant.displays)
+    rig.jog.update(0.0)
+    assert len(rig.pendant.displays) == after  # nobody there to see it
+
+
 def test_label_is_a_bare_percentage_outside_manual_mode(rig):
     rig.gantry.pause()
     rig.jog.update(0.0)
