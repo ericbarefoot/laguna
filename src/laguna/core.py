@@ -451,8 +451,11 @@ class FlumeLab:
 
         Refuses unless the rig is RUNNING, for the same reason as
         :meth:`start`: the clock would run while every scheduled action was
-        refused. A refusal starts nothing, writes nothing, and leaves any
-        existing checkpoint file where it is.
+        refused. A refusal starts nothing and leaves an existing checkpoint
+        file where it is, unless the halt lands while the checkpoint is being
+        opened: with ``resume=False`` the old file is then already renamed to
+        ``.bak`` (never deleted). Like start(), it also refuses once a run
+        has begun on this FlumeLab, even a finished one.
 
         Args:
             resume: If True, reload a previous checkpoint file rather than
@@ -467,7 +470,7 @@ class FlumeLab:
 
         Raises:
             RuntimeError: If the rig is PAUSED, STOPPED or ESTOPPED, or a run
-                is already under way on this FlumeLab.
+                has already begun on this FlumeLab.
         """
         # Before the CheckpointStore, which moves an existing checkpoint aside.
         refusal = self._start_refusal("lab.experiment()")
@@ -603,14 +606,17 @@ class FlumeLab:
             entry_point: The call being refused, named in the recovery advice.
         """
         state = self._safety_state
-        begun = self.clock.is_running
+        # experiment() stops the clock on exit, so the clock alone would let a
+        # second run in to overwrite this run's start time in run.json.
+        begun = self.clock.is_running or self.run.started_wall is not None
+        over = state is SafetyState.STOPPED or self.run.ended_wall is not None
         new_run = "For a new run, call lab.disconnect_all() and create a new FlumeLab."
         if state is SafetyState.RUNNING:
             if begun:
                 return f"Cannot start: a run has already begun on this FlumeLab. {new_run}"
             return None
-        if begun and state is SafetyState.STOPPED:
-            return f"Cannot start: the rig is STOPPED and its run is over. {new_run}"
+        if begun and over:
+            return f"Cannot start: the rig is {state.name} and its run is over. {new_run}"
         if state is SafetyState.PAUSED:
             recovery = "lab.resume()"
         else:

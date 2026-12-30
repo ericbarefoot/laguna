@@ -286,8 +286,34 @@ class TestExperimentContextManager:
 
         monkeypatch.setattr(core, "CheckpointStore", halt_then_load)
 
+        Path("cp.json").write_text('{"events": [1]}')
+
         with pytest.raises(RuntimeError, match="ESTOPPED"):
             with lab.experiment(checkpoint_file="cp.json"):
                 pass
 
         assert not lab.clock.is_running and not _manifests()
+        kept = [p.read_text() for p in Path(".").glob("cp.json*")]
+        assert kept == ['{"events": [1]}'], "the old checkpoint must survive, if only as .bak"
+
+    @pytest.mark.parametrize("verb", [None, "pause", "end_run", "estop"])
+    @pytest.mark.parametrize("entry_point", ["start", "experiment"])
+    def test_a_second_run_is_refused_after_the_block_has_exited(self, entry_point, verb):
+        """It would reuse the run_id and overwrite run.json's started_wall."""
+        lab, _ = _lab()
+        with lab.experiment(checkpoint_file="cp.json"):
+            pass
+        if verb:
+            getattr(lab, verb)()
+        (manifest,) = _manifests()
+        before = manifest.read_text()
+
+        with pytest.raises(RuntimeError, match="new FlumeLab") as err:
+            if entry_point == "start":
+                lab.start(0.3)
+            else:
+                with lab.experiment(checkpoint_file="cp.json"):
+                    pass
+
+        assert "resume()" not in str(err.value), "there is no run left to continue"
+        assert manifest.read_text() == before

@@ -95,9 +95,10 @@ them into a dated release section when you cut a version.
   `estop()`, or `estop()` then `rearm()`, they used to log "Experiment started" and run the clock while every
   scheduled action was refused, so experiment time passed and nothing was collected. They now raise `RuntimeError`
   before starting or writing anything (`experiment()` also leaves an existing checkpoint file in place), and the
-  message names the state and what to call (`lab.resume()`, or `lab.rearm()` and then `lab.resume()`). `start()` also
-  refuses, without changing the first run's duration, once a run has begun on that `FlumeLab`: create a new one for
-  the next run. A halt landing while `start()` is under way no longer uses up the actions due at T=0.
+  message names the state and what to call (`lab.resume()`, or `lab.rearm()` and then `lab.resume()`). Both also
+  refuse once a run has begun on that `FlumeLab`, even a finished one: a second run used to overwrite the first one's
+  duration, or its start time in `run.json`. Create a new `FlumeLab` for the next run. A halt landing while `start()`
+  is under way no longer uses up the actions due at T=0.
 - **`resume()` straight after `pause()` restarts the schedule.** The stopped scheduler loop takes up to one poll to
   exit; `resume()` saw it as still running, started no new one and reported `RUNNING` while nothing was collected. It
   now waits for the old loop first.
