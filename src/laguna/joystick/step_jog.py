@@ -23,7 +23,10 @@ short cannot carry on next to the operator.
 
 The LCD label is honest about the wheel: STP means it can move the gantry, CON
 that it is off in manual mode, a bare percentage that this is not manual mode,
-RESET that a stop or e-stop needs the Reset button. Rows named X1, Y1, Z1 mean
+RESET that a stop or e-stop needs the Reset button. Macro-1 is also the
+pendant's Feed+ button, which makes it show "F:" and a number over the label;
+nothing we send reliably removes that, so the number is honest too: the jog
+speed in mm/s while the wheel can move the gantry, 0 while it cannot. Rows named X1, Y1, Z1 mean
 soft limits are off. The pendant freezes its LCD while the axis knob is
 OFF, so there the buttons that make the wheel more dangerous (Macro-1 on, Step,
 soft limits off) are ignored: their effect could not be seen.
@@ -99,8 +102,7 @@ _STALE_POLL_S = 0.5
 _HALT_SETTLE_S = 1.0
 #: One position query per this interval; see "Move-completion polling" in commands.py.
 _POSITION_POLL_S = 0.5
-#: The pendant draws over the LCD by itself: Macro-1 is also its Feed+ button and
-#: brings up "F:0" (seen 2026-12-30). Sending the screen again takes it back.
+#: Send the screen again this often: it travels by radio and may not arrive.
 _REDRAW_S = 0.3
 #: After a cut-short step, keep watching that axis this long: it is still slowing down.
 _SETTLE_WATCH_S = 5.0
@@ -188,7 +190,7 @@ class StepJogController:
         self._last_error: str | None = None
         self._mode = DisplayMode.CON
         self._dirty = False  # LCD needs a redraw
-        self._drawn: tuple[DisplayMode, bool] | None = None
+        self._drawn: tuple[DisplayMode, bool, int] | None = None
         self._drawn_at = -math.inf
         self._axis: str | None = None
         self._held: set[Button] = set()
@@ -682,7 +684,9 @@ class StepJogController:
         halted = self._rig.halted
         if self._manual and halted not in (STOP, ESTOP):
             self._start_pause_in_manual(trusted)
-        elif halted is None or self._recovering:  # during a resume, a press means "no, stop"
+        elif halted is None or self._recovering or self._rig.clock_running:
+            # During a resume, a press means "no, stop". An experiment started on a
+            # rig still paused after a Reset runs its clock: that is to be paused too.
             self._halt(PAUSE)
         elif halted == PAUSE:
             if not self._may_recover("resume", trusted):
@@ -949,19 +953,20 @@ class StepJogController:
         values = self._coords_m
         if self._axis == _SPEED_KNOB_AXIS:
             values = [self._speed / _MM_PER_M, self._max_speed / _MM_PER_M, 0.0]
-        self._drawn = label, limits_off = self._screen()
+        self._drawn = label, limits_off, feed = self._screen()
         self._drawn_at = time.monotonic()
-        self._pendant.write_display(label, values, numbered=limits_off)
+        self._pendant.write_display(label, values, numbered=limits_off, feed=feed)
 
-    def _screen(self) -> tuple[DisplayMode, bool]:
-        """The label to show, and whether to mark the axes because soft limits are off."""
+    def _screen(self) -> tuple[DisplayMode, bool, int]:
+        """The label, whether to mark the axes because soft limits are off, and the F: number."""
         if self._rig.halted in (STOP, ESTOP):
             label = DisplayMode.RESET
         elif not self.manual:
             label = DisplayMode.PERCENT
         else:
             label = self._mode
-        return label, self._gantry.soft_limits_overridden
+        feed = max(1, round(self._speed)) if self._live else 0  # 0.5 mm/s must not read as off
+        return label, self._gantry.soft_limits_overridden, feed
 
     def _report(self, error: BaseException) -> None:
         self._last_error = str(error)

@@ -849,6 +849,15 @@ def lab_rig(tmp_path, monkeypatch):
     lab.disconnect_all()
 
 
+def test_start_pause_pauses_an_experiment_whose_rig_says_it_is_paused(lab_rig):
+    """Its clock is running, so a press means pause, whoever made the older pause (rig, 2026-12-30)."""
+    lab = lab_rig.lab
+    lab.pause(reason="a script")
+    lab.clock.start()
+    press(lab_rig, Button.START)
+    assert lab.clock.is_paused
+
+
 def test_start_pause_pauses_and_resumes_a_running_experiment(lab_rig):
     lab = lab_rig.lab
     lab.start(duration=60.0)

@@ -116,6 +116,12 @@ def test_display_encoding_matches_bytes_verified_on_the_lcd():
     ]
 
 
+def test_display_feed_number():
+    reports = encode_display(DisplayMode.STEP, [0, 0, 0], feed=111)
+    payload = b"".join(r[1:] for r in reports)
+    assert payload[16:18] == (111).to_bytes(2, "little")  # as F:111 on the pendant
+
+
 @pytest.mark.parametrize(
     ("mode", "numbered", "flags"),
     [

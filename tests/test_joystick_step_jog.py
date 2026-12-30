@@ -428,7 +428,7 @@ def test_pendant_loss_ends_manual_mode_and_voids_buffered_clicks(rig):
 def test_display_shows_mode_and_position_in_metres(rig):
     rig.click()
     rig.settle()
-    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.101, 0.2, 0.01), False)
+    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.101, 0.2, 0.01), False, 5)
 
 
 @pytest.mark.parametrize("speed", [0, -1, float("inf"), float("nan")])
@@ -445,7 +445,7 @@ def test_knob_on_a_sets_speed_and_never_moves(rig):
         seen.append(rig.jog.get_status()["speed_mm_s"])
     assert seen == [10.0, 20.0, 30.0, 30.0, 20.0]
     assert rig.moves() == []
-    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.02, 0.03, 0.0), False)
+    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.02, 0.03, 0.0), False, 20)
 
 
 def test_chosen_speed_is_used_for_the_next_step(rig):
@@ -624,6 +624,24 @@ def test_screen_is_sent_again_because_the_pendant_draws_over_it(rig, monkeypatch
     after = len(rig.pendant.displays)
     rig.jog.update(0.0)
     assert len(rig.pendant.displays) == after  # nobody there to see it
+
+
+def test_feed_number_is_the_speed_only_while_the_wheel_is_live(rig):
+    """Macro-1 makes the pendant show F: and this number over the label."""
+
+    def feed():
+        rig.jog.update(0.0)
+        return rig.pendant.displays[-1][3]
+
+    assert feed() == 5
+    rig.jog._speed = 0.5
+    assert feed() == 1  # 0 would read as off
+    rig.pendant.press(Button.CONTINUOUS)
+    assert feed() == 0
+    rig.press_step()
+    assert feed() == 1
+    rig.press_manual()
+    assert feed() == 0
 
 
 def test_label_is_a_bare_percentage_outside_manual_mode(rig):

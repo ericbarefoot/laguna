@@ -181,7 +181,14 @@ The top of the LCD tells you what the wheel does:
 | `STP:2%` | Manual mode: a click moves the gantry |
 | `CON:2%` | Manual mode, wheel switched off by Start/Pause or Continuous |
 | `RESET` | Stopped or e-stopped: press Reset, then use the keyboard |
+| `F:0` | The wheel does nothing |
+| `F:5` | A click moves the gantry, at 5 mm/s |
 | `X1 Y1 Z1` instead of `X Y Z` | Soft limits are **off**, whatever the label says |
+
+Macro-1 is also the pendant's Feed+ button, so pressing it brings up `F:` and a
+number in place of the label. It can stay there; resending the label does not
+remove it. The number is therefore the jog speed, or 0 while the wheel is off
+(0.5 mm/s shows as 1). Macro-3 and Macro-4 bring up `S:` in the same way.
 
 The percentage is printed by the pendant itself and cannot be changed: 2, 5, 10
 and 30 % are the 1 mm, 10 mm, 100 mm and 1 m steps.

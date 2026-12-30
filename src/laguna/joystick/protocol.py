@@ -101,7 +101,7 @@ class ReportDecoder:
 
 
 def encode_display(
-    mode: DisplayMode, coordinates: Sequence[float], numbered: bool = False
+    mode: DisplayMode, coordinates: Sequence[float], numbered: bool = False, feed: int = 0
 ) -> list[bytes]:
     """Build the three feature reports that update the LCD.
 
@@ -109,6 +109,8 @@ def encode_display(
         mode: Mode label to show.
         coordinates: Exactly three values, shown to four decimal places.
         numbered: Name the rows X1, Y1, Z1 instead of X, Y, Z.
+        feed: Whole number for the "F:" and "S:" screens. The pendant shows F:
+            by itself, over the label, after Macro-1 (its Feed+ button).
 
     Returns:
         Three 8-byte feature reports, to be sent in order.
@@ -126,5 +128,5 @@ def encode_display(
         whole, fraction = divmod(round(abs(value) * 10000), 10000)
         sign = 0x8000 if value < 0 else 0
         payload += struct.pack("<HH", whole, fraction | sign)
-    payload += struct.pack("<HHx", 0, 0)  # feed rate, spindle speed, padding
+    payload += struct.pack("<HHx", feed, feed)  # feed rate, spindle speed, padding
     return [bytes([FEATURE_REPORT_ID]) + payload[i : i + 7] for i in range(0, 21, 7)]
