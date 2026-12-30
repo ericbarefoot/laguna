@@ -438,8 +438,14 @@ class TestFailedLaggedResume:
 
 class TestResumeAfterAnAbortedStart:
     def _aborted_start(self, lab):
-        """start() while PAUSED: the gate refuses the pre-roll, as an early pause would."""
-        lab.pause(reason="before start")
+        """Pause as start() gets under way, before the pre-roll has fired anything."""
+        write_manifest = lab.run.started
+
+        def pause_first():
+            lab.pause(reason="during start")
+            write_manifest()
+
+        lab.run.started = pause_first
         thread = lab.start(60)
         thread.join(timeout=2)
         assert not thread.is_alive()
@@ -450,7 +456,7 @@ class TestResumeAfterAnAbortedStart:
         lab.scheduler.at(0.0, lambda: seen.append(lab.clock.is_paused),
                          subsystem="flow", name="set")
         self._aborted_start(lab)
-        assert seen == [], "the gate should have refused the pre-roll"
+        assert seen == [], "the early pause should have prevented the pre-roll"
         pump.calls.clear()
 
         resumed = lab.resume()
