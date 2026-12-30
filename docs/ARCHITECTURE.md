@@ -146,9 +146,10 @@ the rig is already `ESTOPPED`, since that is the more severe tier; call
 #### Starting on a halted rig
 
 The scheduler refuses every action unless the rig is `RUNNING`, so
-`FlumeLab.start()` refuses to begin a run in any other state rather than let
-experiment time pass with nothing collected. It never resumes the rig for
-you.
+`FlumeLab.start()` and `FlumeLab.experiment()` refuse to begin a run in any
+other state rather than let experiment time pass with nothing collected. They
+never resume the rig for you. The table shows `start()`; `experiment()` follows
+the same recovery steps.
 
 | Rig state | No run begun yet | A run has already begun |
 |---|---|---|

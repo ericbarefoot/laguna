@@ -449,6 +449,11 @@ class FlumeLab:
         clock.elapsed(), etc. directly inside the with-block. A CheckpointStore
         is created automatically.
 
+        Refuses unless the rig is RUNNING, for the same reason as
+        :meth:`start`: the clock would run while every scheduled action was
+        refused. A refusal starts nothing, writes nothing, and leaves any
+        existing checkpoint file where it is.
+
         Args:
             resume: If True, reload a previous checkpoint file rather than
                 starting fresh.
@@ -459,13 +464,27 @@ class FlumeLab:
             ExperimentClock: The experiment's clock for this run. The
             checkpoint store is ``lab.checkpoint`` — it used to be created
             and then dropped, so nothing could ever record into it.
+
+        Raises:
+            RuntimeError: If the rig is PAUSED, STOPPED or ESTOPPED, or a run
+                is already under way on this FlumeLab.
         """
+        # Before the CheckpointStore, which moves an existing checkpoint aside.
+        refusal = self._start_refusal("lab.experiment()")
+        if refusal is not None:
+            raise RuntimeError(refusal)
         cp_path = checkpoint_file or self.config.get_value(
             "timing.checkpoint_file", "./experiment_checkpoint.json"
         )
         self.checkpoint = CheckpointStore(cp_path, resume=resume)
 
-        self.clock.start()
+        # Checked again with the clock started under the same lock hold, for a
+        # halt that landed meanwhile; see start().
+        with self._state_lock:
+            refusal = self._start_refusal("lab.experiment()")
+            if refusal is not None:
+                raise RuntimeError(refusal)
+            self.clock.start()
         self.run.started()
         self.event_log.log(
             0.0, "flume_lab", "experiment_start", notes=f"run_id={self.run.run_id}"
@@ -548,7 +567,7 @@ class FlumeLab:
         # and changes _spinup_gen, which tells the scheduler thread to stand
         # down. File writes stay outside, so an estop never queues behind them.
         with self._state_lock:
-            refusal = self._start_refusal()
+            refusal = self._start_refusal("lab.start()")
             if refusal is not None:
                 raise RuntimeError(refusal)
             self._spinup_abort.clear()
@@ -577,8 +596,12 @@ class FlumeLab:
         logger.info("  lab.disconnect_all() — clean shutdown when finished")
         return thread
 
-    def _start_refusal(self) -> Optional[str]:
-        """Why start() must refuse, with what to call instead; None if it may go ahead."""
+    def _start_refusal(self, entry_point: str) -> Optional[str]:
+        """Why a run must not begin, with what to call instead; None if it may.
+
+        Args:
+            entry_point: The call being refused, named in the recovery advice.
+        """
         state = self._safety_state
         begun = self.clock.is_running
         new_run = "For a new run, call lab.disconnect_all() and create a new FlumeLab."
@@ -599,7 +622,7 @@ class FlumeLab:
             )
         return (
             f"Cannot start: the rig is {state.name}, so no scheduled action would "
-            f"run and no data would be collected. Call {recovery}, then lab.start() again."
+            f"run and no data would be collected. Call {recovery}, then {entry_point} again."
         )
 
     def _resume_lag_s(self, name: str, subsystem: Any) -> float:

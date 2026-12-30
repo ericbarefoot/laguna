@@ -1,6 +1,6 @@
-"""``lab.start()`` must refuse a rig that is not RUNNING.
+"""``lab.start()`` and ``lab.experiment()`` must refuse a rig that is not RUNNING.
 
-It used to log "Experiment started" and run the clock and scheduler whatever
+They used to log "Experiment started" and run the clock and scheduler whatever
 the safety state, while the scheduler's gate refused every action: experiment
 time passed and nothing was collected.
 """
@@ -33,6 +33,15 @@ def _lab():
 def _call(lab, verbs):
     for verb in verbs:
         getattr(lab, verb)()
+
+
+def _wait(pred, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return False
 
 
 def _manifests():
@@ -199,8 +208,8 @@ class TestHaltDuringStart:
         real = lab._start_refusal
         halt = threading.Thread(target=getattr(lab, verb), daemon=True)
 
-        def check():
-            result = real()
+        def check(entry_point):
+            result = real(entry_point)
             halt.start()
             time.sleep(0.05)
             return result
@@ -211,3 +220,74 @@ class TestHaltDuringStart:
         monkeypatch.setattr(lab.run, "started", lambda: (halt.join(2), started()))
 
         self._assert_halted_with_nothing_lost(lab, fired, lab.start(0.3), state)
+
+
+class TestExperimentContextManager:
+    """lab.experiment() is the other way to begin a run, with the same gate."""
+
+    @pytest.mark.parametrize("verbs, state", HALTS.values(), ids=HALTS.keys())
+    def test_refused_on_a_halted_rig_and_leaves_no_trace(self, verbs, state):
+        lab, fired = _lab()
+        checkpoint = Path("cp.json")
+        checkpoint.write_text('{"events": []}')
+        _call(lab, verbs)
+        log = Path(lab.event_log._path)
+        before = log.read_text()
+        entered = []
+
+        with pytest.raises(RuntimeError, match=state.name) as err:
+            with lab.experiment(checkpoint_file=str(checkpoint)):
+                entered.append(True)
+
+        assert "lab.resume(), then lab.experiment() again" in str(err.value)
+        assert entered == [] and fired == []
+        assert lab.safety_state is state
+        assert not lab.clock.is_running and lab.clock.elapsed() == 0.0
+        assert lab.run.started_wall is None and not _manifests()
+        assert log.read_text() == before
+        assert [p.name for p in Path(".").glob("cp.json*")] == ["cp.json"], (
+            "the checkpoint of the run to recover was moved aside"
+        )
+
+    @pytest.mark.parametrize("verbs", [
+        [], ["estop", "rearm", "resume"],
+    ], ids=["fresh", "recovered"])
+    def test_collects_everything_on_a_running_rig(self, verbs):
+        lab, fired = _lab()
+        _call(lab, verbs)
+
+        with lab.experiment(checkpoint_file="cp.json"):
+            lab.scheduler.run(0.3)
+
+        assert _wait(lambda: len(fired) == 3)
+
+    def test_refused_while_a_run_is_under_way(self):
+        lab, _ = _lab()
+        thread = lab.start(60)
+
+        with pytest.raises(RuntimeError, match="already begun"):
+            with lab.experiment(checkpoint_file="cp.json"):
+                pass
+
+        assert lab.clock.is_running and not lab.clock.is_paused
+        assert lab.run.ended_wall is None, "the first run was closed out"
+        lab.estop()
+        thread.join(timeout=2)
+
+    def test_a_halt_while_the_checkpoint_loads_is_refused(self, monkeypatch):
+        import laguna.core as core
+
+        lab, _ = _lab()
+        real = core.CheckpointStore
+
+        def halt_then_load(*args, **kwargs):
+            lab.estop()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(core, "CheckpointStore", halt_then_load)
+
+        with pytest.raises(RuntimeError, match="ESTOPPED"):
+            with lab.experiment(checkpoint_file="cp.json"):
+                pass
+
+        assert not lab.clock.is_running and not _manifests()

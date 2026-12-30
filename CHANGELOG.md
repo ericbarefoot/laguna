@@ -91,10 +91,11 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
-- **`lab.start()` refuses a rig that is not `RUNNING`.** After `pause()`, `end_run()`, `estop()`, or `estop()` then
-  `rearm()`, it used to log "Experiment started" and run the clock while every scheduled action was refused, so
-  experiment time passed and nothing was collected. It now raises `RuntimeError` before starting or writing anything,
-  and the message names the state and what to call (`lab.resume()`, or `lab.rearm()` and then `lab.resume()`). It also
+- **`lab.start()` and `lab.experiment()` refuse a rig that is not `RUNNING`.** After `pause()`, `end_run()`,
+  `estop()`, or `estop()` then `rearm()`, they used to log "Experiment started" and run the clock while every
+  scheduled action was refused, so experiment time passed and nothing was collected. They now raise `RuntimeError`
+  before starting or writing anything (`experiment()` also leaves an existing checkpoint file in place), and the
+  message names the state and what to call (`lab.resume()`, or `lab.rearm()` and then `lab.resume()`). `start()` also
   refuses, without changing the first run's duration, once a run has begun on that `FlumeLab`: create a new one for
   the next run. A halt landing while `start()` is under way no longer uses up the actions due at T=0.
 - **`resume()` straight after `pause()` restarts the schedule.** The stopped scheduler loop takes up to one poll to
