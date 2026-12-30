@@ -34,6 +34,7 @@ FEATURE_REPORT_ID = 0x06
 # value deliberately map to nothing.
 AXIS_CODES = {0x11: "X", 0x12: "Y", 0x13: "Z", 0x14: "A"}
 _MAX_COORDINATE = 0xFFFF
+_NUMBERED_AXES = 0x80
 
 
 class ReportDecoder:
@@ -99,12 +100,17 @@ class ReportDecoder:
         return events
 
 
-def encode_display(mode: DisplayMode, coordinates: Sequence[float]) -> list[bytes]:
+def encode_display(
+    mode: DisplayMode, coordinates: Sequence[float], numbered: bool = False, feed: int = 0
+) -> list[bytes]:
     """Build the three feature reports that update the LCD.
 
     Args:
         mode: Mode label to show.
         coordinates: Exactly three values, shown to four decimal places.
+        numbered: Name the rows X1, Y1, Z1 instead of X, Y, Z.
+        feed: Whole number for the "F:" and "S:" screens. The pendant shows F:
+            by itself, over the label, after Macro-1 (its Feed+ button).
 
     Returns:
         Three 8-byte feature reports, to be sent in order.
@@ -114,12 +120,13 @@ def encode_display(mode: DisplayMode, coordinates: Sequence[float]) -> list[byte
     """
     if len(coordinates) != 3:
         raise ValueError(f"need 3 coordinates, got {len(coordinates)}")
-    payload = struct.pack("<HBB", 0xFDFE, 0xFE, DisplayMode(mode))
+    flags = DisplayMode(mode) | (_NUMBERED_AXES if numbered else 0)
+    payload = struct.pack("<HBB", 0xFDFE, 0xFE, flags)
     for value in coordinates:
         if not math.isfinite(value) or abs(value) >= _MAX_COORDINATE:
             raise ValueError(f"coordinate cannot be displayed: {value!r}")
         whole, fraction = divmod(round(abs(value) * 10000), 10000)
         sign = 0x8000 if value < 0 else 0
         payload += struct.pack("<HH", whole, fraction | sign)
-    payload += struct.pack("<HHx", 0, 0)  # feed rate, spindle speed, padding
+    payload += struct.pack("<HHx", feed, feed)  # feed rate, spindle speed, padding
     return [bytes([FEATURE_REPORT_ID]) + payload[i : i + 7] for i in range(0, 21, 7)]

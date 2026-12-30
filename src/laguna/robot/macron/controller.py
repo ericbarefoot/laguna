@@ -54,6 +54,8 @@ logger = logging.getLogger(__name__)
 # by the debug-patch Theta skip in move_to() (see its comment there). Needed
 # because mm/degree values round-trip through raw controller units and back.
 _POSITION_EPSILON_MM = 1e-3
+#: How far past a soft limit an axis resting on it may read.
+_LIMIT_NOISE_MM = 0.05
 
 _NAMED_AXES = {
     "X": X_AXIS,
@@ -683,9 +685,13 @@ class GantryController:
 
     def disconnect(self) -> None:
         """Close the connection to the Snap2Motion controller."""
-        self._permission_losses += 1
         if self._is_connected and not self._safe_mode:
             self._restore_soft_limits_now()
+        self._close_link()
+
+    def _close_link(self) -> None:
+        """Disconnect without touching the soft limits."""
+        self._permission_losses += 1
         self._connection.disconnect()
         self._is_connected = False
 
@@ -1244,8 +1250,9 @@ class GantryController:
 
         Raises:
             ValueError: Unknown axis, or a non-finite delta/speed.
-            SoftLimitExceeded: The step would end past a soft limit, further
-                out than it started. Nothing moved.
+            SoftLimitExceeded: The step would end past a soft limit, or the
+                axis is already outside one, whichever way it heads. Nothing
+                moved.
             SnapMotionError: If not connected, or safe_mode is on.
             MotionHalted: If the gantry is halted.
             MotionBusyError: If another motion operation is in progress.
@@ -1274,16 +1281,22 @@ class GantryController:
         )
 
     def _require_within_soft_limits(self, axis: Axis, start: float, target: float) -> None:
-        """Refuse a target past NLT/PLT, unless it heads back in from outside."""
+        """Refuse to end past NLT/PLT, or to move at all from outside them.
+
+        An axis outside its limits got there with the limits off, and has to
+        come back the same way: deliberately, not with a step like any other.
+        """
         if not self.cmd._is_linear(axis):
             return  # Theta has no limits, and reading them times out
-        if target < start:
-            limit = self.cmd.get_negative_limit(axis)
-            past = target < limit
-        else:
-            limit = self.cmd.get_positive_limit(axis)
-            past = target > limit
-        if past:
+        negative, positive = self.cmd.get_negative_limit(axis), self.cmd.get_positive_limit(axis)
+        if not negative - _LIMIT_NOISE_MM <= start <= positive + _LIMIT_NOISE_MM:
+            raise SoftLimitExceeded(
+                f"{axis.name} step refused: it is at {start:.3f} mm, outside its soft limits "
+                f"({negative:.3f} to {positive:.3f} mm). Switch the limits off, step back in, "
+                "and switch them on again"
+            )
+        if not negative <= target <= positive:
+            limit = negative if target < negative else positive
             raise SoftLimitExceeded(
                 f"{axis.name} step to {target:.3f} mm refused: soft limit is {limit:.3f} mm"
             )
@@ -1677,13 +1690,19 @@ class GantryController:
                 # never leave motion enabled because a brake write failed.
                 logger.error("set_safe_mode(True): could not stop/brake before gating: %s", exc)
             self._restore_soft_limits_now()  # limit writes are refused once the gate closes
+        elif self._is_connected and not self._safe_mode:
+            # Already enabled: the link may be relaunched below, and if that
+            # fails the limits would stay wide.
+            self._restore_soft_limits_now()
         self._safe_mode = enabled
         if hasattr(self._connection, "safe_mode"):
             self._connection.safe_mode = enabled
         if isinstance(self._connection, PiGantryConnection) and self._is_connected:
-            self.disconnect()
+            # Not disconnect(): the agent running now still has the old gate, so
+            # restoring soft limits through it would fail with a false alarm.
             # _open_link() releases the brakes and applies soft limits itself
             # when enabled=False (it checks self._safe_mode).
+            self._close_link()
             return self._open_link()
         if self._is_connected and not enabled:
             self._enable_and_release_brakes()

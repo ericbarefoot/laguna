@@ -105,7 +105,7 @@ def test_arming_moves_nothing_until_macro_1_is_pressed_afterwards():
     rig.press_step()
     rig.click()
     assert rig.moves() == []
-    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    assert rig.pendant.displays[-1][0] is DisplayMode.PERCENT
     rig.press_manual()
     assert rig.pendant.displays[-1][0] is DisplayMode.STEP
     rig.click()
@@ -198,7 +198,8 @@ def test_halt_buttons_work_armed_or_not_and_kill_the_wheel(buttons, halted, arme
     press(rig, *buttons)
     assert rig.gantry.halted == halted
     assert rig.jog.armed == (armed and halted == "pause")
-    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    dead = DisplayMode.CON if armed else DisplayMode.PERCENT
+    assert rig.pendant.displays[-1][0] is (dead if halted == "pause" else DisplayMode.RESET)
     rig.click()
     assert rig.moves() == []
 
@@ -486,14 +487,14 @@ def test_start_during_a_slow_resume_pauses_again(rig, monkeypatch):
 
 def test_override_toggles_and_shows_on_the_display(rig, backup):
     limits_off(rig)
-    assert rig.pendant.displays[-1][0] is DisplayMode.MPG
+    assert rig.pendant.displays[-1][::2] == (DisplayMode.STEP, True)
     assert backup.exists()
     rig.click()
     rig.settle()
     assert rig.moves()[-1] == "A1 BMT 101"
     press(rig, Button.FN, Button.MACRO_10)
     assert_limits_real(rig, backup)
-    assert rig.pendant.displays[-1][0] is DisplayMode.STEP
+    assert rig.pendant.displays[-1][::2] == (DisplayMode.STEP, False)
     assert rig.jog.armed
 
 
@@ -812,6 +813,32 @@ def test_halt_during_gantry_rearm_survives_the_relaunched_link(rig, monkeypatch)
     assert rig.gantry.halted == "stop"
 
 
+def test_enabling_motion_does_not_try_to_restore_limits_through_the_old_gate(rig, backup, monkeypatch):
+    """That agent still refuses limit writes: restoring there only raised a false alarm."""
+    limits_off(rig)
+    rig.gantry._safe_mode = True  # as after a crash and a new connection
+    monkeypatch.setattr("laguna.robot.macron.controller.PiGantryConnection", type(rig.conn))
+    connected, restore = [], rig.gantry._limit_override.restore
+    open_link = rig.gantry._open_link
+    monkeypatch.setattr(rig.gantry, "_open_link", lambda: (connected.append(1), open_link())[1])
+
+    def restoring():
+        assert connected, "restored through the old connection"
+        return restore()
+
+    monkeypatch.setattr(rig.gantry._limit_override, "restore", restoring)
+    rig.gantry.set_safe_mode(False)
+    assert_limits_real(rig, backup)
+
+
+def test_enabling_motion_again_restores_limits_before_a_relaunch_that_may_fail(rig, backup, monkeypatch):
+    limits_off(rig)
+    monkeypatch.setattr("laguna.robot.macron.controller.PiGantryConnection", type(rig.conn))
+    monkeypatch.setattr(rig.gantry, "_open_link", lambda: False)
+    assert rig.gantry.set_safe_mode(False) is False
+    assert_limits_real(rig, backup)
+
+
 # -- through a real FlumeLab (simulated hardware) --------------------------
 
 
@@ -828,6 +855,15 @@ def lab_rig(tmp_path, monkeypatch):
     yield SimpleNamespace(lab=lab, gantry=lab.gantry, pendant=pendant, jog=jog)
     lab.estop()
     lab.disconnect_all()
+
+
+def test_start_pause_pauses_an_experiment_whose_rig_says_it_is_paused(lab_rig):
+    """Its clock is running, so a press means pause, whoever made the older pause (rig, 2026-12-30)."""
+    lab = lab_rig.lab
+    lab.pause(reason="a script")
+    lab.clock.start()
+    press(lab_rig, Button.START)
+    assert lab.clock.is_paused
 
 
 def test_start_pause_pauses_and_resumes_a_running_experiment(lab_rig):

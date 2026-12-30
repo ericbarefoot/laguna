@@ -27,8 +27,8 @@ class FakePendant:
         self._axis_code = _AXIS_OFF
         self._speed_code = int(SpeedKnob.P2)
         self._held: list[Button] = []
-        #: Every successful display write, as (mode, coordinates).
-        self.displays: list[tuple[DisplayMode, tuple[float, ...]]] = []
+        #: Every successful display write, as (mode, coordinates, numbered, feed).
+        self.displays: list[tuple[DisplayMode, tuple[float, ...], bool, int]] = []
         self.is_open = False
 
     @property
@@ -56,12 +56,18 @@ class FakePendant:
             time.sleep(timeout_s)
         return events
 
-    def write_display(self, mode: DisplayMode, coordinates: Sequence[float]) -> bool:
+    def write_display(
+        self,
+        mode: DisplayMode,
+        coordinates: Sequence[float],
+        numbered: bool = False,
+        feed: int = 0,
+    ) -> bool:
         """Record a display update."""
-        encode_display(mode, coordinates)  # reject what the real driver rejects
+        encode_display(mode, coordinates, numbered, feed)  # reject what the real driver rejects
         if not self.is_open:
             return False
-        self.displays.append((mode, tuple(coordinates)))
+        self.displays.append((mode, tuple(coordinates), numbered, feed))
         return True
 
     def turn_axis_knob(self, axis: str | None) -> None:

@@ -272,7 +272,8 @@ class TestStartWithLag:
         time.sleep(0.15)
         assert lab.clock.is_paused and lab.clock.elapsed() < 0.01
         deadline = time.monotonic() + 2
-        while lab.clock.is_paused and time.monotonic() < deadline:
+        # The clock is released a moment before the schedule loop starts.
+        while (lab.clock.is_paused or not lab.scheduler.is_running) and time.monotonic() < deadline:
             time.sleep(0.01)
 
         assert seen["paused"] is True and seen["runtime"] < 0.01

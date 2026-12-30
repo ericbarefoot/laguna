@@ -104,11 +104,14 @@ class _Snap(FakeSnapConnection):
         if verb == "BMT":
             if self.bmt_error:
                 raise self.bmt_error
-            self.rig.position[prefix] = float(args[0])
+            target = float(args[0])
+            if prefix != "A6" and not self.rig.limits[f"{prefix} NLT"] <= target <= self.rig.limits[f"{prefix} PLT"]:
+                raise SnapMotionError(45)  # as the real one, whichever way the move heads
+            self.rig.position[prefix] = target
         if verb == "SPD":
             if args[0]:
                 self.rig.speeds[prefix] = float(args[0])
-            return f"{self.rig.speeds[prefix]:.6g}"
+            return f"{int(self.rig.speeds[prefix] * 1000) / 1000:.3f}"  # as the real one: cut, not rounded
         if verb in ("NLT", "PLT"):
             if args[0]:
                 if self.rig.limit_error:
@@ -357,6 +360,19 @@ def test_axis_speeds_are_put_back_when_manual_mode_ends(rig):
     assert rig.speeds == {"A1": 40.0, "A2": 40.0, "A5": 40.0}
 
 
+@pytest.mark.parametrize("speed", [0.5, 2.0, 20.0, 50.0, 100.0])
+def test_axis_speed_is_put_back_although_it_reads_back_cut_short(speed):
+    """2 mm/s is 0.13333 raw and reads back as 0.133, 1.995 mm/s (seen on the rig, 2026-12-30)."""
+    rig = Rig(gantry_kwargs={"mm_per_unit": 15.0}).start()
+    rig.speeds["A1"] = 3.0
+    rig.jog._speed = speed
+    rig.click()
+    rig.settle()
+    assert rig.speeds["A1"] == pytest.approx(speed / 15, rel=1e-4)
+    rig.press_manual()
+    assert rig.speeds["A1"] == 3.0
+
+
 def test_axis_speeds_are_put_back_only_after_the_step(rig):
     rig.click_slow()
     rig.press_manual()
@@ -412,7 +428,7 @@ def test_pendant_loss_ends_manual_mode_and_voids_buffered_clicks(rig):
 def test_display_shows_mode_and_position_in_metres(rig):
     rig.click()
     rig.settle()
-    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.101, 0.2, 0.01))
+    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.101, 0.2, 0.01), False, 5)
 
 
 @pytest.mark.parametrize("speed", [0, -1, float("inf"), float("nan")])
@@ -429,7 +445,7 @@ def test_knob_on_a_sets_speed_and_never_moves(rig):
         seen.append(rig.jog.get_status()["speed_mm_s"])
     assert seen == [10.0, 20.0, 30.0, 30.0, 20.0]
     assert rig.moves() == []
-    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.02, 0.03, 0.0))
+    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.02, 0.03, 0.0), False, 20)
 
 
 def test_chosen_speed_is_used_for_the_next_step(rig):
@@ -574,22 +590,77 @@ def test_step_past_a_soft_limit_is_refused_but_stays_in_manual_mode(rig, ticks, 
     assert rig.moves()[-1] == f"A1 BMT {100 - ticks}"
 
 
-def test_axis_already_past_a_limit_may_step_back_in(rig):
-    rig.limits["A1 PLT"] = 50.0
-    rig.click(1)
+@pytest.mark.parametrize("ticks", [1, -1])
+@pytest.mark.parametrize("speed", [SpeedKnob.P2, SpeedKnob.P5])  # 1 mm ends outside, 10 mm inside
+def test_outside_the_limits_nothing_moves_until_they_are_off(rig, ticks, speed):
+    rig.limits["A1 PLT"] = 95.0
+    rig.pendant.turn_speed_knob(speed)
+    rig.click(ticks)
     assert rig.moves() == []
+    assert rig.jog.manual
+    assert "Switch the limits off" in rig.jog.get_status()["last_error"]
+    rig.limits["A1 PLT"] = 1e5  # off
+    rig.click(-1)
+    rig.settle()
+    assert "BMT" in rig.moves()[-1]
+
+
+def test_an_axis_resting_on_its_limit_may_step_back_in(rig):
+    rig.limits["A1 PLT"] = 99.985  # the position reads back a little past it
     rig.click(-1)
     rig.settle()
     assert rig.moves()[-1] == "A1 BMT 99"
 
 
-def test_label_says_con_whenever_the_wheel_is_dead(rig):
+def test_screen_is_sent_again_because_the_pendant_draws_over_it(rig, monkeypatch):
+    monkeypatch.setattr(step_jog, "_REDRAW_S", 0.0)
+    before = len(rig.pendant.displays)
+    rig.jog.update(0.0)
+    rig.jog.update(0.0)
+    assert len(rig.pendant.displays) >= before + 2
+    assert rig.pendant.displays[-1][0] is DisplayMode.STEP
+    rig.pendant.power_off()
+    rig.jog.update(0.0)
+    after = len(rig.pendant.displays)
+    rig.jog.update(0.0)
+    assert len(rig.pendant.displays) == after  # nobody there to see it
+
+
+def test_feed_number_is_the_speed_only_while_the_wheel_is_live(rig):
+    """Macro-1 makes the pendant show F: and this number over the label."""
+
+    def feed():
+        rig.jog.update(0.0)
+        return rig.pendant.displays[-1][3]
+
+    assert feed() == 5
+    rig.jog._speed = 0.5
+    assert feed() == 1  # 0 would read as off
+    rig.pendant.press(Button.CONTINUOUS)
+    assert feed() == 0
+    rig.press_step()
+    assert feed() == 1
+    rig.press_manual()
+    assert feed() == 0
+
+
+def test_label_is_a_bare_percentage_outside_manual_mode(rig):
     rig.gantry.pause()
     rig.jog.update(0.0)
-    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    assert rig.pendant.displays[-1][0] is DisplayMode.PERCENT
     rig.gantry.resume()
-    rig.press_step()  # not armed: must not claim STP
-    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    rig.press_step()  # not in manual mode: must not claim STP
+    assert rig.pendant.displays[-1][0] is DisplayMode.PERCENT
+
+
+@pytest.mark.parametrize("halt", ["stop", "estop"])
+def test_label_says_reset_after_a_stop_from_anywhere_until_it_is_reset(rig, halt):
+    getattr(rig.gantry, halt)()  # not from the pendant
+    rig.jog.update(0.0)
+    assert rig.pendant.displays[-1][0] is DisplayMode.RESET
+    rig.gantry.rearm()
+    rig.jog.update(0.0)
+    assert rig.pendant.displays[-1][0] is DisplayMode.PERCENT
 
 
 def test_axes_the_gantry_does_not_have_are_skipped(query_now):

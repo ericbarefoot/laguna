@@ -56,6 +56,14 @@ class RigControls:
         )
 
     @property
+    def clock_running(self) -> bool:
+        """True while experiment time passes, or is about to, whatever the rig's state says."""
+        lab = self._lab
+        return lab is not None and bool(
+            lab.taking_gantry or (lab.clock.is_running and not lab.clock.is_paused)
+        )
+
+    @property
     def pause_acknowledged(self) -> bool:
         """True if the operator made the current pause, or has taken over since it.
 

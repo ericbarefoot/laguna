@@ -116,6 +116,25 @@ def test_display_encoding_matches_bytes_verified_on_the_lcd():
     ]
 
 
+def test_display_feed_number():
+    reports = encode_display(DisplayMode.STEP, [0, 0, 0], feed=111)
+    payload = b"".join(r[1:] for r in reports)
+    assert payload[16:18] == (111).to_bytes(2, "little")  # as F:111 on the pendant
+
+
+@pytest.mark.parametrize(
+    ("mode", "numbered", "flags"),
+    [
+        (DisplayMode.CON, False, 0x00),
+        (DisplayMode.PERCENT, False, 0x03),
+        (DisplayMode.RESET, False, 0x40),
+        (DisplayMode.STEP, True, 0x81),
+    ],
+)
+def test_display_flags(mode, numbered, flags):
+    assert encode_display(mode, [0, 0, 0], numbered)[0][4] == flags
+
+
 @pytest.mark.parametrize("bad", [[1, 2], [float("nan"), 0, 0], [0, 70000, 0]])
 def test_display_rejects_unshowable_values(bad):
     with pytest.raises(ValueError):

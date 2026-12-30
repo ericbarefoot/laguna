@@ -143,14 +143,23 @@ class Whb04bPendant:
             events += self._decoder.lose(DisconnectReason.READ_ERROR, str(exc))
         return events
 
-    def write_display(self, mode: DisplayMode, coordinates: Sequence[float]) -> bool:
+    def write_display(
+        self,
+        mode: DisplayMode,
+        coordinates: Sequence[float],
+        numbered: bool = False,
+        feed: int = 0,
+    ) -> bool:
         """Show a mode label and three coordinates on the LCD.
+
+        ``numbered`` names the rows X1, Y1, Z1 instead of X, Y, Z. ``feed`` is
+        shown only on the "F:" screen, which the pendant brings up by itself.
 
         Returns:
             False if nothing could be sent. A failed send also closes the
             receiver, and the next ``read()`` reports the disconnect.
         """
-        reports = encode_display(mode, coordinates)
+        reports = encode_display(mode, coordinates, numbered, feed)
         with self._lock:
             return self._write(reports)
 

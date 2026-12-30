@@ -4,6 +4,17 @@
 command no motion; `StepJogController` (below) does. The whole feature is
 tracked in issue #71.
 
+**Three things to know before using it:**
+
+- Its moves are **not fence-checked**.
+- Fn + Macro-10 also removes the soft limits. Nothing in software then stops an
+  axis before its mechanical end.
+- It is **not an e-stop**. It is a radio, and presses can be lost.
+
+[`example_17`](https://github.com/ericbarefoot/laguna/blob/develop/examples/example_17_pendant_positioning.py)
+is a ready-made session, with motion off by default. Work through the
+[on-rig checklist](JOYSTICK_RIG_CHECKLIST.md) before relying on the pendant.
+
 ## Setup (Linux)
 
 Create `/etc/udev/rules.d/70-whb04b.rules`. The number matters: `uaccess` only
@@ -46,7 +57,9 @@ The 60 % and 100 % positions have no step.
   a power-off report can be missing and `connected` can stay true.
 - With the axis knob at OFF the LCD does not update, though buttons still send.
   Step and Fn + Macro-10 are therefore ignored there; halts are not.
-- The mode label and coordinates on the LCD are whatever the host last sent.
+- The mode label and coordinates on the LCD are whatever the host last sent. It
+  accepts no text, only a few fixed labels and three numbers. After `RESET` has
+  been shown, the `*` beside the selected axis stays partly erased for a while.
 - The pendant has no e-stop or dead-man switch.
 
 ## Using it
@@ -77,6 +90,10 @@ REPL stays free. The buttons work from `connect_all()` until `disconnect_all()`,
 including during an experiment. Disconnecting during a step cancels it by pausing
 the gantry.
 
+Start such a session with the environment's own `python`, not `conda run`, and end
+it with Ctrl-D. Ctrl-C under `conda run` ends conda and leaves Python running,
+still connected to the gantry and with motion still enabled.
+
 Under `simulate=True` the pendant is a `FakePendant`, scripted through
 `lab.joystick.pendant`. That cannot check axis directions, radio latency or how
 the real controller treats its soft limits.
@@ -93,8 +110,8 @@ the real controller treats its soft limits.
 | Step / Continuous | In manual mode: wheel moves the gantry / wheel does nothing |
 | Fn + Macro-10 | Soft limits off / on (manual mode, wheel live) |
 
-- **The pendant does not replace the hardware e-stop.** It is a radio, and
-  presses can be lost.
+- A step keeps moving after the press while the axis slows down: at least 48 mm
+  on X at 100 mm/s. Macro-1, Continuous and the knobs do not stop a step.
 - Start/Pause, Stop, Fn + Stop and Reset work whenever the joystick is connected,
   armed or not. They act on the whole rig: pump, valves, schedule, clock.
 - Resuming an experiment restarts its schedule, and with it scheduled motion.
@@ -156,10 +173,25 @@ entering and leaving manual mode.
 **After Stop or e-stop:** press Reset, then at the keyboard
 `lab.gantry.set_safe_mode(False)` and `lab.joystick.arm()`, then Macro-1.
 
-The LCD label tells you whether the wheel is live: `STP` (or `MPG`, limits off)
-means a click moves the gantry, `CON` means it does not. The percentage beside it
-is printed by the pendant itself and cannot be changed: 2, 5, 10 and 30 % are the
-1 mm, 10 mm, 100 mm and 1 m steps.
+The top of the LCD tells you what the wheel does:
+
+| LCD | Meaning |
+|---|---|
+| `2%`, no word | Not in manual mode: the wheel does nothing |
+| `STP:2%` | Manual mode: a click moves the gantry |
+| `CON:2%` | Manual mode, wheel switched off by Start/Pause or Continuous |
+| `RESET` | Stopped or e-stopped: press Reset, then use the keyboard |
+| `F:0` | The wheel does nothing |
+| `F:5` | A click moves the gantry, at 5 mm/s |
+| `X1 Y1 Z1` instead of `X Y Z` | Soft limits are **off**, whatever the label says |
+
+Macro-1 is also the pendant's Feed+ button, so pressing it brings up `F:` and a
+number in place of the label. It can stay there; resending the label does not
+remove it. The number is therefore the jog speed, or 0 while the wheel is off
+(0.5 mm/s shows as 1). Macro-3 and Macro-4 bring up `S:` in the same way.
+
+The percentage is printed by the pendant itself and cannot be changed: 2, 5, 10
+and 30 % are the 1 mm, 10 mm, 100 mm and 1 m steps.
 
 ## Step jog
 
@@ -193,8 +225,8 @@ not finish it.
 
 ## Soft limits off
 
-Fn + Macro-10 sets NLT/PLT of X, Y and Z to +/-100 m, and the LCD label changes
-from `STP` to `MPG`. **Nothing in software then stops an axis before its
+Fn + Macro-10 sets NLT/PLT of X, Y and Z to +/-100 m, and the LCD names the
+axes `X1 Y1 Z1`. **Nothing in software then stops an axis before its
 mechanical end.** It needs `gantry.soft_limit_backup_file` in the config.
 
 While limits are off only the pendant and the `*_unfenced` moves run; `move_to`,
@@ -209,6 +241,7 @@ from the backup file. Limits that already read as wide are never saved as the re
 ones: the override then refuses. If a restore cannot be confirmed the file stays and
 `arm()` refuses.
 
-Not yet checked on the real controller: that it accepts +/-100 m, what it does
-when limits return while an axis is outside them, and the key codes sent for
-Fn + Stop.
+The real controller accepts +/-100 m and restores the limits correctly. If they
+return while an axis is outside them, nothing moves (tested 2026-12-30), and the
+pendant then refuses **every** step of that axis, even back in. Switch the limits
+off again, step in, and switch them back on. See the [on-rig checklist](JOYSTICK_RIG_CHECKLIST.md).
