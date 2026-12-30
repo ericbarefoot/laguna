@@ -102,6 +102,9 @@ _POSITION_POLL_S = 0.5
 _SETTLE_WATCH_S = 5.0
 #: How long close() waits for a step in progress.
 _CLOSE_WAIT_S = 5.0
+#: The controller cuts SPD to three decimals of its raw unit, so a speed reads
+#: back up to 0.001 lower than it was set.
+_SPEED_READBACK_RAW = 0.002
 #: Between attempts to put axis speeds back.
 _SPEED_RETRY_S = 5.0
 
@@ -854,7 +857,8 @@ class StepJogController:
                 for name, (before, ours) in list(self._borrowed.items()):
                     axis = gantry.axis(name)
                     current = gantry.cmd.get_speed(axis)
-                    if any(math.isclose(current, speed, rel_tol=1e-3) for speed in ours):
+                    tolerance = gantry.cmd._delta_to_mm(axis, _SPEED_READBACK_RAW)
+                    if any(abs(current - speed) <= tolerance for speed in ours):
                         gantry.cmd.set_speed(axis, before)
                     del self._borrowed[name]
         except MotionBusyError as exc:

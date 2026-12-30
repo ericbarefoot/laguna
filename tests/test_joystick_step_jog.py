@@ -108,7 +108,7 @@ class _Snap(FakeSnapConnection):
         if verb == "SPD":
             if args[0]:
                 self.rig.speeds[prefix] = float(args[0])
-            return f"{self.rig.speeds[prefix]:.6g}"
+            return f"{int(self.rig.speeds[prefix] * 1000) / 1000:.3f}"  # as the real one: cut, not rounded
         if verb in ("NLT", "PLT"):
             if args[0]:
                 if self.rig.limit_error:
@@ -355,6 +355,19 @@ def test_axis_speeds_are_put_back_when_manual_mode_ends(rig):
     assert rig.speeds == {"A1": 5.0, "A2": 40.0, "A5": 5.0}
     rig.press_manual()
     assert rig.speeds == {"A1": 40.0, "A2": 40.0, "A5": 40.0}
+
+
+@pytest.mark.parametrize("speed", [0.5, 2.0, 20.0, 50.0, 100.0])
+def test_axis_speed_is_put_back_although_it_reads_back_cut_short(speed):
+    """2 mm/s is 0.13333 raw and reads back as 0.133, 1.995 mm/s (seen on the rig, 2026-12-30)."""
+    rig = Rig(gantry_kwargs={"mm_per_unit": 15.0}).start()
+    rig.speeds["A1"] = 3.0
+    rig.jog._speed = speed
+    rig.click()
+    rig.settle()
+    assert rig.speeds["A1"] == pytest.approx(speed / 15, rel=1e-4)
+    rig.press_manual()
+    assert rig.speeds["A1"] == 3.0
 
 
 def test_axis_speeds_are_put_back_only_after_the_step(rig):

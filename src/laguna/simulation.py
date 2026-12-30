@@ -174,7 +174,7 @@ class SimulatedSnapConnection:
         if verb == "SPD":
             if args:
                 axis["spd"] = float(args[0])
-            return f"{axis['spd']:.4f}"
+            return f"{int(axis['spd'] * 1000) / 1000:.3f}"  # the real one cuts here too
         if verb in ("BMT", "MVT"):               # absolute move
             if args:
                 axis["acp"] = float(args[0])
