@@ -60,12 +60,16 @@ STEP_SIZE_M = {
 
 
 class DisplayMode(IntEnum):
-    """Mode label shown on the pendant LCD. The host chooses it, not the pendant."""
+    """Mode label shown on the pendant LCD. The host chooses it, not the pendant.
+
+    The LCD takes no text, only fixed labels. There is also MPG (2), left out
+    because it does not appear together with X1, Y1, Z1 (seen 2026-12-30).
+    """
 
     CON = 0
     STEP = 1
-    MPG = 2
-    PERCENT = 3
+    PERCENT = 3  #: no word, only the percentage
+    RESET = 0x40
 
 
 class DisconnectReason(Enum):
@@ -160,6 +164,11 @@ class PendantInput(Protocol):
         """Return the events seen within ``timeout_s``; empty means nothing new."""
         ...
 
-    def write_display(self, mode: DisplayMode, coordinates: Sequence[float]) -> bool:
-        """Show a mode label and three coordinates. False if it could not be sent."""
+    def write_display(
+        self, mode: DisplayMode, coordinates: Sequence[float], numbered: bool = False
+    ) -> bool:
+        """Show a mode label and three coordinates. False if it could not be sent.
+
+        ``numbered`` names the rows X1, Y1, Z1 instead of X, Y, Z.
+        """
         ...

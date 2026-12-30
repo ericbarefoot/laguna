@@ -21,8 +21,10 @@ While the gantry is paused only these steps may move it: the halt latch stays
 tripped for everything else (see ``paused_permit``), so a survey that was cut
 short cannot carry on next to the operator.
 
-The LCD label is honest about the wheel: STP (or MPG) means it can move the
-gantry, CON that it cannot. The pendant freezes its LCD while the axis knob is
+The LCD label is honest about the wheel: STP means it can move the gantry, CON
+that it is off in manual mode, a bare percentage that this is not manual mode,
+RESET that a stop or e-stop needs the Reset button. Rows named X1, Y1, Z1 mean
+soft limits are off. The pendant freezes its LCD while the axis knob is
 OFF, so there the buttons that make the wheel more dangerous (Macro-1 on, Step,
 soft limits off) are ignored: their effect could not be seen.
 
@@ -47,8 +49,7 @@ another: nothing on the reading side may touch the wire or wait for the lock.
 
 With the axis knob on A the wheel moves nothing; it steps the move speed up or
 down instead, never above the maximum the caller gave. The LCD's first row then
-shows the speed and the second the maximum, both in m/s. The mode label reads
-MPG instead of STP while soft limits are off.
+shows the speed and the second the maximum, both in m/s.
 
 The LCD otherwise follows the controller's position counter (ACP), during moves
 and while decelerating after a halt too. That is one query every 0.5 s, the rate
@@ -184,6 +185,7 @@ class StepJogController:
         self._last_error: str | None = None
         self._mode = DisplayMode.CON
         self._dirty = False  # LCD needs a redraw
+        self._drawn: tuple[DisplayMode, bool] | None = None
         self._axis: str | None = None
         self._held: set[Button] = set()
         self._move: Any = None
@@ -348,7 +350,7 @@ class StepJogController:
         with contextlib.suppress(SnapMotionError):  # already logged; tried again later
             self._return_speeds()
         self._follow_position()
-        if self._dirty:
+        if self._dirty or self._drawn != self._screen():
             self._draw()
 
     # -- arming ------------------------------------------------------------
@@ -614,8 +616,8 @@ class StepJogController:
                         self._refuse("step_mode", "needs manual mode (Macro-1) and an axis selected")
                 case ButtonPressed(button=Button.CONTINUOUS):
                     self._mode, redraw = DisplayMode.CON, True
-                    # The label can only show limits-off in step mode, so
-                    # leaving it switches them back on.
+                    # Limits are off only for steps being made on purpose, so
+                    # leaving step mode switches them back on.
                     self._restore_due |= self._gantry.soft_limits_overridden
                 case WheelTurned(axis="A") if may_move and self.manual:
                     self._change_speed(event.ticks)
@@ -939,12 +941,21 @@ class StepJogController:
 
     def _draw(self) -> None:
         self._dirty = False
-        values, mode = self._coords_m, self._mode
+        values = self._coords_m
         if self._axis == _SPEED_KNOB_AXIS:
             values = [self._speed / _MM_PER_M, self._max_speed / _MM_PER_M, 0.0]
-        if mode is DisplayMode.STEP and self._gantry.soft_limits_overridden:
-            mode = DisplayMode.MPG
-        self._pendant.write_display(mode, values)
+        self._drawn = label, limits_off = self._screen()
+        self._pendant.write_display(label, values, numbered=limits_off)
+
+    def _screen(self) -> tuple[DisplayMode, bool]:
+        """The label to show, and whether to mark the axes because soft limits are off."""
+        if self._rig.halted in (STOP, ESTOP):
+            label = DisplayMode.RESET
+        elif not self.manual:
+            label = DisplayMode.PERCENT
+        else:
+            label = self._mode
+        return label, self._gantry.soft_limits_overridden
 
     def _report(self, error: BaseException) -> None:
         self._last_error = str(error)

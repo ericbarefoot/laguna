@@ -428,7 +428,7 @@ def test_pendant_loss_ends_manual_mode_and_voids_buffered_clicks(rig):
 def test_display_shows_mode_and_position_in_metres(rig):
     rig.click()
     rig.settle()
-    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.101, 0.2, 0.01))
+    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.101, 0.2, 0.01), False)
 
 
 @pytest.mark.parametrize("speed", [0, -1, float("inf"), float("nan")])
@@ -445,7 +445,7 @@ def test_knob_on_a_sets_speed_and_never_moves(rig):
         seen.append(rig.jog.get_status()["speed_mm_s"])
     assert seen == [10.0, 20.0, 30.0, 30.0, 20.0]
     assert rig.moves() == []
-    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.02, 0.03, 0.0))
+    assert rig.pendant.displays[-1] == (DisplayMode.STEP, (0.02, 0.03, 0.0), False)
 
 
 def test_chosen_speed_is_used_for_the_next_step(rig):
@@ -612,13 +612,23 @@ def test_an_axis_resting_on_its_limit_may_step_back_in(rig):
     assert rig.moves()[-1] == "A1 BMT 99"
 
 
-def test_label_says_con_whenever_the_wheel_is_dead(rig):
+def test_label_is_a_bare_percentage_outside_manual_mode(rig):
     rig.gantry.pause()
     rig.jog.update(0.0)
-    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    assert rig.pendant.displays[-1][0] is DisplayMode.PERCENT
     rig.gantry.resume()
-    rig.press_step()  # not armed: must not claim STP
-    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    rig.press_step()  # not in manual mode: must not claim STP
+    assert rig.pendant.displays[-1][0] is DisplayMode.PERCENT
+
+
+@pytest.mark.parametrize("halt", ["stop", "estop"])
+def test_label_says_reset_after_a_stop_from_anywhere_until_it_is_reset(rig, halt):
+    getattr(rig.gantry, halt)()  # not from the pendant
+    rig.jog.update(0.0)
+    assert rig.pendant.displays[-1][0] is DisplayMode.RESET
+    rig.gantry.rearm()
+    rig.jog.update(0.0)
+    assert rig.pendant.displays[-1][0] is DisplayMode.PERCENT
 
 
 def test_axes_the_gantry_does_not_have_are_skipped(query_now):

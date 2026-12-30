@@ -57,7 +57,9 @@ The 60 % and 100 % positions have no step.
   a power-off report can be missing and `connected` can stay true.
 - With the axis knob at OFF the LCD does not update, though buttons still send.
   Step and Fn + Macro-10 are therefore ignored there; halts are not.
-- The mode label and coordinates on the LCD are whatever the host last sent.
+- The mode label and coordinates on the LCD are whatever the host last sent. It
+  accepts no text, only a few fixed labels and three numbers. After `RESET` has
+  been shown, the `*` beside the selected axis stays partly erased for a while.
 - The pendant has no e-stop or dead-man switch.
 
 ## Using it
@@ -171,10 +173,18 @@ entering and leaving manual mode.
 **After Stop or e-stop:** press Reset, then at the keyboard
 `lab.gantry.set_safe_mode(False)` and `lab.joystick.arm()`, then Macro-1.
 
-The LCD label tells you whether the wheel is live: `STP` (or `MPG`, limits off)
-means a click moves the gantry, `CON` means it does not. The percentage beside it
-is printed by the pendant itself and cannot be changed: 2, 5, 10 and 30 % are the
-1 mm, 10 mm, 100 mm and 1 m steps.
+The top of the LCD tells you what the wheel does:
+
+| LCD | Meaning |
+|---|---|
+| `2%`, no word | Not in manual mode: the wheel does nothing |
+| `STP:2%` | Manual mode: a click moves the gantry |
+| `CON:2%` | Manual mode, wheel switched off by Start/Pause or Continuous |
+| `RESET` | Stopped or e-stopped: press Reset, then use the keyboard |
+| `X1 Y1 Z1` instead of `X Y Z` | Soft limits are **off**, whatever the label says |
+
+The percentage is printed by the pendant itself and cannot be changed: 2, 5, 10
+and 30 % are the 1 mm, 10 mm, 100 mm and 1 m steps.
 
 ## Step jog
 
@@ -208,8 +218,8 @@ not finish it.
 
 ## Soft limits off
 
-Fn + Macro-10 sets NLT/PLT of X, Y and Z to +/-100 m, and the LCD label changes
-from `STP` to `MPG`. **Nothing in software then stops an axis before its
+Fn + Macro-10 sets NLT/PLT of X, Y and Z to +/-100 m, and the LCD names the
+axes `X1 Y1 Z1`. **Nothing in software then stops an axis before its
 mechanical end.** It needs `gantry.soft_limit_backup_file` in the config.
 
 While limits are off only the pendant and the `*_unfenced` moves run; `move_to`,

@@ -47,7 +47,7 @@ Needs `gantry.soft_limit_backup_file` in the config.
 
 | # | Check | Expect | Last done |
 |---|---|---|---|
-| 13 | Fn + Macro-10 on, step past a limit, step back inside, Fn + Macro-10 off | LCD label `MPG`, then `STP`. The log says `Soft limits restored and confirmed` | 2026-12-30, `d3aa952`. |
+| 13 | Fn + Macro-10 on, step past a limit, step back inside, Fn + Macro-10 off | LCD shows `X1 Y1 Z1`, then `X Y Z`. The log says `Soft limits restored and confirmed` | 2026-12-30, `d3aa952`. |
 | 14 | As 13, but switch limits back on while still outside, then try to step either way | Nothing moves when they return. Every step is refused, in or out, until the limits are off again | 2026-12-30, `9697cc4`: nothing moved, 1 mm steps refused both ways. **Repeat** with a 10 mm step in |
 | 15 | Limits off, nothing moving, `kill -9` the program. Start it again and enable motion | The log says the limits were restored; a step past one is refused | 2026-12-30, `a690f10`: limits restored and read back. The step past one was not tried |
 

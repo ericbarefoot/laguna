@@ -105,7 +105,7 @@ def test_arming_moves_nothing_until_macro_1_is_pressed_afterwards():
     rig.press_step()
     rig.click()
     assert rig.moves() == []
-    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    assert rig.pendant.displays[-1][0] is DisplayMode.PERCENT
     rig.press_manual()
     assert rig.pendant.displays[-1][0] is DisplayMode.STEP
     rig.click()
@@ -198,7 +198,8 @@ def test_halt_buttons_work_armed_or_not_and_kill_the_wheel(buttons, halted, arme
     press(rig, *buttons)
     assert rig.gantry.halted == halted
     assert rig.jog.armed == (armed and halted == "pause")
-    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    dead = DisplayMode.CON if armed else DisplayMode.PERCENT
+    assert rig.pendant.displays[-1][0] is (dead if halted == "pause" else DisplayMode.RESET)
     rig.click()
     assert rig.moves() == []
 
@@ -486,14 +487,14 @@ def test_start_during_a_slow_resume_pauses_again(rig, monkeypatch):
 
 def test_override_toggles_and_shows_on_the_display(rig, backup):
     limits_off(rig)
-    assert rig.pendant.displays[-1][0] is DisplayMode.MPG
+    assert rig.pendant.displays[-1][::2] == (DisplayMode.STEP, True)
     assert backup.exists()
     rig.click()
     rig.settle()
     assert rig.moves()[-1] == "A1 BMT 101"
     press(rig, Button.FN, Button.MACRO_10)
     assert_limits_real(rig, backup)
-    assert rig.pendant.displays[-1][0] is DisplayMode.STEP
+    assert rig.pendant.displays[-1][::2] == (DisplayMode.STEP, False)
     assert rig.jog.armed
 
 
