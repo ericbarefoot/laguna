@@ -4,6 +4,17 @@
 command no motion; `StepJogController` (below) does. The whole feature is
 tracked in issue #71.
 
+**Three things to know before using it:**
+
+- Its moves are **not fence-checked**.
+- Fn + Macro-10 also removes the soft limits. Nothing in software then stops an
+  axis before its mechanical end.
+- It is **not an e-stop**. It is a radio, and presses can be lost.
+
+[`example_17`](https://github.com/ericbarefoot/laguna/blob/develop/examples/example_17_pendant_positioning.py)
+is a ready-made session, with motion off by default. Work through the
+[on-rig checklist](JOYSTICK_RIG_CHECKLIST.md) before relying on the pendant.
+
 ## Setup (Linux)
 
 Create `/etc/udev/rules.d/70-whb04b.rules`. The number matters: `uaccess` only
@@ -77,6 +88,10 @@ REPL stays free. The buttons work from `connect_all()` until `disconnect_all()`,
 including during an experiment. Disconnecting during a step cancels it by pausing
 the gantry.
 
+Start such a session with the environment's own `python`, not `conda run`, and end
+it with Ctrl-D. Ctrl-C under `conda run` ends conda and leaves Python running,
+still connected to the gantry and with motion still enabled.
+
 Under `simulate=True` the pendant is a `FakePendant`, scripted through
 `lab.joystick.pendant`. That cannot check axis directions, radio latency or how
 the real controller treats its soft limits.
@@ -93,8 +108,8 @@ the real controller treats its soft limits.
 | Step / Continuous | In manual mode: wheel moves the gantry / wheel does nothing |
 | Fn + Macro-10 | Soft limits off / on (manual mode, wheel live) |
 
-- **The pendant does not replace the hardware e-stop.** It is a radio, and
-  presses can be lost.
+- A step keeps moving after the press while the axis slows down: at least 48 mm
+  on X at 100 mm/s. Macro-1, Continuous and the knobs do not stop a step.
 - Start/Pause, Stop, Fn + Stop and Reset work whenever the joystick is connected,
   armed or not. They act on the whole rig: pump, valves, schedule, clock.
 - Resuming an experiment restarts its schedule, and with it scheduled motion.
@@ -209,6 +224,6 @@ from the backup file. Limits that already read as wide are never saved as the re
 ones: the override then refuses. If a restore cannot be confirmed the file stays and
 `arm()` refuses.
 
-Not yet checked on the real controller: that it accepts +/-100 m, what it does
-when limits return while an axis is outside them, and the key codes sent for
-Fn + Stop.
+The real controller accepts +/-100 m and restores the limits correctly (tested
+2026-12-30). Not yet checked: what it does when limits return while an axis is
+outside them. See the [on-rig checklist](JOYSTICK_RIG_CHECKLIST.md).

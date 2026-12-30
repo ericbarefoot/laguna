@@ -13,7 +13,7 @@ them into a dated release section when you cut a version.
 ### Added
 - **Wireless pendant (`lab.add("joystick")`).** An XHC WHB04B pendant steps the gantry in X/Y/Z after an explicit
   `lab.joystick.arm()` and Macro-1 (manual mode), between experiments or while one is paused. Its buttons pause, stop, e-stop and re-arm the whole rig. Moves are not fence-checked.
-  See `docs/JOYSTICK_PENDANT.md`.
+  See `docs/JOYSTICK_PENDANT.md`, `docs/JOYSTICK_RIG_CHECKLIST.md` and `examples/example_17_pendant_positioning.py`.
 - **`scripts/view_dem.py`** views post-processed DEMs: hillshaded plots, a difference map between two DEMs on the same
   grid (`--diff`), and PNG export (`--save`).
 - **`resume_lag_s`: per-subsystem spin-up before the experiment clock runs.** Set it in any subsystem's config
