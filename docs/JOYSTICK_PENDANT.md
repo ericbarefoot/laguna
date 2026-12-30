@@ -224,6 +224,8 @@ from the backup file. Limits that already read as wide are never saved as the re
 ones: the override then refuses. If a restore cannot be confirmed the file stays and
 `arm()` refuses.
 
-The real controller accepts +/-100 m and restores the limits correctly (tested
-2026-12-30). Not yet checked: what it does when limits return while an axis is
-outside them. See the [on-rig checklist](JOYSTICK_RIG_CHECKLIST.md).
+The real controller accepts +/-100 m and restores the limits correctly. If they
+return while an axis is outside them, nothing moves (tested 2026-12-30). A step
+is then refused if it ends outside, **even one that heads back in**. Take a step
+large enough to end inside, or switch the limits off again, step in, and switch
+them back on. See the [on-rig checklist](JOYSTICK_RIG_CHECKLIST.md).

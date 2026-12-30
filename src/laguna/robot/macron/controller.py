@@ -1244,8 +1244,8 @@ class GantryController:
 
         Raises:
             ValueError: Unknown axis, or a non-finite delta/speed.
-            SoftLimitExceeded: The step would end past a soft limit, further
-                out than it started. Nothing moved.
+            SoftLimitExceeded: The step would end past a soft limit, even
+                if it heads back in from further out. Nothing moved.
             SnapMotionError: If not connected, or safe_mode is on.
             MotionHalted: If the gantry is halted.
             MotionBusyError: If another motion operation is in progress.
@@ -1274,19 +1274,23 @@ class GantryController:
         )
 
     def _require_within_soft_limits(self, axis: Axis, start: float, target: float) -> None:
-        """Refuse a target past NLT/PLT, unless it heads back in from outside."""
+        """Refuse a target past NLT/PLT, as the controller would, but before anything is sent.
+
+        From outside, the controller refuses even a move that heads back in if
+        its target is still past the limit (error 45, seen on 2026-12-30).
+        """
         if not self.cmd._is_linear(axis):
             return  # Theta has no limits, and reading them times out
-        if target < start:
-            limit = self.cmd.get_negative_limit(axis)
-            past = target < limit
-        else:
-            limit = self.cmd.get_positive_limit(axis)
-            past = target > limit
-        if past:
-            raise SoftLimitExceeded(
-                f"{axis.name} step to {target:.3f} mm refused: soft limit is {limit:.3f} mm"
-            )
+        negative, positive = self.cmd.get_negative_limit(axis), self.cmd.get_positive_limit(axis)
+        if negative <= target <= positive:
+            return
+        limit = negative if target < negative else positive
+        hint = ""
+        if abs(target - limit) < abs(start - limit):
+            hint = "; still outside it: take a larger step in, or switch the limits off first"
+        raise SoftLimitExceeded(
+            f"{axis.name} step to {target:.3f} mm refused: soft limit is {limit:.3f} mm{hint}"
+        )
 
     def jog_unfenced(self, axis: "Axis | AxisHandle | str", speed: float) -> None:
         """Start ONE axis jogging at `speed` mm/s WITHOUT any fence check; 0 stops it.

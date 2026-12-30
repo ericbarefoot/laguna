@@ -104,7 +104,10 @@ class _Snap(FakeSnapConnection):
         if verb == "BMT":
             if self.bmt_error:
                 raise self.bmt_error
-            self.rig.position[prefix] = float(args[0])
+            target = float(args[0])
+            if prefix != "A6" and not self.rig.limits[f"{prefix} NLT"] <= target <= self.rig.limits[f"{prefix} PLT"]:
+                raise SnapMotionError(45)  # as the real one, whichever way the move heads
+            self.rig.position[prefix] = target
         if verb == "SPD":
             if args[0]:
                 self.rig.speeds[prefix] = float(args[0])
@@ -588,12 +591,22 @@ def test_step_past_a_soft_limit_is_refused_but_stays_in_manual_mode(rig, ticks, 
 
 
 def test_axis_already_past_a_limit_may_step_back_in(rig):
-    rig.limits["A1 PLT"] = 50.0
+    rig.limits["A1 PLT"] = 95.0
     rig.click(1)
     assert rig.moves() == []
+    rig.pendant.turn_speed_knob(SpeedKnob.P5)  # 10 mm: ends inside
     rig.click(-1)
     rig.settle()
-    assert rig.moves()[-1] == "A1 BMT 99"
+    assert rig.moves()[-1] == "A1 BMT 90"
+
+
+def test_a_step_back_in_that_ends_outside_is_refused_with_advice(rig):
+    """The controller refuses it too, but as an error that ends manual mode."""
+    rig.limits["A1 PLT"] = 95.0
+    rig.click(-1)
+    assert rig.moves() == []
+    assert rig.jog.manual
+    assert "larger step in" in rig.jog.get_status()["last_error"]
 
 
 def test_label_says_con_whenever_the_wheel_is_dead(rig):
