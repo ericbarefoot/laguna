@@ -26,6 +26,9 @@ class RigControls:
         """Bind to a gantry and, if there is one, the lab it belongs to."""
         self._gantry = gantry
         self._lab = lab
+        #: The gantry's interruption count after the last halt or reset the
+        #: operator is known to be behind. Any halt since then changes the count.
+        self._acknowledged: int | None = None
 
     @property
     def halted(self) -> str | None:
@@ -41,8 +44,40 @@ class RigControls:
         lab = self._lab
         return lab is not None and bool(lab.clock.is_running or lab.scheduler.is_running)
 
+    @property
+    def experiment_running(self) -> bool:
+        """True while an experiment may move the gantry: running, starting or resuming."""
+        lab = self._lab
+        if lab is None:
+            return False
+        frozen = lab.clock.is_paused and self._lab.safety_state.value != "running"
+        return bool(
+            lab.taking_gantry or lab.scheduler.is_running or (lab.clock.is_running and not frozen)
+        )
+
+    @property
+    def pause_acknowledged(self) -> bool:
+        """True if the operator made the current pause, or has taken over since it.
+
+        False for one a script or a safety check made: something may have
+        failed, so resuming it blind from the pendant is refused.
+        """
+        return self._acknowledged == self._gantry.motion_interruptions
+
+    def acknowledge(self, interruptions: int) -> None:
+        """Accept the pause in force at that ``motion_interruptions`` count, and no later one."""
+        self._acknowledged = interruptions
+
     def halt(self, tier: str) -> None:
         """Apply "pause", "stop" or "estop". Falls back to the gantry if the lab's verb fails."""
+        ours = self.halted is None or self.pause_acknowledged
+        before = self._gantry.motion_interruptions
+        self._halt(tier)
+        # More than one interruption means that somebody else halted it as well.
+        if ours and self._gantry.motion_interruptions == before + 1:
+            self._acknowledged = before + 1
+
+    def _halt(self, tier: str) -> None:
         if self._lab is not None:
             try:
                 getattr(self._lab, _LAB_HALT[tier])(reason=_REASON)
@@ -51,16 +86,24 @@ class RigControls:
                 logger.exception("Pendant %s through the lab failed; halting the gantry directly", tier)
         getattr(self._gantry, tier)()
 
-    def resume(self) -> None:
-        """Undo a pause. During an experiment this restarts the schedule, and so motion."""
+    def resume(self) -> bool:
+        """Undo a pause. During an experiment this restarts the schedule, and so motion.
+
+        Returns:
+            False if the rig is still halted afterwards.
+        """
         if self._lab is not None and _LAB_STATE[self._lab.safety_state.value] is not None:
             self._lab.resume()
         else:
             self._gantry.resume()
+        return self.halted is None
 
     def rearm(self) -> bool:
         """Clear a stop or e-stop. Always leaves the gantry in safe_mode."""
-        return bool((self._gantry if self._lab is None else self._lab).rearm())
+        if not (self._gantry if self._lab is None else self._lab).rearm():
+            return False
+        self._acknowledged = self._gantry.motion_interruptions
+        return True
 
     def log(self, event: str, result: str = "ok", notes: str = "") -> None:
         """Record a pendant event in the lab's event log (if any) and the Python log."""

@@ -12,7 +12,7 @@ from laguna.joystick import Button, DisplayMode, FakePendant, StepJogController,
 from laguna.joystick.rig_controls import RigControls
 from laguna.robot.macron.connection import SnapMotionError
 from laguna.robot.macron.controller import GantryController
-from laguna.robot.macron.halt import MotionHalted
+from laguna.robot.macron.halt import HaltLevel, MotionHalted
 from laguna.simulation import simulate_config
 
 REAL = {"NLT": -5.0, "PLT": 5000.0}
@@ -71,7 +71,8 @@ def assert_limits_real(rig, backup):
 def _idle_lab(**changes):
     parts = {"clock": False, "scheduler": False, "state": "running", **changes}
     return SimpleNamespace(
-        clock=SimpleNamespace(is_running=parts["clock"], elapsed=lambda: 0.0),
+        clock=SimpleNamespace(is_running=parts["clock"], is_paused=False, elapsed=lambda: 0.0),
+        taking_gantry=False,
         scheduler=SimpleNamespace(is_running=parts["scheduler"]),
         safety_state=SimpleNamespace(value=parts["state"]),
         event_log=SimpleNamespace(log=lambda *a, **k: 1),
@@ -83,12 +84,9 @@ def _idle_lab(**changes):
     [
         (lambda r: setattr(r.gantry, "_safe_mode", True), "safe_mode"),
         (lambda r: setattr(r.gantry, "_is_connected", False), "not connected"),
-        (lambda r: r.gantry.pause(), "halted (pause)"),
         (lambda r: r.gantry.estop(), "halted (estop)"),
         (lambda r: r.pendant.power_off(), "no report"),
-        (lambda r: setattr(r.jog, "_rig", RigControls(r.gantry, _idle_lab(clock=True))), "experiment"),
-        (lambda r: setattr(r.jog, "_rig", RigControls(r.gantry, _idle_lab(scheduler=True))), "experiment"),
-        (lambda r: setattr(r.jog, "_rig", RigControls(r.gantry, _idle_lab(state="paused"))), "halted"),
+        (lambda r: setattr(r.jog, "_rig", RigControls(r.gantry, _idle_lab(state="stopped"))), "halted"),
     ],
 )
 def test_arm_refuses(spoil, reason):
@@ -99,14 +97,17 @@ def test_arm_refuses(spoil, reason):
     assert not rig.jog.armed
 
 
-def test_arm_works_on_any_axis_but_step_must_be_pressed_afterwards():
+def test_arming_moves_nothing_until_macro_1_is_pressed_afterwards():
     rig = Rig()
     rig.pendant.turn_axis_knob("X")
-    rig.press_step()  # before arming: does not count
+    rig.press_manual()  # before arming: does not count
     rig.jog.arm()
+    rig.press_step()
     rig.click()
     assert rig.moves() == []
-    rig.press_step()
+    assert rig.pendant.displays[-1][0] is DisplayMode.CON
+    rig.press_manual()
+    assert rig.pendant.displays[-1][0] is DisplayMode.STEP
     rig.click()
     rig.settle()
     assert rig.moves()[-1] == "A1 BMT 101"
@@ -122,6 +123,22 @@ def test_step_and_limits_off_are_ignored_at_off_where_the_lcd_is_frozen(rig, bac
     rig.click()
     assert rig.moves() == []
     assert rig.pendant.displays[-1][0] is DisplayMode.CON
+
+
+def test_manual_mode_does_not_start_at_off_with_fn_or_from_an_old_press():
+    rig = Rig()
+    rig.jog.arm()
+    rig.pendant.turn_axis_knob(None)
+    rig.press_manual()
+    assert not rig.jog.manual
+    rig.pendant.turn_axis_knob("X")
+    press(rig, Button.FN, Button.MACRO_1)
+    assert not rig.jog.manual
+    rig.jog._last_poll -= 100
+    rig.press_manual()
+    assert not rig.jog.manual
+    rig.press_manual()
+    assert rig.jog.manual
 
 
 def test_arm_lists_every_problem_at_once():
@@ -148,13 +165,16 @@ def test_polling_never_arms():
     rig.jog.close()
 
 
-def test_experiment_start_disarms(rig):
+def test_a_running_experiment_ends_manual_mode_and_keeps_it_off(rig):
     rig.jog._rig = RigControls(rig.gantry, _idle_lab())
     rig.jog.update(0.0)
-    assert rig.jog.armed
+    assert rig.jog.manual
     rig.jog._rig = RigControls(rig.gantry, _idle_lab(clock=True))
     rig.click()
-    assert not rig.jog.armed
+    assert rig.jog.armed and not rig.jog.manual
+    rig.press_manual()
+    rig.click()
+    assert not rig.jog.manual
     assert rig.moves() == []
 
 
@@ -171,13 +191,14 @@ def test_experiment_start_disarms(rig):
     ],
 )
 @pytest.mark.parametrize("armed", [True, False])
-def test_halt_buttons_work_armed_or_not_and_disarm(buttons, halted, armed):
+def test_halt_buttons_work_armed_or_not_and_kill_the_wheel(buttons, halted, armed):
     rig = Rig().start()
     if not armed:
         rig.jog.disarm()
     press(rig, *buttons)
     assert rig.gantry.halted == halted
-    assert not rig.jog.armed
+    assert rig.jog.armed == (armed and halted == "pause")
+    assert rig.pendant.displays[-1][0] is DisplayMode.CON
     rig.click()
     assert rig.moves() == []
 
@@ -205,7 +226,7 @@ def test_halt_stops_the_step_in_progress(rig, button):
     assert "A1 BST" in rig.conn.sent
     rig.settle()
     rig.click()
-    assert rig.moves() == []
+    assert [c for c in rig.moves() if "SPD" not in c] == []
 
 
 def test_click_sent_before_stop_in_the_same_batch_does_not_move(rig):
@@ -224,13 +245,172 @@ def test_halt_is_honoured_however_old_and_even_if_the_pendant_then_vanished(rig)
     assert rig.gantry.halted == "stop"
 
 
-def test_start_pause_toggles_but_resuming_does_not_arm(rig):
+def test_start_pause_switches_the_wheel_off_and_back_on(rig):
+    for _ in range(2):
+        press(rig, Button.START)
+        assert rig.gantry.halted == "pause"
+        rig.press_step()  # not a way round it
+        rig.click()
+        assert rig.moves() == []
+        press(rig, Button.START)
+        assert rig.gantry.halted is None
+        assert rig.pendant.displays[-1][0] is DisplayMode.STEP
+    rig.click()
+    rig.settle()
+    assert rig.moves()[-1] == "A1 BMT 101"
+
+
+def test_start_resumes_a_pause_from_elsewhere_only_after_manual_mode(rig):
+    rig.gantry.pause()
+    rig.jog.update(0.0)
     press(rig, Button.START)
+    assert rig.gantry.halted == "pause"
+    assert "did not make this pause" in rig.jog.get_status()["last_error"]
+    rig.press_manual()
+    assert rig.jog.manual
+    rig.press_manual()
     press(rig, Button.START)
     assert rig.gantry.halted is None
-    assert not rig.jog.armed
     rig.click()
     assert rig.moves() == []
+    assert rig.jog.armed and not rig.jog.manual
+
+
+def test_start_during_the_pendants_own_slow_pause_does_not_blame_a_script(rig, monkeypatch):
+    rig.press_manual()  # off
+    real, paused, unblock = rig.gantry.pause, threading.Event(), threading.Event()
+
+    def slow():
+        real()
+        paused.set()
+        unblock.wait(5.0)
+
+    monkeypatch.setattr(rig.gantry, "pause", slow)
+    rig.tap(Button.START)
+    assert paused.wait(5.0)
+    rig.tap(Button.START)
+    assert "only just been pressed" in rig.jog.get_status()["last_error"]
+    unblock.set()
+    finish_buttons(rig.jog)
+    press(rig, Button.START)
+    assert rig.gantry.halted is None
+
+
+def test_a_script_pausing_on_top_of_the_pendants_pause_blocks_start(rig):
+    press(rig, Button.START)
+    rig.press_manual()
+    rig.gantry.pause()
+    press(rig, Button.START)
+    assert rig.gantry.halted == "pause"
+
+
+def test_a_script_pausing_at_the_same_moment_blocks_start(rig, monkeypatch):
+    rig.press_manual()  # off
+    real = rig.gantry.pause
+
+    def both():
+        real()
+        real()
+
+    monkeypatch.setattr(rig.gantry, "pause", both)
+    press(rig, Button.START)
+    press(rig, Button.START)
+    assert rig.gantry.halted == "pause"
+
+
+def test_leaving_manual_mode_does_not_accept_a_pause_that_came_after_it(rig, monkeypatch):
+    real = rig.jog._leave
+
+    def leave(reason):
+        rig.gantry.pause()
+        real(reason)
+
+    monkeypatch.setattr(rig.jog, "_leave", leave)
+    rig.press_manual()
+    monkeypatch.undo()
+    monkeypatch.setattr(step_jog, "_HALT_SETTLE_S", 0.0)
+    press(rig, Button.START)
+    assert rig.gantry.halted == "pause"
+
+
+def test_macro_1_leaves_manual_mode_even_during_a_step(rig):
+    rig.click_slow()
+    rig.press_manual()
+    assert not rig.jog.manual
+    rig.settle()
+    rig.click()
+    assert len([c for c in rig.moves() if "BMT" in c]) == 1
+
+
+def test_start_pause_survives_a_poll_before_its_pause_goes_out(rig, monkeypatch):
+    """The acting thread may run between the press and the pause it causes."""
+    real = rig.jog._halt
+
+    def halt(tier):
+        rig.jog._check_permission()
+        real(tier)
+
+    monkeypatch.setattr(rig.jog, "_halt", halt)
+    press(rig, Button.START)
+    assert rig.jog.manual
+    press(rig, Button.START)
+    rig.click()
+    rig.settle()
+    assert rig.moves()[-1] == "A1 BMT 101"
+
+
+# -- the permit to step while paused ---------------------------------------
+
+
+def test_permit_passes_a_pause_only_for_the_step_it_is_given_to(rig):
+    rig.gantry.pause()
+    permit = rig.gantry.motion_interruptions
+    rig.gantry.step_unfenced("X", 1.0, paused_permit=permit).wait()
+    assert rig.moves()[-1] == "A1 BMT 101"
+    assert rig.gantry.halted == "pause"
+    for refused in (
+        lambda: rig.gantry.step_unfenced("X", 1.0),
+        lambda: rig.gantry.move_to(X=120.0),
+        lambda: rig.gantry.move_to_unfenced("X", 120.0),
+    ):
+        with pytest.raises(MotionHalted):
+            refused()
+
+
+@pytest.mark.parametrize("halt", ["pause", "stop", "estop"])
+def test_any_later_halt_voids_the_permit(rig, halt):
+    rig.gantry.pause()
+    permit = rig.gantry.motion_interruptions
+    getattr(rig.gantry, halt)()
+    with pytest.raises((MotionHalted, SnapMotionError)):
+        rig.gantry.step_unfenced("X", 1.0, paused_permit=permit)
+    assert rig.moves() == []
+
+
+@pytest.mark.parametrize("halt", ["stop", "estop"])
+def test_no_permit_passes_a_stop(rig, halt):
+    getattr(rig.gantry, halt)()
+    rig.gantry._safe_mode = False
+    rig.gantry._is_connected = True
+    with pytest.raises(MotionHalted):
+        rig.gantry.step_unfenced("X", 1.0, paused_permit=rig.gantry.motion_interruptions)
+    assert rig.moves() == []
+
+
+def test_a_second_pause_just_before_the_command_goes_out_cancels_the_step(rig, monkeypatch):
+    rig.gantry.pause()
+    permit = rig.gantry.motion_interruptions
+    real = rig.gantry.cmd.get_actual_position
+
+    def pause_during_the_read(axis):
+        rig.gantry._halt.trip(HaltLevel.PAUSE, "second pause")
+        return real(axis)
+
+    monkeypatch.setattr(rig.gantry.cmd, "get_actual_position", pause_during_the_read)
+    with pytest.raises(MotionHalted):
+        rig.gantry.step_unfenced("X", 1.0, paused_permit=permit).wait()
+    assert not [c for c in rig.moves() if "BMT" in c]
+
 
 
 @pytest.mark.parametrize("halt", ["stop", "estop"])
@@ -323,12 +503,12 @@ def test_one_button_alone_does_not_override(rig, backup, buttons):
     assert_limits_real(rig, backup)
 
 
-def test_override_needs_arming_and_step_mode(rig, backup):
+def test_override_needs_manual_and_step_mode(rig, backup):
     press(rig, Button.CONTINUOUS)
     press(rig, Button.FN, Button.MACRO_10)
     assert_limits_real(rig, backup)
     press(rig, Button.STEP)
-    rig.jog.disarm()
+    press(rig, Button.MACRO_1)
     press(rig, Button.FN, Button.MACRO_10)
     assert_limits_real(rig, backup)
 
@@ -466,7 +646,7 @@ def test_arm_and_buttons_work_from_the_repl_while_polling_in_the_background():
     try:
         rig.jog.arm()
         rig.pendant.turn_axis_knob("X")
-        rig.pendant.press(Button.STEP)
+        rig.pendant.press(Button.MACRO_1)
         _until(lambda: rig.jog.get_status()["mode"] == "STEP")
         rig.pendant.turn_wheel(1)
         _until(lambda: "A1 BMT 101" in rig.conn.sent)
@@ -499,18 +679,18 @@ def test_estop_is_not_held_up_by_a_gantry_that_answers_slowly(backup):
     entered, unblock = threading.Event(), threading.Event()
     real = rig.gantry.override_soft_limits
 
-    def hang():
+    def hang(**kwargs):
         entered.set()
         unblock.wait(5.0)
-        real()
+        real(**kwargs)
 
     rig.gantry.override_soft_limits = hang
     rig.jog.start(poll_s=0.01)
     try:
         rig.jog.arm()
         rig.pendant.turn_axis_knob("X")
-        rig.pendant.press(Button.STEP)
-        rig.pendant.release(Button.STEP)
+        rig.pendant.press(Button.MACRO_1)
+        rig.pendant.release(Button.MACRO_1)
         _until(lambda: rig.jog.get_status()["mode"] == "STEP")
         rig.pendant.press(Button.FN)
         rig.pendant.press(Button.MACRO_10)
@@ -653,12 +833,9 @@ def lab_rig(tmp_path, monkeypatch):
 def test_start_pause_pauses_and_resumes_a_running_experiment(lab_rig):
     lab = lab_rig.lab
     lab.start(duration=60.0)
-    with pytest.raises(RuntimeError, match="experiment"):
-        lab_rig.jog.arm()
+    lab_rig.jog.arm()  # changes nothing for the experiment
     press(lab_rig, Button.START)
     assert lab.safety_state.value == "paused" and lab.clock.is_paused
-    with pytest.raises(RuntimeError, match="experiment"):  # takeover is not supported
-        lab_rig.jog.arm()
     press(lab_rig, Button.START)
     assert lab.safety_state.value == "running" and not lab.clock.is_paused
     assert lab.scheduler.is_running

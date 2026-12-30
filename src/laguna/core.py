@@ -215,6 +215,7 @@ class FlumeLab:
         self._subsystems: Dict[str, Any] = {}
 
         self._duration: Optional[float] = None   # set by start(), used by resume()
+        self._taking_gantry = 0  # see _gantry_from_pendant()
 
         # Set by every safety verb (pause/end_run/estop) via _escalate_state().
         # A spin-up wait (see _spin_up) sleeps on it, so a verb called during
@@ -301,7 +302,9 @@ class FlumeLab:
         ``lab.cameras``, ``lab.gantry``, etc. work naturally. Subsystems
         exposing ``attach_event_log()`` (see laguna.subsystem_logging) are
         wired to this lab's event_log/clock automatically, so they can log
-        their own key actions without the caller doing it by hand.
+        their own key actions without the caller doing it by hand. Those
+        exposing ``attach_lab()`` (the joystick, which halts the whole rig)
+        are handed this lab.
 
         Args:
             subsystem: Either a built object with a ``subsystem_name`` class
@@ -363,8 +366,14 @@ class FlumeLab:
         setattr(self, name, subsystem)
         if hasattr(subsystem, "attach_event_log"):
             subsystem.attach_event_log(self.event_log, self.clock)
+        if hasattr(subsystem, "attach_lab"):
+            subsystem.attach_lab(self)
         logger.info("Registered subsystem '%s' (%s)", name, type(subsystem).__name__)
         return self
+
+    def get_subsystem(self, name: str) -> Any:
+        """Return the subsystem registered as ``name``, or None."""
+        return self._subsystems.get(name)
 
     def add_all(self) -> "FlumeLab":
         """Add every subsystem whose config section was explicitly present in the YAML.
@@ -424,7 +433,9 @@ class FlumeLab:
         run in the context manager's exit.
         """
         logger.info("Disconnecting all subsystems...")
-        for name, subsystem in self._subsystems.items():
+        # The pendant first: it stops a step in progress and restores soft
+        # limits, which needs the gantry's link still open.
+        for _, subsystem in sorted(self._subsystems.items(), key=lambda item: item[0] != "joystick"):
             disconnector = getattr(subsystem, "disconnect", None) or getattr(subsystem, "stop", None)
             if disconnector:
                 disconnector()
@@ -465,7 +476,8 @@ class FlumeLab:
         )
         self.checkpoint = CheckpointStore(cp_path, resume=resume)
 
-        self.clock.start()
+        with self._gantry_from_pendant():
+            self.clock.start()
         self.run.started()
         self.event_log.log(
             0.0, "flume_lab", "experiment_start", notes=f"run_id={self.run.run_id}"
@@ -527,13 +539,19 @@ class FlumeLab:
             in flight (a scan, a capture) to finish, then the run ends itself via
             end_run() so the pump stops and the flow valves close without further
             action. A pause/stop/estop during that wait cancels the auto-end.
+
+        Raises:
+            RuntimeError: The gantry could not be taken back from the pendant
+                (see :meth:`resume`). Nothing was started.
         """
         lagged = self._lagged_subsystems()
-        self._duration = duration
-        self._start_wall = time.time()
-        self._spinup_abort.clear()
-        gen = self._spinup_gen
-        self.clock.start()
+        with self._gantry_from_pendant():
+            self._confirm_soft_limits()
+            self._duration = duration
+            self._start_wall = time.time()
+            self._spinup_abort.clear()
+            gen = self._spinup_gen
+            self.clock.start()
         self.run.started()
         if lagged:
             self.clock.pause()
@@ -554,6 +572,41 @@ class FlumeLab:
         logger.info("  lab.resume(N)       — resume for N more seconds")
         logger.info("  lab.disconnect_all() — clean shutdown when finished")
         return thread
+
+    @property
+    def taking_gantry(self) -> bool:
+        """True while start() or resume() is under way: the pendant must keep off."""
+        return self._taking_gantry > 0
+
+    @contextmanager
+    def _gantry_from_pendant(self) -> Iterator[None]:
+        """End the pendant's manual mode, and keep it ended for the block.
+
+        A pendant step still running when the schedule starts would make its
+        first gantry action fail as "busy", losing that scan.
+
+        Raises:
+            RuntimeError: The step did not stop, or soft limits could not be
+                confirmed restored.
+        """
+        self._taking_gantry += 1
+        try:
+            joystick = self._subsystems.get("joystick")
+            if joystick is not None:
+                joystick.release()
+            yield
+        finally:
+            self._taking_gantry -= 1
+
+    def _confirm_soft_limits(self) -> None:
+        """Put back soft limits switched off by anyone; scheduled moves are refused without.
+
+        Raises:
+            RuntimeError: They could not be confirmed.
+        """
+        gantry = self._subsystems.get("gantry")
+        if getattr(gantry, "soft_limits_overridden", False) is True and not gantry.restore_soft_limits():
+            raise RuntimeError("soft limits are off and could not be confirmed restored")
 
     def _resume_lag_s(self, name: str, subsystem: Any) -> float:
         """Spin-up time, in seconds, `subsystem` needs before runtime may count.
@@ -886,6 +939,9 @@ class FlumeLab:
         with the clock still frozen. The lag is wall seconds, unaffected by
         the clock's speed factor.
 
+        If the pendant is in manual mode, this ends it first: a step in
+        progress is stopped and soft limits are restored.
+
         Args:
             remaining_s: How long to run the schedule, experiment-seconds.
                 Defaults to whatever was left of start()'s duration.
@@ -895,7 +951,9 @@ class FlumeLab:
             schedule to restart or the resume was refused.
 
         Raises:
-            RuntimeError: If the rig is ESTOPPED or STOPPED.
+            RuntimeError: If the rig is ESTOPPED or STOPPED, or the gantry
+                could not be taken back from the pendant, or its soft limits
+                could not be restored; the rig then stays paused.
         """
         # First, so the state checks below still see a verb that lands during
         # the wait. Without it a resume() right after pause() found the old
@@ -923,6 +981,32 @@ class FlumeLab:
             )
             return None
 
+        if self.clock.is_running or remaining_s is not None:
+            with self._gantry_from_pendant():
+                return self._resume_from_pause(remaining_s)
+        return self._resume_from_pause(remaining_s)
+
+    def _resume_gantry(self) -> bool:
+        """Resume the gantry, before the clock: halted, it would fail every scheduled scan.
+
+        Returns:
+            False if it did not resume; the lab is then paused again.
+        """
+        notes: Dict[str, str] = {}
+        failed = self._for_each_subsystem("resume", only={"gantry"}, notes=notes)
+        if not failed and not notes:
+            return True
+        detail = notes.get("gantry", "gantry.resume() raised")
+        logger.error("Staying PAUSED: the gantry did not resume (%s)", detail)
+        self.event_log.log(
+            self.clock.elapsed(), "flume_lab", "resume_failed", result="error", notes=detail
+        )
+        self.pause(reason="the gantry did not resume")
+        return False
+
+    def _resume_from_pause(self, remaining_s: Optional[float]) -> Optional[threading.Thread]:
+        """Body of resume(), once nothing forbids it."""
+        self._confirm_soft_limits()
         logger.info("Resuming from pause...")
         lagged = self._lagged_subsystems()
         if lagged:
@@ -942,11 +1026,22 @@ class FlumeLab:
             # so after a monitor-driven pause a repeat trip during the lag would be ignored.
             try:
                 self.safety_monitor.rearm()
-                if not self._resume_lagged(lagged) or not self._release_clock(lagged):
+                if not self._resume_lagged(lagged):
+                    return None
+                # Last, so that it stays halted during the spin-up. Not if a
+                # halt has landed since, which resuming would undo.
+                if "gantry" not in lagged and self._spin_up_halted() is None and not self._resume_gantry():
+                    return None
+                if not self._release_clock(lagged):
+                    # A pause may have landed just before the gantry resumed. Not
+                    # if a newer resume() has taken over: the gantry is then its.
+                    with self._spinup_resend_lock:
+                        if self._spinup_owner is threading.current_thread():
+                            self._for_each_subsystem("pause", only={"gantry"})
                     return None
             except BaseException:
                 logger.critical("resume() interrupted during spin-up; re-pausing %s.", ", ".join(sorted(lagged)))
-                self._for_each_subsystem("pause", only=lagged)
+                self._for_each_subsystem("pause", only={"gantry", *lagged})
                 self.event_log.log(
                     self.clock.elapsed(), "flume_lab", "spinup_aborted",
                     notes="resume() interrupted (exception); lagged subsystems re-paused",
@@ -954,9 +1049,11 @@ class FlumeLab:
                 if self.clock.is_running and not self.clock.is_paused:
                     self.clock.pause()
                 raise
+        elif not self._resume_gantry():
+            return None
         if self.clock.is_running and self.clock.is_paused:
             self.clock.resume()
-        self._for_each_subsystem("resume", skip=lagged)
+        self._for_each_subsystem("resume", skip={"gantry", *lagged})
         self.safety_monitor.rearm()
         self.event_log.log(self.clock.elapsed(), "flume_lab", "experiment_resume")
         with self._state_lock:

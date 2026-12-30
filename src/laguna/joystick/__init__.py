@@ -22,6 +22,7 @@ from .events import (
 )
 from .fake import FakePendant
 from .step_jog import StepJogController
+from .subsystem import JoystickSubsystem
 from .whb04b import Whb04bPendant, find_receiver
 
 __all__ = [
@@ -35,6 +36,7 @@ __all__ = [
     "DisplayMode",
     "Event",
     "FakePendant",
+    "JoystickSubsystem",
     "PendantInput",
     "STEP_SIZE_M",
     "SpeedChanged",

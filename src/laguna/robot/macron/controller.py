@@ -551,7 +551,7 @@ class GantryController:
         """True while soft limits are widened, or a restore has not been confirmed."""
         return self._limit_override.active
 
-    def override_soft_limits(self) -> None:
+    def override_soft_limits(self, paused_permit: Optional[int] = None) -> None:
         """Widen X/Y/Z soft limits so that they no longer stop anything.
 
         With an unfenced move, nothing in software then prevents driving an
@@ -562,6 +562,9 @@ class GantryController:
         enabled (which covers a crash). Until then only the ``*_unfenced``
         moves are allowed. See soft_limit_override.py.
 
+        Args:
+            paused_permit: See step_unfenced().
+
         Raises:
             SnapMotionError: Not connected, safe_mode is on, no
                 soft_limit_backup_file is configured, or the controller refused.
@@ -570,7 +573,7 @@ class GantryController:
             OSError: If the real limits could not be saved first.
         """
         description = "override_soft_limits()"
-        self._require_motion_allowed(description, limits_off_ok=True)
+        self._require_motion_allowed(description, limits_off_ok=True, paused_permit=paused_permit)
         with self.arbiter.hold(description, timeout_s=0):
             self._limit_override.activate()
 
@@ -863,7 +866,11 @@ class GantryController:
     # ------------------------------------------------------------------
 
     def _require_motion_allowed(
-        self, description: str, allow_jogging: bool = False, limits_off_ok: bool = False
+        self,
+        description: str,
+        allow_jogging: bool = False,
+        limits_off_ok: bool = False,
+        paused_permit: Optional[int] = None,
     ) -> None:
         """Refuse motion unless connected, out of safe_mode, not halted, and nothing jogging.
 
@@ -889,7 +896,9 @@ class GantryController:
             raise SnapMotionError(
                 0, f"{description} blocked by safe_mode — no-motion restriction active"
             )
-        self._halt.require_clear(description)
+        self._halt.require_clear(description, allow_paused=paused_permit is not None)
+        if paused_permit is not None and self.motion_interruptions != paused_permit:
+            raise MotionHalted(f"{description} refused: halted since manual control was taken")
         if self._limit_override.active and not limits_off_ok:
             raise SnapMotionError(
                 0, f"{description} refused: soft limits are off. Call restore_soft_limits() first"
@@ -912,6 +921,7 @@ class GantryController:
         description: str,
         prepare: Callable[[MotionGuard], Callable[[], Any]],
         limits_off_ok: bool = False,
+        paused_permit: Optional[int] = None,
     ) -> MoveHandle:
         """Run one motion operation: checks and planning now, the traverse in the background.
 
@@ -925,11 +935,17 @@ class GantryController:
         the whole thing runs inline instead — a background thread would wait
         forever on the hold its own caller is sitting in.
         """
-        self._require_motion_allowed(description, limits_off_ok=limits_off_ok)
+        def _require() -> None:
+            self._require_motion_allowed(
+                description, limits_off_ok=limits_off_ok, paused_permit=paused_permit
+            )
+
+        _require()
 
         def _prepare() -> Callable[[], Any]:
-            self._require_motion_allowed(description, limits_off_ok=limits_off_ok)
-            guard = self._halt.guard(description)
+            # The guard first: a halt before it is caught by _require(), one after it by the guard.
+            guard = self._halt.guard(description, allow_paused=paused_permit is not None)
+            _require()
             execute = prepare(guard)
 
             def _execute() -> Any:
@@ -1198,7 +1214,11 @@ class GantryController:
         return self._run_motion(description, _prepare, limits_off_ok=True)
 
     def step_unfenced(
-        self, axis: "Axis | AxisHandle | str", delta: float, speed: Optional[float] = None
+        self,
+        axis: "Axis | AxisHandle | str",
+        delta: float,
+        speed: Optional[float] = None,
+        paused_permit: Optional[int] = None,
     ) -> MoveHandle:
         """Move ONE axis by `delta` from where it is, WITHOUT checking fences. Non-blocking.
 
@@ -1213,6 +1233,11 @@ class GantryController:
             axis: Axis name ("X"), Axis, or AxisHandle.
             delta: Signed distance, real mm (Theta: its own unit).
             speed: Optional speed for this axis, mm/s.
+            paused_permit: Lets this step run although the gantry is paused:
+                the ``motion_interruptions`` value read when a person took
+                manual control. Any halt since then, a second pause included,
+                voids it, and a stop or estop is never overridden. The latch
+                stays tripped, so every other motion is still refused.
 
         Returns:
             A MoveHandle; ``.wait()`` to block until it finishes.
@@ -1244,7 +1269,9 @@ class GantryController:
                     self._sync_position_after_direct_motion(description)
             return _execute
 
-        return self._run_motion(description, _prepare, limits_off_ok=True)
+        return self._run_motion(
+            description, _prepare, limits_off_ok=True, paused_permit=paused_permit
+        )
 
     def _require_within_soft_limits(self, axis: Axis, start: float, target: float) -> None:
         """Refuse a target past NLT/PLT, unless it heads back in from outside."""
@@ -1579,6 +1606,11 @@ class GantryController:
         permission is void, whatever the current state says.
         """
         return self._halt.generation + self._permission_losses
+
+    @property
+    def permission_losses(self) -> int:
+        """The part of ``motion_interruptions`` that is not a halt: safe_mode or the link closing."""
+        return self._permission_losses
 
     def set_safe_mode(self, enabled: bool) -> bool:
         """Enable or disable safe_mode.
