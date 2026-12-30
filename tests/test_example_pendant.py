@@ -93,6 +93,15 @@ def test_a_second_signal_does_not_cut_the_shutdown_short(example, lab, monkeypat
     lab.disconnect_all.assert_called_once()
 
 
+def test_a_closed_terminal_does_not_stop_the_shutdown(example, lab, monkeypatch):
+    lab.gantry.safe_mode = False
+    monkeypatch.setattr("builtins.print", MagicMock(side_effect=OSError(5, "Input/output error")))
+    example.shut_down(lab)
+    lab.joystick.disconnect.assert_called_once()
+    assert lab.gantry.safe_mode is True
+    lab.disconnect_all.assert_called_once()
+
+
 def test_refused_arming_stays_at_the_prompt(example, lab, monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda prompt: "yes")
     lab.joystick.arm.side_effect = RuntimeError("no report from the pendant yet")

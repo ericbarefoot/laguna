@@ -28,6 +28,7 @@ Events go to the event log named in your config, like any other session.
 """
 
 import code
+import contextlib
 import signal
 import sys
 
@@ -84,7 +85,8 @@ def ignore_signals() -> None:
 def shut_down(lab: FlumeLab) -> None:
     """Stop any step, block motion, engage the brakes and disconnect, whatever fails."""
     ignore_signals()
-    print("Shutting down; Ctrl-C is ignored until it is done.")
+    with contextlib.suppress(OSError):  # the terminal may be gone
+        print("Shutting down; Ctrl-C is ignored until it is done.")
     try:
         lab.joystick.disconnect()
     finally:

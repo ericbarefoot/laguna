@@ -1690,6 +1690,10 @@ class GantryController:
                 # never leave motion enabled because a brake write failed.
                 logger.error("set_safe_mode(True): could not stop/brake before gating: %s", exc)
             self._restore_soft_limits_now()  # limit writes are refused once the gate closes
+        elif self._is_connected and not self._safe_mode:
+            # Already enabled: the link may be relaunched below, and if that
+            # fails the limits would stay wide.
+            self._restore_soft_limits_now()
         self._safe_mode = enabled
         if hasattr(self._connection, "safe_mode"):
             self._connection.safe_mode = enabled

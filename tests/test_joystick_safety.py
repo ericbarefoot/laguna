@@ -831,6 +831,14 @@ def test_enabling_motion_does_not_try_to_restore_limits_through_the_old_gate(rig
     assert_limits_real(rig, backup)
 
 
+def test_enabling_motion_again_restores_limits_before_a_relaunch_that_may_fail(rig, backup, monkeypatch):
+    limits_off(rig)
+    monkeypatch.setattr("laguna.robot.macron.controller.PiGantryConnection", type(rig.conn))
+    monkeypatch.setattr(rig.gantry, "_open_link", lambda: False)
+    assert rig.gantry.set_safe_mode(False) is False
+    assert_limits_real(rig, backup)
+
+
 # -- through a real FlumeLab (simulated hardware) --------------------------
 
 
