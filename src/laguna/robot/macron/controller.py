@@ -1607,6 +1607,11 @@ class GantryController:
         """
         return self._halt.generation + self._permission_losses
 
+    @property
+    def permission_losses(self) -> int:
+        """The part of ``motion_interruptions`` that is not a halt: safe_mode or the link closing."""
+        return self._permission_losses
+
     def set_safe_mode(self, enabled: bool) -> bool:
         """Enable or disable safe_mode.
 

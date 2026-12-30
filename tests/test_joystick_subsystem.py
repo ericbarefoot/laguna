@@ -321,3 +321,76 @@ def test_after_reset_the_lab_is_paused_and_start_continues_it(lab):
     assert lab.gantry.safe_mode
     tap(lab, Button.START)
     until(lambda: lab.safety_state.value == "running" and not lab.clock.is_paused)
+
+
+# -- findings of the review of #116 ------------------------------------------
+
+
+def test_start_twice_in_manual_mode_does_not_lift_a_scripts_pause(lab):
+    until(lambda: lab.joystick.get_status()["pendant_reporting"])
+    lab.joystick.arm()
+    lab.joystick.pendant.turn_axis_knob("X")
+    lab.pause(reason="sensor dropout")
+    take_over(lab)
+    tap(lab, Button.START)
+    until(lambda: not live(lab) and settled(lab))
+    tap(lab, Button.START)
+    until(lambda: live(lab))
+    assert lab.safety_state.name == "PAUSED"
+    tap(lab, Button.MACRO_1)
+    until(lambda: not lab.joystick.get_status()["manual"])
+    tap(lab, Button.START)
+    until(lambda: lab.safety_state.name == "RUNNING")
+
+
+def test_a_script_pausing_during_the_pendants_own_pause_ends_manual_mode(armed, monkeypatch):
+    pause, inside, go_on = armed.gantry.pause, threading.Event(), threading.Event()
+
+    def slow_pause(*args, **kwargs):
+        if threading.current_thread().name == "pendant-pause":
+            inside.set()
+            go_on.wait(5.0)
+        return pause(*args, **kwargs)
+
+    monkeypatch.setattr(armed.gantry, "pause", slow_pause)
+    tap(armed, Button.START)
+    assert inside.wait(5.0)
+    armed.gantry.pause()  # by a script
+    go_on.set()
+    until(lambda: settled(armed) and not armed.joystick.get_status()["manual"])
+    tap(armed, Button.START)
+    until(lambda: "did not make this pause" in (armed.joystick.get_status()["last_error"] or ""))
+    assert armed.gantry.halted
+
+
+def test_lab_stays_paused_when_the_gantry_does_not_resume(lab, monkeypatch):
+    lab.start(600)
+    lab.pause()
+    with monkeypatch.context() as broken:
+        broken.setattr(lab.gantry, "resume", lambda: "still paused: limits not confirmed")
+        lab.resume()
+    assert lab.safety_state.name == "PAUSED"
+    assert lab.clock.is_paused
+    lab.resume()
+    assert lab.safety_state.name == "RUNNING"
+    assert not lab.clock.is_paused
+
+
+@pytest.mark.parametrize("experiment", [True, False])
+def test_limits_switched_off_without_the_pendant_keep_the_lab_paused(lab, monkeypatch, experiment):
+    lab.joystick.disconnect()
+    del lab._subsystems["joystick"]
+    if experiment:
+        lab.start(600)
+    lab.gantry.override_soft_limits()
+    lab.pause()
+    with monkeypatch.context() as broken:
+        broken.setattr(lab.gantry, "restore_soft_limits", lambda: False)
+        broken.setattr(lab.gantry, "_restore_soft_limits_now", lambda: False)
+        with pytest.raises(RuntimeError, match="soft limits"):
+            lab.resume()
+    assert lab.safety_state.name == "PAUSED"
+    assert lab.clock.is_paused == experiment
+    lab.resume()
+    assert lab.safety_state.name == "RUNNING"
+    assert not lab.gantry.soft_limits_overridden

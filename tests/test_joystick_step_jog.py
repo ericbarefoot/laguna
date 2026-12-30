@@ -33,6 +33,7 @@ class Rig:
         self.limits = {f"{a} {v}": x for a in ("A1", "A2", "A5") for v, x in (("NLT", -5.0), ("PLT", 5000.0))}
         self.limit_error = None
         self.position = {"A1": 100.0, "A2": 200.0, "A5": 10.0, "A6": 0.0}
+        self.speeds = {"A1": 40.0, "A2": 40.0, "A5": 40.0}
         self.release_move = threading.Event()
         self.release_move.set()
         self.conn = _Snap(self, bmt_error)
@@ -83,7 +84,8 @@ class Rig:
         self.jog.update(0.0)
 
     def moves(self):
-        return [c for c in self.conn.sent if any(v in c for v in MOVE_VERBS)]
+        """Moves and speed changes sent; a verb without a value only reads it."""
+        return [c for c in self.conn.sent if any(v in c for v in MOVE_VERBS) and len(c.split()) == 3]
 
 
 class _Snap(FakeSnapConnection):
@@ -103,6 +105,10 @@ class _Snap(FakeSnapConnection):
             if self.bmt_error:
                 raise self.bmt_error
             self.rig.position[prefix] = float(args[0])
+        if verb == "SPD":
+            if args[0]:
+                self.rig.speeds[prefix] = float(args[0])
+            return f"{self.rig.speeds[prefix]:.6g}"
         if verb in ("NLT", "PLT"):
             if args[0]:
                 if self.rig.limit_error:
@@ -314,7 +320,7 @@ def test_refused_move_is_reported_and_ends_manual_mode():
     rig.jog.update(0.0)  # the loop carries on
 
 
-def test_busy_gantry_is_reported_and_stays_armed(rig):
+def test_another_operation_on_the_gantry_ends_manual_mode_but_not_arming(rig):
     held = threading.Event()
     done = threading.Event()
 
@@ -329,10 +335,67 @@ def test_busy_gantry_is_reported_and_stays_armed(rig):
     rig.conn.sent.clear()
     rig.click()
     assert rig.conn.sent == []  # not even a position read on a busy wire
+    rig.press_manual()
+    assert not rig.jog.manual
+    assert "gantry is busy (other)" in rig.jog.get_status()["last_error"]
     done.set()
     other.join()
     assert rig.moves() == []
+    assert rig.jog.armed
+    rig.press_manual()
     assert rig.jog.manual
+
+
+def test_axis_speeds_are_put_back_when_manual_mode_ends(rig):
+    """A scripted move without a speed uses whatever the axis was last given."""
+    for axis in "XZ":
+        rig.pendant.turn_axis_knob(axis)
+        rig.click()
+        rig.settle()
+    assert rig.speeds == {"A1": 5.0, "A2": 40.0, "A5": 5.0}
+    rig.press_manual()
+    assert rig.speeds == {"A1": 40.0, "A2": 40.0, "A5": 40.0}
+
+
+def test_axis_speeds_are_put_back_only_after_the_step(rig):
+    rig.click_slow()
+    rig.press_manual()
+    assert rig.speeds["A1"] == 5.0
+    rig.settle()
+    assert rig.speeds["A1"] == 40.0
+
+
+def test_a_speed_set_by_a_script_since_is_left_alone(rig):
+    rig.click()
+    rig.settle()
+    rig.speeds["A1"] = 12.0
+    rig.press_manual()
+    assert rig.speeds["A1"] == 12.0
+
+
+def test_the_experiment_does_not_start_with_the_pendants_speed(rig, monkeypatch):
+    rig.click()
+    rig.settle()
+    monkeypatch.setattr(rig.gantry.cmd, "set_speed", _refuse_speed)
+    with pytest.raises(RuntimeError, match="axis speeds"):
+        rig.jog.release()
+    monkeypatch.undo()
+    rig.jog.release()
+    assert rig.speeds["A1"] == 40.0
+
+
+def _refuse_speed(axis, value):
+    raise SnapMotionError(5, "no answer")
+
+
+def test_safe_mode_closed_and_reopened_between_polls_disarms(rig):
+    rig.gantry._permission_losses += 1  # what set_safe_mode(True) does
+    assert not rig.gantry.safe_mode
+    assert not rig.jog.armed
+    rig.click()
+    assert rig.moves() == []
+    rig.press_manual()
+    assert not rig.jog.manual
 
 
 def test_pendant_loss_ends_manual_mode_and_voids_buffered_clicks(rig):

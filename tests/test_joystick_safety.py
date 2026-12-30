@@ -226,7 +226,7 @@ def test_halt_stops_the_step_in_progress(rig, button):
     assert "A1 BST" in rig.conn.sent
     rig.settle()
     rig.click()
-    assert rig.moves() == []
+    assert [c for c in rig.moves() if "SPD" not in c] == []
 
 
 def test_click_sent_before_stop_in_the_same_batch_does_not_move(rig):

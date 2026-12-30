@@ -86,12 +86,17 @@ class RigControls:
                 logger.exception("Pendant %s through the lab failed; halting the gantry directly", tier)
         getattr(self._gantry, tier)()
 
-    def resume(self) -> None:
-        """Undo a pause. During an experiment this restarts the schedule, and so motion."""
+    def resume(self) -> bool:
+        """Undo a pause. During an experiment this restarts the schedule, and so motion.
+
+        Returns:
+            False if the rig is still halted afterwards.
+        """
         if self._lab is not None and _LAB_STATE[self._lab.safety_state.value] is not None:
             self._lab.resume()
         else:
             self._gantry.resume()
+        return self.halted is None
 
     def rearm(self) -> bool:
         """Clear a stop or e-stop. Always leaves the gantry in safe_mode."""

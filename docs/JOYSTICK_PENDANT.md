@@ -124,8 +124,16 @@ Two things must be true before the wheel moves anything:
    knob off OFF, and either no experiment or a paused one. The wheel is live at
    once. Macro-1 again ends it.
 
-A lost pendant, a failed move or a halt from elsewhere ends manual mode; press
-Macro-1 to start it again. A step that would pass a soft limit is only refused.
+A lost pendant, a failed move, a halt from elsewhere or another operation moving
+the gantry ends manual mode; press Macro-1 to start it again. After a lost
+pendant that needs no new `arm()`, so whoever switches it back on can move the
+gantry; use `disarm()` if that is not wanted.
+
+Macro-1 is refused while something else is moving the gantry. **Between two moves
+of a script it is not**: the software cannot tell that more are coming. Do not use the
+wheel while a script is moving the gantry.
+
+A step that would pass a soft limit is only refused.
 
 **Moving the gantry during an experiment**
 
@@ -136,7 +144,8 @@ Macro-1 to start it again. A step that would pass a soft limit is only refused.
 
 The experiment stays paused throughout, with its clock frozen, and only the
 pendant can move the gantry. In manual mode Start/Pause only switches the wheel
-off and on; it never resumes the experiment. `lab.resume()` at the keyboard
+off and on; it never resumes the experiment, nor any pause that was already there
+when manual mode began. `lab.resume()` at the keyboard
 does, after ending manual mode, stopping any step and restoring soft limits.
 
 **The gantry is not driven back to where it was.** The next scheduled move starts
@@ -163,6 +172,11 @@ one rung (0.5, 1, 2, 5, 10, 20, 50, 100 ... mm/s) up to `max_speed_mm_s`;
 nothing moves while the knob is on A. The LCD shows the speed in the first row
 and the maximum in the second, in m/s. The speed you choose is kept through
 pauses, manual mode and re-arming; a new connection starts at `speed_mm_s`.
+
+The controller keeps the last speed each axis was given, and a scripted move
+without `speed=` uses it. So when manual mode ends, each axis gets back the speed
+it had before, unless a script has set another since. An experiment does not
+start or resume if that fails.
 
 ## Position on the LCD
 

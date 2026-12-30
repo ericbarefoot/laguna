@@ -546,6 +546,7 @@ class FlumeLab:
         """
         lagged = self._lagged_subsystems()
         with self._gantry_from_pendant():
+            self._confirm_soft_limits()
             self._duration = duration
             self._start_wall = time.time()
             self._spinup_abort.clear()
@@ -596,6 +597,16 @@ class FlumeLab:
             yield
         finally:
             self._taking_gantry -= 1
+
+    def _confirm_soft_limits(self) -> None:
+        """Put back soft limits switched off by anyone; scheduled moves are refused without.
+
+        Raises:
+            RuntimeError: They could not be confirmed.
+        """
+        gantry = self._subsystems.get("gantry")
+        if getattr(gantry, "soft_limits_overridden", False) is True and not gantry.restore_soft_limits():
+            raise RuntimeError("soft limits are off and could not be confirmed restored")
 
     def _resume_lag_s(self, name: str, subsystem: Any) -> float:
         """Spin-up time, in seconds, `subsystem` needs before runtime may count.
@@ -941,7 +952,8 @@ class FlumeLab:
 
         Raises:
             RuntimeError: If the rig is ESTOPPED or STOPPED, or the gantry
-                could not be taken back from the pendant; it then stays paused.
+                could not be taken back from the pendant, or its soft limits
+                could not be restored; the rig then stays paused.
         """
         # First, so the state checks below still see a verb that lands during
         # the wait. Without it a resume() right after pause() found the old
@@ -976,6 +988,7 @@ class FlumeLab:
 
     def _resume_from_pause(self, remaining_s: Optional[float]) -> Optional[threading.Thread]:
         """Body of resume(), once nothing forbids it."""
+        self._confirm_soft_limits()
         logger.info("Resuming from pause...")
         lagged = self._lagged_subsystems()
         if lagged:
@@ -1007,9 +1020,21 @@ class FlumeLab:
                 if self.clock.is_running and not self.clock.is_paused:
                     self.clock.pause()
                 raise
+        # The gantry before the clock: were it to stay halted, every scheduled
+        # scan would fail while the experiment ran on.
+        notes: Dict[str, str] = {}
+        failed = self._for_each_subsystem("resume", only={"gantry"} - set(lagged), notes=notes)
+        if failed or notes:
+            detail = notes.get("gantry", "gantry.resume() raised")
+            logger.error("Staying PAUSED: the gantry did not resume (%s)", detail)
+            self.event_log.log(
+                self.clock.elapsed(), "flume_lab", "resume_failed", result="error", notes=detail
+            )
+            self.pause(reason="the gantry did not resume")
+            return None
         if self.clock.is_running and self.clock.is_paused:
             self.clock.resume()
-        self._for_each_subsystem("resume", skip=lagged)
+        self._for_each_subsystem("resume", skip={"gantry", *lagged})
         self.safety_monitor.rearm()
         self.event_log.log(self.clock.elapsed(), "flume_lab", "experiment_resume")
         with self._state_lock:
