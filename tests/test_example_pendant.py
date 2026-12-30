@@ -1,6 +1,8 @@
 """The pendant example never enables motion by itself (laguna#79)."""
 
 import importlib.util
+import os
+import signal
 from pathlib import Path
 from unittest.mock import MagicMock, call
 
@@ -16,7 +18,11 @@ def example(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module.code, "interact", MagicMock())
-    return module
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    before = [signal.getsignal(s) for s in signals]
+    yield module
+    for signum, handler in zip(signals, before):
+        signal.signal(signum, handler)
 
 
 @pytest.fixture
@@ -63,14 +69,44 @@ def test_yes_arms_and_leaving_blocks_motion_before_disconnecting(example, lab, m
     ]
 
 
-@pytest.mark.parametrize("where", ["prompt", "arm"])
+@pytest.mark.parametrize("where", ["prompt", "pendant disconnect"])
 def test_an_error_still_shuts_down(example, lab, monkeypatch, where):
     monkeypatch.setattr("builtins.input", lambda prompt: "yes")
-    (example.code.interact if where == "prompt" else lab.joystick.arm).side_effect = RuntimeError("no")
+    failing = example.code.interact if where == "prompt" else lab.joystick.disconnect
+    failing.side_effect = RuntimeError("no")
     with pytest.raises(RuntimeError):
         example.run(lab, True)
     assert lab.gantry.safe_mode is True
     lab.disconnect_all.assert_called_once()
+
+
+@pytest.mark.parametrize("second", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_a_second_signal_does_not_cut_the_shutdown_short(example, lab, monkeypatch, second):
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    signal.signal(signal.SIGHUP, example._quit)
+    signal.signal(signal.SIGTERM, example._quit)
+    example.code.interact.side_effect = lambda *a, **k: os.kill(os.getpid(), signal.SIGHUP)
+    lab.joystick.disconnect.side_effect = lambda: os.kill(os.getpid(), second)
+    with pytest.raises(SystemExit):
+        example.run(lab, True)
+    assert lab.gantry.safe_mode is True
+    lab.disconnect_all.assert_called_once()
+
+
+def test_refused_arming_stays_at_the_prompt(example, lab, monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    lab.joystick.arm.side_effect = RuntimeError("no report from the pendant yet")
+    example.run(lab, True)
+    example.code.interact.assert_called_once()
+    assert "no report from the pendant yet" in capsys.readouterr().out
+    assert lab.gantry.safe_mode is True  # closed again on the way out
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_help_shows_how_to_enable_motion_only_if_allowed(example, lab, monkeypatch, allowed):
+    monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+    example.run(lab, allowed)
+    assert ("set_safe_mode(False)" in example.code.interact.call_args.args[0]) is allowed
 
 
 def test_a_failed_connect_goes_no_further(example, lab):

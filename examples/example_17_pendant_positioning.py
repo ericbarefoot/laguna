@@ -42,9 +42,10 @@ On the pendant:
   Macro-1      manual mode on / off: with it on, each wheel click moves one step
   Start/Pause  stop the step in progress, wheel off; again, wheel back on
   Stop         stop         Fn + Stop  e-stop         Reset  clear either
-Here, after a stop or e-stop and Reset:
-  lab.gantry.set_safe_mode(False); lab.joystick.arm()
 Ctrl-D (not Ctrl-C) stops the gantry and disconnects.
+"""
+REARM = """Here, after a stop or e-stop and Reset:
+  lab.gantry.set_safe_mode(False); lab.joystick.arm()
 """
 
 
@@ -66,18 +67,32 @@ def enable_motion(lab: FlumeLab) -> bool:
         print("Motion stays blocked.")
         return False
     lab.gantry.set_safe_mode(False)  # motors on, Y and Z brakes released
-    lab.joystick.arm()
+    try:
+        lab.joystick.arm()
+    except RuntimeError as exc:  # often: the pendant has not sent anything yet
+        print(f"{exc}\nPut that right, then type: lab.joystick.arm()")
+        return False
     return True
 
 
+def ignore_signals() -> None:
+    """Let nothing but SIGKILL interrupt what follows: a second one would skip the brakes."""
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, signal.SIG_IGN)
+
+
 def shut_down(lab: FlumeLab) -> None:
-    """Stop any step, block motion, engage the brakes and disconnect."""
+    """Stop any step, block motion, engage the brakes and disconnect, whatever fails."""
+    ignore_signals()
+    print("Shutting down; Ctrl-C is ignored until it is done.")
     try:
         lab.joystick.disconnect()
-        if lab.gantry.is_connected and not lab.gantry.safe_mode:
-            lab.gantry.set_safe_mode(True)
     finally:
-        lab.disconnect_all()
+        try:
+            if lab.gantry.is_connected and not lab.gantry.safe_mode:
+                lab.gantry.set_safe_mode(True)
+        finally:
+            lab.disconnect_all()
 
 
 def run(lab: FlumeLab, allow_motion: bool) -> None:
@@ -92,12 +107,13 @@ def run(lab: FlumeLab, allow_motion: bool) -> None:
             print("ALLOW_MOTION is False: motion stays blocked.")
         elif enable_motion(lab):
             print("Armed.")
-        code.interact(HELP, local={"lab": lab}, exitmsg="")
+        code.interact(HELP + REARM if allow_motion else HELP, local={"lab": lab}, exitmsg="")
     finally:
         shut_down(lab)
 
 
 def _quit(signum: int, frame: object) -> None:
+    ignore_signals()
     raise SystemExit(f"signal {signum}: shutting down")
 
 
