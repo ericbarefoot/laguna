@@ -178,6 +178,10 @@ If the controller has commanded nothing yet (a new process), `pause()` goes by
 the VFD's published state. With no state to go by, the pump is left off and the
 pause note says so.
 
+If a pause lands while a scheduled flow row is still being sent, the pause is
+sent again after it (`halt_reapplied` in the event log), and `resume()` applies
+that row: valves first, then the pump. After a stop or estop the row is dropped.
+
 ## Spin-up lag: `resume_lag_s`
 
 A pump takes time to reach full flow, but gauges and cameras are ready the

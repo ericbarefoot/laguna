@@ -503,10 +503,8 @@ def setup_run(
                 lpm = float(exp_schedule.pump_flow(t_s)) if "pump_flow_lpm" in df.columns else 0.0
                 qin = bool(exp_schedule.qin_open(t_s)) if "qin_open" in df.columns else False
                 qaux = bool(exp_schedule.qaux_open(t_s)) if "qaux_open" in df.columns else False
-                if lpm > 0:
-                    lab.flow.set_flowrate(lpm)
-                    lab.flow.start()
-                else:
+
+                def _stop_pump():
                     # No set_flowrate(0): a calibration with a positive
                     # intercept raises on it, leaving the pump running.
                     problem = lab.flow.stop()
@@ -514,8 +512,25 @@ def setup_run(
                         # Leave the valves: closing them on a running pump
                         # would dead-head it.
                         raise RuntimeError(problem)
-                lab.flow.qin = qin
-                lab.flow.qaux = qaux
+
+                if lpm > 0:
+                    steps = [lambda: lab.flow.set_flowrate(lpm), lab.flow.start]
+                else:
+                    steps = [_stop_pump]
+                steps += [lambda: setattr(lab.flow, "qin", qin),
+                          lambda: setattr(lab.flow, "qaux", qaux)]
+                try:
+                    for step in steps:
+                        if lab.halt_pending:
+                            break
+                        step()
+                finally:
+                    # A pause or stop can land while a command awaits its
+                    # reply, and that command can then take effect after it.
+                    if lab.halt_pending:
+                        lab.reapply_halt("flow")
+                        if lab.safety_state is SafetyState.PAUSED:
+                            lab.flow.hold_for_resume(lpm, qin, qaux)
                 logger.info("Flow: %.2f lpm  qin=%s qaux=%s  (t=%.0f s)", lpm, qin, qaux, t_s)
             except Exception as e:
                 logger.error("Flow update failed: %s", e)

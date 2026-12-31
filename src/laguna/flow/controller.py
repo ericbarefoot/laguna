@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 import logging
 
 from ..mqtt import MqttSubscriber, RequestTimeout, request
@@ -95,6 +95,11 @@ class FlowController(ABC):
     @abstractmethod
     def resume(self) -> Optional[str]:
         """Restart the pump at its paused setpoint, only if it was running."""
+        ...
+
+    @abstractmethod
+    def hold_for_resume(self, lpm: float, qin: bool, qaux: bool) -> None:
+        """Keep a schedule row that a pause interrupted, for resume() to apply."""
         ...
 
     @abstractmethod
@@ -243,6 +248,8 @@ class SaflFlowController(FlowController, SubsystemLogging):
         # has been commanded yet. pause() deliberately leaves a known value
         # alone, so repeated pauses can't forget it.
         self._run_wanted: Optional[bool] = None
+        #: (lpm, qin, qaux) from a schedule row a pause interrupted.
+        self._held_row: Optional[Tuple[float, bool, bool]] = None
         self._qin_state = False
         self._qaux_state = False
 
@@ -493,8 +500,25 @@ class SaflFlowController(FlowController, SubsystemLogging):
             return "pump stopped; its state was unknown, so resume() will not start it"
         return "pump was not running; resume() will leave it off"
 
+    def hold_for_resume(self, lpm: float, qin: bool, qaux: bool) -> None:
+        """Keep a schedule row that a pause interrupted, for resume() to apply.
+
+        Sends nothing. resume() sets the valves and then, if `lpm` is above
+        zero, the pump, in place of whatever was in effect at pause().
+
+        Args:
+            lpm: The row's flow rate; 0 means the pump should be off.
+            qin: The row's inlet valve state.
+            qaux: The row's auxiliary valve state.
+        """
+        self._held_row = (lpm, qin, qaux)
+        self._run_wanted = lpm > 0
+
     def resume(self) -> Optional[str]:
         """Restart the pump at its paused setpoint, only if it was running.
+
+        A schedule row held by hold_for_resume() takes precedence, with its
+        valves set before the pump starts.
 
         A pump that was idle, stopped or estopped is left alone and nothing is
         sent: restarting it could run it against closed valves.
@@ -515,9 +539,12 @@ class SaflFlowController(FlowController, SubsystemLogging):
         target = getattr(self, "_paused_flowrate", None)
         try:
             self._require_connected()
+            if self._held_row is not None:
+                target, self.qin, self.qaux = self._held_row
             if not self._run_wanted:
                 logger.info("resume(): the pump was not running; leaving it off.")
                 self.log_event("resume_left_off")
+                self._held_row = None
                 return None
             if target and target == target and not self.set_flowrate(target):  # target==target: not NaN
                 raise RuntimeError(f"set_flowrate({target}) was not acknowledged")
@@ -526,6 +553,7 @@ class SaflFlowController(FlowController, SubsystemLogging):
         except Exception as exc:
             logger.error("Could not restart the pump on resume: %s", exc)
             return f"pump did not restart: {exc}"
+        self._held_row = None
         return None
 
     def stop(self) -> Optional[str]:
@@ -542,6 +570,7 @@ class SaflFlowController(FlowController, SubsystemLogging):
             Note about any issues encountered, or None if successful.
         """
         self._run_wanted = False  # not resumable, even if the drive doesn't answer
+        self._held_row = None
         try:
             self._vfd_stop()
             self.log_event("stop")
@@ -569,6 +598,7 @@ class SaflFlowController(FlowController, SubsystemLogging):
         being stopped. Never raises.
         """
         self._run_wanted = False
+        self._held_row = None
         problems = []
         for label, action in (
             ("stop the pump", lambda: self._vfd_stop()),

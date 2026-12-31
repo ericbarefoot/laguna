@@ -72,3 +72,61 @@ class TestZeroFlowRow:
         with pytest.raises(RuntimeError):
             rig.row(10.0)
         assert "set_io" not in rig.names()
+
+
+def _valves(sent):
+    """The (command, args) pairs sent to the valve axis."""
+    return [(c, a) for c, a in sent if c == "set_io"]
+
+
+class TestHaltWhileARowIsBeingApplied:
+    def test_uninterrupted_row_sends_setpoint_start_then_valves(self, rig):
+        rig.row(0.0)
+        assert rig.names() == ["set_setpoint_hz", "start_motor", "set_io", "set_io"]
+
+    @pytest.mark.parametrize("during", ["set_setpoint_hz", "start_motor", "set_io"])
+    def test_pause_leaves_the_pump_stopped(self, rig, during):
+        rig.hooks[during] = rig.lab.pause
+        rig.row(0.0)
+        pump = [c for c in rig.names() if c in ("start_motor", "stop_motor")]
+        assert pump[-1] == "stop_motor"
+
+    @pytest.mark.parametrize("during", ["set_setpoint_hz", "start_motor", "set_io"])
+    def test_resume_applies_the_interrupted_row_valves_first(self, rig, during):
+        rig.hooks[during] = rig.lab.pause
+        rig.row(0.0)
+        rig.sent.clear()
+        rig.lab.resume()
+        assert rig.names() == ["set_io", "set_io", "set_setpoint_hz", "start_motor"]
+        assert rig.lab.flow.get_flowrate() == 3.0 and rig.lab.flow.qin is True
+
+    def test_pause_during_an_off_row_stays_off_after_resume(self, rig):
+        rig.row(0.0)
+        rig.hooks["stop_motor"] = rig.lab.pause
+        rig.row(10.0)
+        rig.sent.clear()
+        rig.lab.resume()
+        assert "start_motor" not in rig.names()
+        assert rig.lab.flow.qin is False
+
+    def test_a_held_row_is_not_replayed_by_a_later_pause(self, rig):
+        rig.hooks["set_setpoint_hz"] = rig.lab.pause
+        rig.row(0.0)
+        rig.lab.resume()
+        rig.row(20.0)
+        rig.lab.pause()
+        rig.lab.resume()
+        assert rig.lab.flow.get_flowrate() == 5.0 and rig.lab.flow.qaux is True
+
+    @pytest.mark.parametrize("during", ["set_setpoint_hz", "start_motor", "set_io"])
+    @pytest.mark.parametrize("verb", ["estop", "end_run"])
+    def test_estop_or_end_run_leaves_pump_off_and_valves_closed(self, rig, during, verb):
+        rig.hooks[during] = getattr(rig.lab, verb)
+        rig.row(0.0)
+        pump = [c for c in rig.names() if c in ("start_motor", "stop_motor")]
+        assert pump[-1] == "stop_motor"
+        assert rig.lab.flow.qin is False and rig.lab.flow.qaux is False
+        rig.sent.clear()
+        rig.lab.rearm()
+        rig.lab.resume()
+        assert "start_motor" not in rig.names() and not _valves(rig.sent)

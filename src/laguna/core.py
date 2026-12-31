@@ -1539,6 +1539,38 @@ class FlumeLab:
         # resume() clear it, so a stale flag can't outlive the run it belongs to.
         self._spinup_abort.set()
 
+    @property
+    def halt_pending(self) -> bool:
+        """True from a pause/stop/estop until start() or resume() begins again.
+
+        A scheduled action that sends several commands checks this between
+        them. It is False during resume()'s spin-up, when the rig still reads
+        PAUSED but the T=0 actions are meant to run.
+        """
+        return self._spinup_abort.is_set()
+
+    def reapply_halt(self, name: str) -> None:
+        """Send the current halt verb to subsystem `name` again.
+
+        For an action that was mid-command when the rig halted: that command
+        can take effect after the halt's own verb did. No-op on a RUNNING rig.
+
+        Args:
+            name: Registered subsystem name.
+        """
+        verb = {
+            SafetyState.PAUSED: "pause",
+            SafetyState.STOPPED: "stop",
+            SafetyState.ESTOPPED: "estop",
+        }.get(self._safety_state)
+        if verb is None:
+            return
+        self.event_log.log(
+            self.clock.elapsed(), "flume_lab", "halt_reapplied",
+            notes=f"{verb}() to {name}: an action was in progress when the rig halted",
+        )
+        self._for_each_subsystem(verb, only={name})
+
     def _refused_by_estop(self) -> bool:
         """True if ESTOPPED, which a lesser halt must not downgrade.
 

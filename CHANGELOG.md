@@ -94,6 +94,9 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **A pause or stop landing during a scheduled flow update now sticks.** The update kept sending, so it could start the
+  pump or open a valve on a halted rig. It now stops at the next command and the halt is sent again. After a pause,
+  `resume()` applies the interrupted row, valves before pump.
 - **A scheduled 0 L/min row now always stops the pump.** It called `set_flowrate(0)` first, which raises for a pump
   calibration with a positive intercept, so `stop()` was never reached and the pump ran on. A stop that fails is now an
   error, and the row's valve changes are not applied.
