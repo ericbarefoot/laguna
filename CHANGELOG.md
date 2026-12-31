@@ -94,6 +94,9 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **A scheduled 0 L/min row now always stops the pump.** It called `set_flowrate(0)` first, which raises for a pump
+  calibration with a positive intercept, so `stop()` was never reached and the pump ran on. A stop that fails is now an
+  error, and the row's valve changes are not applied.
 - **`lab.resume()` no longer starts a pump that was off.** `SaflFlowController.resume()` sent `start_motor` after any
   pause, so pausing an idle rig and resuming it started the pump, possibly against closed valves. It now restarts only
   a pump that should be running: calling `start()` marks it so, `stop()` and `estop()` clear it. So after an estop,

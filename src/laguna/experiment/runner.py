@@ -503,8 +503,17 @@ def setup_run(
                 lpm = float(exp_schedule.pump_flow(t_s)) if "pump_flow_lpm" in df.columns else 0.0
                 qin = bool(exp_schedule.qin_open(t_s)) if "qin_open" in df.columns else False
                 qaux = bool(exp_schedule.qaux_open(t_s)) if "qaux_open" in df.columns else False
-                lab.flow.set_flowrate(lpm)
-                lab.flow.start() if lpm > 0 else lab.flow.stop()
+                if lpm > 0:
+                    lab.flow.set_flowrate(lpm)
+                    lab.flow.start()
+                else:
+                    # No set_flowrate(0): a calibration with a positive
+                    # intercept raises on it, leaving the pump running.
+                    problem = lab.flow.stop()
+                    if problem:
+                        # Leave the valves: closing them on a running pump
+                        # would dead-head it.
+                        raise RuntimeError(problem)
                 lab.flow.qin = qin
                 lab.flow.qaux = qaux
                 logger.info("Flow: %.2f lpm  qin=%s qaux=%s  (t=%.0f s)", lpm, qin, qaux, t_s)
