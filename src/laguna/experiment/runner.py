@@ -500,9 +500,11 @@ def setup_run(
             return lab.run_halt_count == run_halts
 
         if not _not_stopped() or lab.safety_state.severity > SafetyState.PAUSED.severity:
-            # estop() whatever the state now reads: a rearm() may already
-            # have taken it back to PAUSED.
-            problem = lab.flow.estop()
+            # A plain stop leaves the valves alone if the pump may still be
+            # running. Otherwise estop(), whatever the state now reads: a
+            # rearm() may already have taken it back to PAUSED.
+            stopped = lab.safety_state is SafetyState.STOPPED
+            problem = lab.flow.stop() if stopped else lab.flow.estop()
             lab.event_log.log(
                 lab.clock.elapsed(), "flow", "row_abandoned",
                 notes=problem or "stop/estop during a flow row: pump off, valves closed",

@@ -244,3 +244,18 @@ def test_off_row_still_sets_valves_when_only_a_valve_close_failed(rig):
     rig.sent.clear()
     rig.row(10.0)
     assert len(_valves(rig.sent)) == 4   # stop()'s two closes, then the row's two
+
+
+def test_end_run_during_a_row_never_closes_valves_on_a_pump_that_may_be_running(rig):
+    def end_run_with_the_pump_not_answering():
+        def refuse_stop(command, args=None):
+            rig.sent.append((command, args))
+            return {"ok": command != "stop_motor"}
+
+        rig.lab.flow._command_vfd = refuse_stop
+        rig.lab.end_run()
+
+    rig.hooks["start_motor"] = end_run_with_the_pump_not_answering
+    rig.row(0.0)
+    assert "stop_motor" in rig.names()
+    assert not _valves(rig.sent)
