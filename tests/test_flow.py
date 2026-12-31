@@ -399,7 +399,10 @@ class TestSaflFlowControllerConnected:
         start_motor command was reported as a successful resume()."""
         controller, mqtt = _make_flow()
         controller.connect()
-        controller._paused_flowrate = 10.0
+        _accept_all_vfd_replies(mqtt, ok=True)
+        controller.set_flowrate(10.0)
+        controller.start()
+        controller.pause()
         _accept_all_vfd_replies(mqtt, ok=False)
         note = controller.resume()
         assert note is not None
@@ -416,6 +419,7 @@ class TestSaflFlowControllerConnected:
         _accept_all_vfd_replies(mqtt, ok=True)
         controller.set_frequency_hz(30.0)
         assert math.isnan(controller.get_flowrate())
+        controller.start()
 
         controller.pause()
         assert controller.resume() is None
@@ -447,6 +451,101 @@ class TestSaflFlowControllerConnected:
         status = controller.get_status()
         assert status["vfd_state"] is None
         assert math.isnan(status["vfd_setpoint_hz"])
+
+
+class TestSaflFlowControllerPauseResumeRunState:
+    """resume() restarts the pump only if it was meant to be running at pause()."""
+
+    def _connected(self):
+        controller, mqtt = _make_flow()
+        _accept_all_vfd_replies(mqtt, ok=True)
+        _accept_all_valve_replies(mqtt, ok=True)
+        assert controller.connect()
+        return controller, mqtt
+
+    def _sent(self, mqtt):
+        return [p["command"] for topic, p in mqtt.published if topic == "node/vfd/commands"]
+
+    def _report(self, mqtt, state):
+        mqtt.push("node/vfd", {"state": state})
+
+    def test_never_started_pump_is_not_started(self):
+        controller, mqtt = self._connected()
+        controller.set_flowrate(10.0)
+        controller.pause()
+        assert controller.resume() is None
+        assert "start_motor" not in self._sent(mqtt)
+
+    def test_stopped_pump_is_not_restarted(self):
+        controller, mqtt = self._connected()
+        controller.set_flowrate(10.0)
+        controller.start()
+        controller.stop()
+        controller.pause()
+        assert controller.resume() is None
+        assert self._sent(mqtt).count("start_motor") == 1
+
+    def test_estop_is_not_undone_by_a_later_pause_and_resume(self):
+        controller, mqtt = self._connected()
+        controller.start()
+        controller.estop()
+        controller.pause()
+        controller.resume()
+        assert self._sent(mqtt).count("start_motor") == 1
+
+    def test_running_pump_resumes_at_its_setpoint(self):
+        controller, mqtt = self._connected()
+        controller.set_flowrate(10.0)
+        controller.start()
+        mqtt.published.clear()
+        controller.pause()
+        assert controller.resume() is None
+        assert self._sent(mqtt) == ["stop_motor", "set_setpoint_hz", "start_motor"]
+
+    def test_repeated_pause_does_not_forget_the_pump_was_running(self):
+        controller, mqtt = self._connected()
+        controller.start()
+        controller.pause()
+        controller.pause()
+        controller.resume()
+        assert self._sent(mqtt).count("start_motor") == 2
+
+    def test_pump_started_outside_this_process_is_restarted(self):
+        controller, mqtt = self._connected()
+        self._report(mqtt, "motor On - Forward")
+        controller.pause()
+        self._report(mqtt, "motor Off")   # what our own stop produces
+        controller.pause()
+        assert controller.resume() is None
+        assert self._sent(mqtt).count("start_motor") == 1
+
+    def test_own_stop_outranks_a_stale_running_status(self):
+        controller, mqtt = self._connected()
+        controller.start()
+        controller.stop()
+        self._report(mqtt, "motor On - Forward")
+        controller.pause()
+        controller.resume()
+        assert self._sent(mqtt).count("start_motor") == 1
+
+    def test_unknown_state_is_reported_and_left_off(self):
+        controller, mqtt = self._connected()
+        note = controller.pause()
+        assert "unknown" in note
+        assert controller.resume() is None
+        assert "start_motor" not in self._sent(mqtt)
+
+    def test_unacknowledged_start_falls_back_to_the_vfd_status(self):
+        controller, mqtt = self._connected()
+        controller.stop()
+        controller._command_timeout_s = 0.05
+        del mqtt._auto_replies["node/vfd/commands"]
+        assert controller.start() is False
+        _accept_all_vfd_replies(mqtt, ok=True)
+        self._report(mqtt, "motor On - Forward")
+        controller.pause()
+        controller.resume()
+        assert self._sent(mqtt).count("start_motor") == 2
 
 
 class TestSaflFlowControllerSimulated:

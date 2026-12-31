@@ -163,6 +163,16 @@ if you don't have a pump/VFD attached. Build with
 `SaflFlowController.from_config(config)`, not the constructor directly, so
 the topic defaults get derived from `mqtt.node_name`.
 
+## What `resume()` restarts
+
+`resume()` starts the pump only if it was meant to be running when it was
+paused: started with `start()` and not since ended with `stop()` or `estop()`.
+An idle pump stays off, so a pause and resume can't run it against closed valves.
+
+If the controller has commanded nothing yet (a new process, or a `start()` that
+got no reply), `pause()` goes by the VFD's published state. With no state to go
+by, the pump is left off and the pause note in the event log says so.
+
 ## Spin-up lag: `resume_lag_s`
 
 A pump takes time to reach full flow, but gauges and cameras are ready the

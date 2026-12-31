@@ -94,6 +94,10 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **`lab.resume()` no longer starts a pump that was off.** `SaflFlowController.resume()` sent `start_motor` after any
+  pause, so pausing an idle rig and resuming it started the pump, possibly against closed valves. It now restarts only
+  a pump that was running: `start()` marks it so, `stop()` and `estop()` clear it. After a restart of the program, the
+  VFD's published state decides, and with no state the pump is left off and the pause note says so.
 - **`lab.start()` and `lab.experiment()` refuse a rig that is not `RUNNING`.** After `pause()`, `end_run()`,
   `estop()`, or `estop()` then `rearm()`, they used to log "Experiment started" and run the clock while every
   scheduled action was refused, so experiment time passed and nothing was collected. They now raise `RuntimeError`
