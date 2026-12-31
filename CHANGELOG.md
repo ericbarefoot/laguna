@@ -11,6 +11,9 @@ them into a dated release section when you cut a version.
 ## [Unreleased]
 
 ### Added
+- **`examples/tutorial_full_experiment.ipynb`**, a tutorial that bench-tests each subsystem on its own and then runs
+  them together on one schedule. It runs without hardware by default (`simulate=True`). It replaces the copy at
+  `config/tutorial_full_experiment.ipynb`.
 - **Wireless pendant (`lab.add("joystick")`).** An XHC WHB04B pendant steps the gantry in X/Y/Z after an explicit
   `lab.joystick.arm()` and Macro-1 (manual mode), between experiments or while one is paused. Its buttons pause, stop, e-stop and re-arm the whole rig. Moves are not fence-checked.
   See `docs/JOYSTICK_PENDANT.md`, `docs/JOYSTICK_RIG_CHECKLIST.md` and `examples/example_17_pendant_positioning.py`.
