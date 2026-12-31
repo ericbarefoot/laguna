@@ -180,7 +180,9 @@ pause note says so.
 
 If a pause lands while a scheduled flow row is still being sent, the pause is
 sent again after it (`halt_reapplied` in the event log), and `resume()` applies
-that row: valves first, then the pump. After a stop or estop the row is dropped.
+that row: valves first, then the pump. `resume()` waits for a row still being
+sent. The next scheduled row replaces a held one, and after a stop or estop the
+row is dropped (`row_abandoned`), even if `rearm()` follows at once.
 
 ## Spin-up lag: `resume_lag_s`
 

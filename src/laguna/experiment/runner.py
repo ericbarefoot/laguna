@@ -494,6 +494,24 @@ def setup_run(
             logger.error("Flow status query failed: %s", e)
             raise
 
+    def _settle_flow_row(lpm: float, qin: bool, qaux: bool, run_halts: int) -> None:
+        """Deal with a flow row that a halt interrupted."""
+        def _not_stopped() -> bool:
+            return lab.run_halt_count == run_halts
+
+        if not _not_stopped() or lab.safety_state.severity > SafetyState.PAUSED.severity:
+            # estop() whatever the state now reads: a rearm() may already
+            # have taken it back to PAUSED.
+            problem = lab.flow.estop()
+            lab.event_log.log(
+                lab.clock.elapsed(), "flow", "row_abandoned",
+                notes=problem or "stop/estop during a flow row: pump off, valves closed",
+            )
+            return
+        # Held before the pause is re-sent, which blocks on its reply.
+        lab.flow.hold_for_resume(lpm, qin, qaux, _not_stopped)
+        lab.reapply_halt("flow")
+
     def _make_update_flow(t_s: float) -> Callable:
         def _update_flow():
             # set_flowrate()/start()/stop()/qin/qaux each log their own key
@@ -508,7 +526,7 @@ def setup_run(
                     # No set_flowrate(0): a calibration with a positive
                     # intercept raises on it, leaving the pump running.
                     problem = lab.flow.stop()
-                    if problem:
+                    if problem and problem.startswith("pump may still be running"):
                         # Leave the valves: closing them on a running pump
                         # would dead-head it.
                         raise RuntimeError(problem)
@@ -519,18 +537,23 @@ def setup_run(
                     steps = [_stop_pump]
                 steps += [lambda: setattr(lab.flow, "qin", qin),
                           lambda: setattr(lab.flow, "qaux", qaux)]
-                try:
-                    for step in steps:
-                        if lab.halt_pending:
-                            break
-                        step()
-                finally:
-                    # A pause or stop can land while a command awaits its
-                    # reply, and that command can then take effect after it.
-                    if lab.halt_pending:
-                        lab.reapply_halt("flow")
-                        if lab.safety_state is SafetyState.PAUSED:
-                            lab.flow.hold_for_resume(lpm, qin, qaux)
+
+                halts, run_halts = lab.halt_count, lab.run_halt_count
+
+                def _halted() -> bool:
+                    return lab.halt_pending or lab.halt_count != halts
+
+                with lab.flow.applying_row():
+                    try:
+                        for step in steps:
+                            if _halted():
+                                break
+                            step()
+                    finally:
+                        # A halt can land while a command awaits its reply, and
+                        # that command can then take effect after it.
+                        if _halted():
+                            _settle_flow_row(lpm, qin, qaux, run_halts)
                 logger.info("Flow: %.2f lpm  qin=%s qaux=%s  (t=%.0f s)", lpm, qin, qaux, t_s)
             except Exception as e:
                 logger.error("Flow update failed: %s", e)

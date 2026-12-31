@@ -4,6 +4,8 @@ These cover what a ``use_schedule`` flow row sends to the pump and valves,
 including when a pause or stop lands while the row is still being applied.
 """
 
+import threading
+
 import pytest
 import yaml
 
@@ -41,13 +43,17 @@ def rig(tmp_path):
     lab.flow._command_vfd = record
     lab.flow._command_valve = record
     lab.clock.start()
-    rows = {e["runtime_s"]: e["action"] for e in lab.scheduler._oneshot}
+    entries = {e["runtime_s"]: e for e in lab.scheduler._oneshot}
+
+    def fire(t):
+        entries[t]["_fired"] = True   # as the scheduler does when it dispatches
+        entries[t]["action"]()
 
     class Rig:
         pass
 
     r = Rig()
-    r.lab, r.sent, r.hooks, r.row = lab, sent, hooks, lambda t: rows[t]()
+    r.lab, r.sent, r.hooks, r.row = lab, sent, hooks, fire
     r.names = lambda: [c for c, _ in sent]
     yield r
     lab.disconnect_all()
@@ -130,3 +136,111 @@ class TestHaltWhileARowIsBeingApplied:
         rig.lab.rearm()
         rig.lab.resume()
         assert "start_motor" not in rig.names() and not _valves(rig.sent)
+
+
+class _Resume:
+    """Call lab.resume() from another thread while a command is still awaiting its reply."""
+
+    def __init__(self, lab, pause_first=True):
+        self.lab, self.pause_first = lab, pause_first
+        self.thread = threading.Thread(target=lab.resume, daemon=True)
+
+    def __call__(self):
+        if self.pause_first:
+            self.lab.pause()
+        self.thread.start()
+        self.thread.join(timeout=0.3)   # returns early only if resume() did not wait
+
+    def join(self):
+        self.thread.join(timeout=5)
+        assert not self.thread.is_alive()
+
+
+def _assert_first_row_applied(rig):
+    pump = [c for c in rig.names() if c in ("start_motor", "stop_motor")]
+    assert pump[-1] == "start_motor"
+    assert rig.lab.flow.get_flowrate() == 3.0 and rig.lab.flow.qin is True
+
+
+@pytest.mark.parametrize("lag", [None, 0.05])
+class TestResumeWhileARowIsStillBeingSent:
+    @pytest.mark.parametrize("during", ["set_setpoint_hz", "start_motor", "set_io"])
+    def test_resume_during_an_in_flight_command(self, rig, lag, during):
+        if lag:
+            rig.lab.flow.resume_lag_s = lag
+        resume = _Resume(rig.lab)
+        rig.hooks[during] = resume
+        rig.row(0.0)
+        resume.join()
+        _assert_first_row_applied(rig)
+
+    def test_resume_during_the_re_sent_pause(self, rig, lag):
+        if lag:
+            rig.lab.flow.resume_lag_s = lag
+        resume = _Resume(rig.lab, pause_first=False)
+
+        def pause_then_resume_during_the_next_stop():
+            rig.lab.pause()
+            rig.hooks["stop_motor"] = resume
+
+        rig.hooks["set_setpoint_hz"] = pause_then_resume_during_the_next_stop
+        rig.row(0.0)
+        resume.join()
+        _assert_first_row_applied(rig)
+
+
+def test_resume_during_the_t0_preroll_still_gets_the_first_row(rig):
+    rig.lab.clock.stop()
+    rig.lab.flow.resume_lag_s = 0.05
+    resume = _Resume(rig.lab)
+    rig.hooks["set_setpoint_hz"] = resume
+    rig.lab.start(5.0).join(timeout=5)
+    resume.join()
+    _assert_first_row_applied(rig)
+    rig.lab.end_run()
+
+
+def test_a_row_left_held_by_a_failed_resume_is_dropped_by_the_next_row(rig):
+    rig.hooks["set_setpoint_hz"] = rig.lab.pause
+    rig.row(0.0)
+    accept = rig.lab.flow._command_vfd
+    rig.lab.flow._command_vfd = lambda command, args=None: {"ok": command != "start_motor"}
+    rig.lab.resume()            # the start fails, so the row stays held
+    rig.lab.flow._command_vfd = accept
+    rig.row(20.0)
+    rig.lab.pause()
+    rig.lab.resume()
+    assert rig.lab.flow.get_flowrate() == 5.0 and rig.lab.flow.qaux is True
+
+
+@pytest.mark.parametrize("during", ["set_setpoint_hz", "start_motor", "set_io"])
+def test_estop_and_rearm_while_a_row_is_in_flight_leaves_everything_off(rig, during):
+    def estop_and_rearm():
+        rig.lab.estop()
+        rig.lab.rearm()
+
+    rig.hooks[during] = estop_and_rearm
+    rig.row(0.0)
+    assert rig.lab.flow.qin is False and rig.lab.flow.qaux is False
+    pump = [c for c in rig.names() if c in ("start_motor", "stop_motor")]
+    assert pump[-1] == "stop_motor"
+    rig.sent.clear()
+    rig.lab.resume()
+    assert "start_motor" not in rig.names() and not _valves(rig.sent)
+
+
+def test_off_row_still_sets_valves_when_only_a_valve_close_failed(rig):
+    rig.row(20.0)
+    failed = []
+
+    def fail_the_first_close(command, args=None):
+        rig.sent.append((command, args))
+        if not failed:
+            failed.append(1)
+            return {"ok": False}
+        return {"ok": True}
+
+    rig.lab.flow._command_valve = fail_the_first_close
+    rig.sent.clear()
+    rig.row(10.0)
+    assert len(_valves(rig.sent)) == 4   # stop()'s two closes, then the row's two

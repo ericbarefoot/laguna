@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+import threading
+from contextlib import contextmanager
+from typing import Any, Callable, ContextManager, Dict, Iterator, Optional, TYPE_CHECKING, Tuple
 import logging
 
 from ..mqtt import MqttSubscriber, RequestTimeout, request
@@ -98,7 +100,14 @@ class FlowController(ABC):
         ...
 
     @abstractmethod
-    def hold_for_resume(self, lpm: float, qin: bool, qaux: bool) -> None:
+    def applying_row(self) -> ContextManager[None]:
+        """Held while a schedule row is being sent, so resume() waits for it."""
+        ...
+
+    @abstractmethod
+    def hold_for_resume(
+        self, lpm: float, qin: bool, qaux: bool, still_valid: Callable[[], bool]
+    ) -> None:
         """Keep a schedule row that a pause interrupted, for resume() to apply."""
         ...
 
@@ -248,8 +257,10 @@ class SaflFlowController(FlowController, SubsystemLogging):
         # has been commanded yet. pause() deliberately leaves a known value
         # alone, so repeated pauses can't forget it.
         self._run_wanted: Optional[bool] = None
-        #: (lpm, qin, qaux) from a schedule row a pause interrupted.
-        self._held_row: Optional[Tuple[float, bool, bool]] = None
+        #: (lpm, qin, qaux, still_valid) from a schedule row a pause interrupted.
+        self._held_row: Optional[Tuple[float, bool, bool, Callable[[], bool]]] = None
+        #: Never taken by pause(), stop() or estop(): a halt must not queue.
+        self._row_lock = threading.Lock()
         self._qin_state = False
         self._qaux_state = False
 
@@ -500,7 +511,19 @@ class SaflFlowController(FlowController, SubsystemLogging):
             return "pump stopped; its state was unknown, so resume() will not start it"
         return "pump was not running; resume() will leave it off"
 
-    def hold_for_resume(self, lpm: float, qin: bool, qaux: bool) -> None:
+    @contextmanager
+    def applying_row(self) -> Iterator[None]:
+        """Hold while sending a schedule row; resume() waits until it is done.
+
+        Entering drops any row held from earlier, which the new one replaces.
+        """
+        with self._row_lock:
+            self._held_row = None
+            yield
+
+    def hold_for_resume(
+        self, lpm: float, qin: bool, qaux: bool, still_valid: Callable[[], bool]
+    ) -> None:
         """Keep a schedule row that a pause interrupted, for resume() to apply.
 
         Sends nothing. resume() sets the valves and then, if `lpm` is above
@@ -510,12 +533,15 @@ class SaflFlowController(FlowController, SubsystemLogging):
             lpm: The row's flow rate; 0 means the pump should be off.
             qin: The row's inlet valve state.
             qaux: The row's auxiliary valve state.
+            still_valid: Asked by resume(); False once the run has been
+                stopped or estopped, which discards the row.
         """
-        self._held_row = (lpm, qin, qaux)
-        self._run_wanted = lpm > 0
+        self._held_row = (lpm, qin, qaux, still_valid)
 
     def resume(self) -> Optional[str]:
         """Restart the pump at its paused setpoint, only if it was running.
+
+        Waits for a schedule row that is still being sent.
 
         A schedule row held by hold_for_resume() takes precedence, with its
         valves set before the pump starts.
@@ -536,11 +562,20 @@ class SaflFlowController(FlowController, SubsystemLogging):
         NaN as a real target (NaN is truthy in Python, so a naive `if
         target:` would call set_flowrate(nan) and send NaN to the drive).
         """
+        with self._row_lock:
+            return self._resume_locked()
+
+    def _resume_locked(self) -> Optional[str]:
         target = getattr(self, "_paused_flowrate", None)
         try:
             self._require_connected()
             if self._held_row is not None:
-                target, self.qin, self.qaux = self._held_row
+                lpm, qin, qaux, still_valid = self._held_row
+                if still_valid():
+                    target, self._run_wanted = lpm, lpm > 0
+                    self.qin, self.qaux = qin, qaux
+                else:
+                    self._held_row, self._run_wanted = None, False
             if not self._run_wanted:
                 logger.info("resume(): the pump was not running; leaving it off.")
                 self.log_event("resume_left_off")
