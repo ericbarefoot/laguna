@@ -56,6 +56,14 @@ class SnapMotionError(Exception):
         super().__init__(f"SnapMotion error {code}{detail}")
 
 
+class SoftLimitExceeded(SnapMotionError):
+    """A move was refused before being sent: its target is past a soft limit."""
+
+    def __init__(self, message: str) -> None:
+        """Use error code 0, as for every refusal made on this side of the wire."""
+        super().__init__(0, message)
+
+
 class SnapConnection(ABC):
     """Unified send/receive interface over Ethernet, RS232, or a socket-bridged RS232 link."""
 

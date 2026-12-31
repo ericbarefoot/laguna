@@ -4,13 +4,16 @@
 timing:
   checkpoint_file: ./experiment_checkpoint.json
   event_log: ./experiment_events.csv
-  # run_dir: ./runs           # Group each run's outputs under runs/<run_id>/ and
+  run_dir: ./runs             # DEFAULT. Group each run's outputs under runs/<run_id>/ and
                                # write a run.json manifest recording the piecewise
                                # runtime<->wall mapping (pauses shift them apart, so
                                # a scan file's timestamp cannot otherwise be converted
                                # back to experiment runtime once the process exits).
-                               # Omit to leave every subsystem writing exactly where
-                               # its own output_dir says — see laguna.run_context.
+                               # A subsystem's own output_dir still wins over it.
+                               # Set to null to switch it off, so every subsystem writes
+                               # to its own default directory — see laguna.run_context.
+                               # The event log and checkpoint stay where they are above:
+                               # a resume has to find the checkpoint from a new run_id.
 
 # weir/gauge/flow are MQTT clients of the confluence node on red.lab, not
 # direct USB serial — their topics default to `{mqtt.node_name}/...`
@@ -34,7 +37,7 @@ timing:
 
 # Flow controller (Fuji VFD pump + solenoid valves). Omit section to disable.
 # flow:
-#   calibration_file: config/example_pump_calibration.csv  # preferred — see docs/reference/pump_calibration.md
+#   calibration_file: config/pump_calibration.csv  # your own fit; preferred — see docs/reference/pump_calibration.md
 #   # Only used when calibration_file is unset. The values below are a
 #   # legacy per-pump fit — see docs/reference/pump_calibration.md for why
 #   # a real calibration_file is preferred (this inline quadratic can't
@@ -54,12 +57,28 @@ timing:
 #   ssh_user: ucrs
 #   ssh_key: ~/.ssh/id_ed25519
 #   lead_time: 5.0
-#   output_dir: ./captures/pi
+#   # output_dir: /mnt/frames    # optional. Where frames are written, first match wins:
+#   #                            #   1. this output_dir, if set (e.g. a separate drive)
+#   #                            #   2. <timing.run_dir>/<run_id>/pi_cameras/ (run_dir
+#   #                            #      defaults to ./runs, so this is the usual case)
+#   #                            #   3. ./captures/pi, only if timing.run_dir is null
 #   # Scheduling (choose one):
 #   interval_s: 30              # capture every 30 s
 #   # trigger_at: [60, 120, 180]   # capture at these specific runtime seconds
 #   # use_schedule: true            # fire at schedule CSV time_s rows;
 #   #                               # add a pi_cameras column (1/0) to filter which rows trigger
+#   # Exposure / white balance. Omit for the historical behaviour: libcamera's
+#   # AUTO exposure and white balance, restarted for every frame, so brightness and
+#   # colour drift through a run. To fix them (see docs/subsystems/camera.md):
+#   # exposure:
+#   #   mode: calibrated           # auto (default) | manual | calibrated
+#   #   calibration_file: ./pi_camera_calibration.json   # written by: laguna-picam calibrate
+#   #   warmup_s: 5                # AE/AWB warm-up used by calibrate
+#   #   # mode: manual instead takes fixed values, optionally per host:
+#   #   # exposure_time_us: 8000
+#   #   # analogue_gain: 2.0
+#   #   # awb_gains: [1.9, 1.6]    # [red, blue]
+#   #   # per_host: {pi2.local: {exposure_time_us: 12000}}
 
 # Reference frames: bring every instrument's data into one coordinate system,
 # and let you name a PLACE instead of a robot position. Omit entirely for
@@ -176,18 +195,31 @@ gantry:                       # Modusystems OEM-2T gantry (Snap2Motion ASCII pro
   # Real-mm translation from the gantry's raw zero to a real-world origin.
   coordinate_offset: {X: 0.0, Y: 0.0, Z: 0.0, Theta: 0.0}
   position_checkpoint_file: "./gantry_position.json"
+  # Holds the real soft limits (NLT/PLT) while the pendant has them switched off.
+  # Motion restores them from it after a crash, so it must be an absolute path.
+  # Leave unset to forbid the override.
+  # soft_limit_backup_file: /home/you/.laguna/gantry_soft_limits.json
+
+# Wireless pendant for positioning the gantry, with pause/stop buttons for the
+# whole rig. See docs/JOYSTICK_PENDANT.md. Its moves are NOT fence-checked, and
+# nothing moves until lab.joystick.arm(). Needs the USB receiver plugged in, or
+# connect_all() reports a failure.
+# joystick:
+#   speed_mm_s: 10               # required: step speed until changed at the pendant
+#   max_speed_mm_s: 100          # required: the most the pendant can select
+#   inverted_axes: []            # e.g. [Y] to reverse that axis's wheel direction
+#   connect_timeout_s: 25        # the idle receiver leaves USB for ~10 s at a time
 
 # OD2000 / WTT12L PowerProx rangefinders, via an ifm AL1342 IO-Link master.
 # Add one block per sensor in use — od2000 and wtt12l use the same shape,
 # paired with laguna.rangefinder.OD2000Rangefinder / WTT12LRangefinder.
+# Readings are polled over HTTP (no MQTT topic involved) — al1342_host is required.
 # od2000:
-#   topic: laguna/od2000        # MQTT topic for continuous/background monitoring
 #   pdin_port: 2                # IO-Link port — confirmed on hardware 2026-07-28
 #   offset_mm: 0.0               # physical mounting offset
-#   al1342_host: 192.168.1.251  # required for activate()/deactivate()/read_mm() — raw IP, no DNS
+#   al1342_host: 192.168.1.251  # required — raw IP, no DNS. Every read and the laser switch use it
 #   calibration_file: null      # path to a scripts/calibrate_rangefinder.py CSV, if fitted
 # wtt12l:
-#   topic: laguna/wtt12l
 #   pdin_port: 7                # DP4200 analog bridge port — confirmed on hardware 2026-07-28
 #   offset_mm: 0.0
 #   al1342_host: 192.168.1.251
@@ -292,12 +324,37 @@ gocator:
   # interval_s: 600           # scan every 10 minutes
   # trigger_at: [0, 900, 1800]  # scan at these runtime seconds
   # use_schedule: true        # scan at schedule CSV rows with a gocator column set
-  output_dir: ./data/scans
+  # output_dir: ./data/scans  # default. Setting it explicitly overrides timing.run_dir:
+  #                           # scans then stay here instead of under the run directory.
   sdk_lib_dir: null           # dir holding libGoSdk.so/libkApi.so. Omit to use
                                # $LAGUNA_GOSDK_LIB_DIR or a conventional path —
                                # build them first with scripts/build_gosdk.sh
 
+# Multi-pass surveys, scheduled like any subsystem — see docs/subsystems/experiment.md.
+# Keys are the Tile / Traverse constructor arguments; a typo is an error. Moves the
+# gantry, so it is still subject to gantry.safe_mode and fences.
+# surveys:
+#   bed_tile:
+#     kind: tile                # tile | traverse
+#     instrument: gocator
+#     origin: [0, 0, 0]
+#     length_mm: 1000
+#     width_mm: 600
+#     swath_mm: auto            # or a number; auto reads the live active area each firing
+#     scan_speed: 20            # or omit and set max_scan_speed_mm_s to let the scanner pick
+#     interval_s: 1800          # or trigger_at: [0, 900, 1800]
+#   roi_tile:                   # alternative: give a region and let the planner choose passes/overlap
+#     kind: tile
+#     roi: {x_mm: [100, 700], y_mm: [0, 2400], z_mm: 50}
+#     swath_mm: auto
+#     min_overlap: 0.1          # replaces origin / length_mm / width_mm / overlap
+#     scan_speed: 20
+#     interval_s: 1800
+
 # dslr_cameras:                # Canon EOS DSLRs via gphoto2 (pip install laguna[dslr]). Omit to disable.
+#   # A failed capture, a dropped camera or a serial mismatch pauses the whole experiment.
+#   # Connect is all-or-nothing: if one configured camera is missing, none connect. Each
+#   # camera's clock is set from the PC at pre-flight so EXIF times line up. See docs/subsystems/camera.md.
 #   # Scheduling (choose one):
 #   interval_s: 20
 #   # trigger_at: [20, 40, 60]
@@ -306,17 +363,21 @@ gocator:
 #                               #   (download is the only copy). One value for ALL cameras:
 #                               #   libgphoto2 holds a single capture target per host.
 #   card_reserve_shots: 500     # card mode: below this much free space, delete the oldest verified shots
+#   log_level: INFO             # Python logging level for this subsystem
+#   event_log_verbosity: INFO   # lowest level that also reaches the event log (independent of log_level)
 #   cameras:                    # any number; each bound by body serial, never by USB port
 #     Camera1:
-#       serial: "852078018710"  # EOS body serial — list with scripts/setup_dslr_udev.py
+#       serial: "CHANGEME"      # EOS body serial — list with scripts/setup_dslr_udev.py
 #       # device: /dev/dslr_camera1   # optional udev symlink, tried first (serial still checked)
 #       imageformat: RAW + L    # camera's own value; omit to leave as set on the body
 #       exposure:               # camera must be on M, lens on MF, auto power-off disabled
 #         iso: "800"
 #         aperture: "5.6"
 #         shutter: "1/125"
-#       output_dir: ./captures/Camera1
+#       # card_reserve_shots: 500   # per-camera override of the value above
+#       # output_dir: ./captures/Camera1  # default: <run dir>/Camera1, else ./captures/Camera1.
+#       #                         # Setting it explicitly overrides timing.run_dir: files then
+#       #                         # stay here instead of under the run directory.
 #     Camera2:
 #       serial: "CHANGEME"
 #       exposure: {iso: "800", aperture: "5.6", shutter: "1/125"}
-#       output_dir: ./captures/Camera2

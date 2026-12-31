@@ -126,7 +126,8 @@ lab.resume(60)               # resume for 60 more experiment-seconds instead
 lab.move_to(X=150)           # non-blocking: returns a MoveHandle at once
 lab.move_to(X=150).wait()    # ...or block until the move finishes
 lab.pause()                  # cancels the move in flight; lab.resume() to continue
-lab.rearm()                  # after estop — leaves the gantry in safe_mode
+lab.rearm()                  # after estop — leaves the gantry in safe_mode, rig PAUSED
+lab.resume()                 # ...needed after rearm(): lab.start() refuses a halted rig
 ```
 
 Every gantry move is fence-checked except homing and the explicitly named

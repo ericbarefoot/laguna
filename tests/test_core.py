@@ -51,6 +51,38 @@ class TestFlumeLab:
         with pytest.raises(ValueError):
             lab.add(object())
 
+    def test_add_same_instance_twice_is_noop(self, lab):
+        sub = FakeSubsystem()
+        lab.add(sub).add(sub)
+        assert lab.fake is sub
+        assert list(lab._subsystems) == ["fake"]
+
+    def test_add_different_instance_under_taken_name_raises(self, lab):
+        first = FakeSubsystem()
+        lab.add(first)
+        with pytest.raises(ValueError, match="already registered"):
+            lab.add(FakeSubsystem())
+        assert lab.fake is first
+        assert lab._subsystems["fake"] is first
+
+    def test_add_registry_name_twice_does_not_rebuild(self, lab, monkeypatch):
+        from laguna.registry import SUBSYSTEM_REGISTRY
+
+        built = []
+
+        class _Builder(FakeSubsystem):
+            @classmethod
+            def from_config(cls, config):
+                built.append(1)
+                return cls()
+
+        monkeypatch.setitem(SUBSYSTEM_REGISTRY, "fake", _Builder)
+        lab.add("fake")
+        first = lab.fake
+        lab.add("fake")
+        assert len(built) == 1
+        assert lab.fake is first
+
     def test_getattr_returns_registered_subsystem(self, lab):
         sub = FakeSubsystem()
         lab.add(sub)
@@ -184,6 +216,24 @@ class TestPlace:
         lab.place("mystery", [1.0, 2.0, 3.0])
         _, axes = gantry.move_to_calls[0]
         assert (axes["X"], axes["Y"], axes["Z"]) == (1.0, 2.0, 3.0)
+
+    def test_only_moves_the_axes_that_carry_the_instrument(self):
+        lab = FlumeLab()
+        lab.frames = FrameRegistry.from_config(
+            {
+                "experiment": {"translation": [500.0, 300.0, 0.0]},
+                "instruments": {
+                    "gocator": {"translation": [0.0, 0.0, -325.0], "carried_by": ["X", "Y"]},
+                },
+            }
+        )
+        gantry = FakeGantry()
+        lab.add(gantry)
+        lab.place("gocator", [700.0, 400.0, 0.0], speed=5.0)
+        vector, axes = gantry.move_to_calls[0]
+        assert vector is None and "Z" not in axes
+        assert axes["X"] == pytest.approx(200.0) and axes["Y"] == pytest.approx(100.0)
+        assert all(v == v for v in axes.values()), "a NaN reached move_to()"
 
     def test_requires_gantry_subsystem(self):
         with pytest.raises(RuntimeError):

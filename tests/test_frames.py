@@ -300,6 +300,29 @@ class TestOrientScan:
         pts = orient_scan(scan, frames=registry, gantry_start=[0.0, 0.0, 0.0]).to_points()
         assert pts[:, 0].min() == pytest.approx(500.0)
 
+    @pytest.mark.parametrize("start, end", [(700.0, 1000.0), (1000.0, 700.0)])
+    def test_pass_lies_between_its_start_and_end_whatever_the_mount_sign(self, start, end):
+        """A rigid mount can force sensor Y -> -X (see mounting.py), but sensor Y is
+        acquisition order: the scan must sit on the stretch the gantry actually
+        travelled, forward or reverse, not behind the start point."""
+        mounting = SensorMounting(scan_x="+Y", scan_y="-X", scan_z="+Z")
+        y_mm = np.linspace(-150.0, 150.0, 7)
+        scan = make_scan(mounting, y_mm=y_mm, gantry_axis="X",
+                         gantry_start_mm=start, gantry_end_mm=end)
+        pts = orient_scan(scan, frames=FrameRegistry()).to_points()
+        assert min(start, end) - 1e-6 <= pts[:, 0].min() and pts[:, 0].max() <= max(start, end) + 1e-6
+        assert pts[:, 0][0] == pytest.approx(start)  # first-acquired point sits at the pass start
+
+    def test_forward_and_reverse_passes_over_the_same_feature_agree(self):
+        mounting = SensorMounting(scan_x="+Y", scan_y="-X", scan_z="+Z")
+        y_mm = np.linspace(-150.0, 150.0, 7)
+        fwd = make_scan(mounting, y_mm=y_mm, gantry_axis="X", gantry_start_mm=700.0, gantry_end_mm=1000.0)
+        rev = make_scan(mounting, y_mm=y_mm, gantry_axis="X", gantry_start_mm=1000.0, gantry_end_mm=700.0)
+        a = orient_scan(fwd, frames=FrameRegistry()).to_points()
+        b = orient_scan(rev, frames=FrameRegistry()).to_points()
+        # Row k is acquired k frames into the pass: 50 mm per row here.
+        np.testing.assert_allclose(sorted(a[:, 0]), sorted(b[:, 0]))
+
     def test_missing_start_position_raises(self):
         with pytest.raises(ValueError, match="needs the gantry position"):
             orient_scan(make_scan(), frames=FrameRegistry.from_config(RIG))
@@ -550,3 +573,127 @@ class TestOrientGocatorProfile:
         profile = make_profile(gantry_position={"X": 0.0, "Y": 0.0, "Z": 0.0})
         with pytest.raises(ValueError, match="unknown output format"):
             orient_gocator_profile(profile, frames=registry, output=tmp_path / "oriented.txt")
+
+
+class TestAxisCorrespondence:
+    def _frames(self, rotation_deg):
+        return FrameRegistry.from_config({"experiment": {"rotation_deg": rotation_deg}})
+
+    @pytest.mark.parametrize("rotation, swapped", [(0, False), (180, False), (90, True), (-90, True), (270, True)])
+    def test_axes_match_or_swap_with_the_rotation(self, rotation, swapped):
+        f = self._frames(rotation)
+        assert f.gantry_axis_for("X") == ("Y" if swapped else "X")
+        assert f.gantry_axis_for("Y") == ("X" if swapped else "Y")
+        assert f.gantry_axis_for("Z") == "Z"
+
+    @pytest.mark.parametrize("rotation", [0, 90, 180, -90, 270])
+    def test_the_two_lookups_are_inverses(self, rotation):
+        f = self._frames(rotation)
+        for axis in "XYZ":
+            assert f.experiment_axis_for(f.gantry_axis_for(axis)) == axis
+
+    def test_diagonal_frame_has_no_single_axis(self):
+        with pytest.raises(ValueError, match="multiple of 90"):
+            self._frames(45).gantry_axis_for("X")
+        with pytest.raises(ValueError, match="multiple of 90"):
+            self._frames(45).experiment_axis_for("X")
+
+    def test_unknown_axis_name_is_an_error(self):
+        with pytest.raises(ValueError, match="'X', 'Y' or 'Z'"):
+            self._frames(0).gantry_axis_for("W")
+
+
+class TestCarriedBy:
+    """An instrument that isn't on an axis ignores that axis's position."""
+
+    OFF_Z = {
+        "experiment": {"translation": [500.0, 300.0, 0.0]},
+        "instruments": {"gocator": {"translation": [0.0, 0.0, -325.0], "carried_by": ["X", "Y"]}},
+    }
+
+    def test_default_is_every_axis(self):
+        """Without carried_by, all three axes move the instrument, as before."""
+        r = FrameRegistry.from_config(RIG)
+        assert r.frame_for("gocator").carried_by == ("X", "Y", "Z")
+        np.testing.assert_allclose(
+            r.to_experiment("gocator", [0, 0, 0], [10, 20, 30]), [510, 320, -295]
+        )
+
+    def test_to_experiment_and_point_for_ignore_z(self):
+        """The gantry's Z position doesn't move an instrument that isn't on Z."""
+        r = FrameRegistry.from_config(self.OFF_Z)
+        np.testing.assert_allclose(
+            r.to_experiment("gocator", [0, 0, 0], [10, 20, 30]), [510, 320, -325]
+        )
+        np.testing.assert_allclose(r.experiment_point_for("gocator", [10, 20, 30]), [510, 320, -325])
+        pts = r.to_experiment("gocator", np.zeros((2, 3)), [[1, 2, 3], [4, 5, 6]])
+        np.testing.assert_allclose(pts[:, 2], [-325, -325])
+
+    def test_orient_scan_ignores_gantry_z(self):
+        """A scan's heights don't depend on where Z happened to be."""
+        r = FrameRegistry.from_config(self.OFF_Z)
+        low = make_scan(gantry_axis="X", gantry_start_mm=700.0, gantry_start=[700.0, 0.0, 0.0])
+        high = make_scan(gantry_axis="X", gantry_start_mm=700.0, gantry_start=[700.0, 0.0, 50.0])
+        z_low = orient_scan(low, frames=r).to_points()[:, 2]
+        z_high = orient_scan(high, frames=r).to_points()[:, 2]
+        np.testing.assert_allclose(z_high, z_low)
+        np.testing.assert_allclose(z_low, 1.0 - 325.0)
+
+    def test_travel_axis_must_carry_the_sensor(self):
+        """A pass along an axis that doesn't carry the sensor is an error."""
+        r = FrameRegistry.from_config(self.OFF_Z)
+        scan = make_scan(gantry_axis="Z", gantry_start_mm=0.0, gantry_start=[0.0, 0.0, 0.0])
+        with pytest.raises(ValueError, match="carried_by"):
+            orient_scan(scan, frames=r)
+
+    def test_gantry_target_leaves_uncarried_axes_unspecified(self):
+        """Nothing to command on an axis that doesn't move the instrument: NaN, not a stray Z."""
+        r = FrameRegistry.from_config(self.OFF_Z)
+        target = r.gantry_target_for("gocator", [700, 400, 0])
+        np.testing.assert_allclose(target[:2], [200, 100])
+        assert np.isnan(target[2])
+
+    def test_default_target_has_no_nan(self):
+        r = FrameRegistry.from_config(RIG)
+        assert np.isfinite(r.gantry_target_for("gocator", [700, 400, 0])).all()
+
+    def test_round_trip_on_the_carried_axes(self):
+        r = FrameRegistry.from_config(self.OFF_Z)
+        for point in ([700, 400, 0], [510, 320, 77], [500, 300, -5]):
+            back = r.experiment_point_for("gocator", r.gantry_target_for("gocator", point))
+            np.testing.assert_allclose(back[:2], point[:2])
+            assert back[2] == pytest.approx(-325.0)  # the sensor's fixed height
+
+    def test_to_experiment_ignores_nan_on_uncarried_axes(self):
+        r = FrameRegistry.from_config(self.OFF_Z)
+        target = r.gantry_target_for("gocator", [700, 400, 0])
+        np.testing.assert_allclose(
+            r.to_experiment("gocator", [0, 0, 0], target)[:2], [700, 400]
+        )
+
+    def test_retarget_specifies_only_the_new_instruments_carried_axes(self):
+        cfg = {
+            "experiment": {"translation": [0.0, 0.0, 0.0]},
+            "instruments": {
+                "od2000": {"translation": [10.0, 5.0, 0.0]},
+                "gocator": {"translation": [0.0, 0.0, -325.0], "carried_by": ["X", "Y"]},
+            },
+        }
+        r = FrameRegistry.from_config(cfg)
+        out = r.retarget("od2000", "gocator", [100, 100, 50])
+        np.testing.assert_allclose(out[:2], [110, 105])
+        assert np.isnan(out[2])
+        # The other way: the od2000 is on Z, so it gets a Z that puts it at the
+        # gocator's measurement height from a gantry Z the gocator ignores.
+        back = r.retarget("gocator", "od2000", [100, 100, 999])
+        np.testing.assert_allclose(back, [90, 95, -325])
+
+    def test_retarget_default_rig_unchanged(self):
+        r = FrameRegistry.from_config(RIG)
+        np.testing.assert_allclose(r.retarget("od2000", "wtt12l", [1, 2, 3]), [1, 2 - 49, 3])
+        assert np.isfinite(r.retarget("od2000", "gocator", [1, 2, 3])).all()
+
+    def test_unknown_axis_rejected(self):
+        """carried_by only accepts X, Y and Z."""
+        with pytest.raises(ValueError):
+            InstrumentFrame.from_config("gocator", {"carried_by": ["X", "Theta"]})

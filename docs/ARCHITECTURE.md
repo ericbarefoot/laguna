@@ -107,7 +107,9 @@ background-thread variants:
 - `FlumeLab.start(duration)` — the usual entry point. Starts the clock,
   logs `experiment_start`, and runs the scheduler loop on a background
   thread, leaving the caller (REPL, notebook, or `run_blocking()` in
-  `laguna.experiment.runner`) free.
+  `laguna.experiment.runner`) free. It raises `RuntimeError`, before
+  starting or writing anything, unless the rig is `RUNNING`; see
+  [Starting on a halted rig](#starting-on-a-halted-rig).
 
 Each *scheduled* action (`scheduler.repeat()` / `scheduler.at()`) also fires
 in its own daemon thread (`Scheduler._fire`), so a slow gauge read or camera
@@ -140,6 +142,26 @@ and recovered with `rearm()` without losing state such as the gantry's
 position reference. Both `pause()`/`stop()`(-as-pause) refuse to run while
 the rig is already `ESTOPPED`, since that is the more severe tier; call
 `rearm()` first.
+
+#### Starting on a halted rig
+
+The scheduler refuses every action unless the rig is `RUNNING`, so
+`FlumeLab.start()` and `FlumeLab.experiment()` refuse to begin a run in any
+other state rather than let experiment time pass with nothing collected. They
+never resume the rig for you. The table shows `start()`; `experiment()` follows
+the same recovery steps.
+
+| Rig state | No run begun yet | A run has already begun |
+|---|---|---|
+| `PAUSED` | `resume()`, then `start()` | `resume()` continues that run |
+| `ESTOPPED` | `rearm()`, `resume()`, then `start()` | `rearm()`, then `resume()` continues that run |
+| `STOPPED` | `rearm()`, `resume()`, then `start()` | the run is over; new run (below) |
+| `RUNNING` | `start()` | refused; new run (below) |
+
+A `FlumeLab` holds one run: one `run_id`, one clock, one schedule. For the
+next run, in the same process or not, call `disconnect_all()` and create a
+new `FlumeLab`. `rearm()` leaves the gantry in `safe_mode`, so a run that
+scans needs an explicit `lab.gantry.set_safe_mode(False)` as well.
 
 `experiments/weir_gauge_camera_experiment.py`, via
 `laguna.experiment.runner.run_blocking()`, wraps the same `start()`/

@@ -8,6 +8,7 @@ so this is the normal case, not a corner case.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -45,6 +46,99 @@ class TestRunDirectory:
     def test_directory_is_created_on_use(self, tmp_path):
         ctx = RunContext(root=str(tmp_path), run_id="R2")
         assert ctx.directory.is_dir()
+
+
+class TestExplicitOutputDirWins:
+    """GH #43: a deliberately configured output_dir must beat the run directory."""
+
+    def test_configured_dir_beats_run_directory(self, tmp_path):
+        ctx = RunContext(root=str(tmp_path / "runs"), run_id="R")
+        elsewhere = tmp_path / "other_drive" / "scans"
+        assert ctx.path_for("gocator", "./data/scans", configured_dir=str(elsewhere)) == elsewhere
+
+    def test_configured_dir_is_not_created_by_path_for(self, tmp_path):
+        ctx = RunContext(root=str(tmp_path / "runs"), run_id="R")
+        elsewhere = tmp_path / "other_drive" / "scans"
+        ctx.path_for("gocator", "./data/scans", configured_dir=str(elsewhere))
+        assert not elsewhere.exists()
+        assert not (ctx.directory / "gocator").exists()
+
+    def test_configured_dir_without_run_directory_is_unchanged(self):
+        assert str(RunContext().path_for("gocator", "./d", configured_dir="./mine")) == "mine"
+
+    def test_unset_configured_dir_still_uses_run_directory(self, tmp_path):
+        ctx = RunContext(root=str(tmp_path), run_id="R")
+        assert ctx.path_for("gocator", "./d", configured_dir=None) == tmp_path / "R" / "gocator"
+
+
+class TestGocatorRunDirectoryRouting:
+    """setup_run() must pass only a *user-set* gocator.output_dir as explicit."""
+
+    def _lab(self, tmp_path, gocator_extra):
+        import yaml
+
+        from laguna.experiment.runner import setup_run
+
+        path = tmp_path / "cfg.yaml"
+        path.write_text(yaml.safe_dump({
+            "timing": {"run_dir": str(tmp_path / "runs")},
+            "gocator": dict(gocator_extra),
+        }))
+        return setup_run(str(path), simulate=True)
+
+    def test_unset_output_dir_goes_under_run_directory(self, tmp_path):
+        lab = self._lab(tmp_path, {})
+        assert lab.gocator._output_dir == lab.run.directory / "gocator"
+
+    def test_explicit_output_dir_is_kept(self, tmp_path):
+        mine = tmp_path / "separate_drive"
+        lab = self._lab(tmp_path, {"output_dir": str(mine)})
+        assert lab.gocator._output_dir == mine
+
+
+class TestCameraRunDirectoryRouting:
+    """DSLR and Pi frames follow the run directory unless output_dir is set."""
+
+    def _lab(self, tmp_path, body, run_dir=True):
+        import yaml
+
+        from laguna.experiment.runner import setup_run
+
+        # run_dir defaults to ./runs, so "no run directory" has to be asked for.
+        body.setdefault("timing", {})["run_dir"] = str(tmp_path / "runs") if run_dir else None
+        path = tmp_path / "cfg.yaml"
+        path.write_text(yaml.safe_dump(body))
+        return setup_run(str(path), simulate=True)
+
+    def test_dslr_frames_land_under_the_run_directory(self, tmp_path):
+        hangang = tmp_path / "hangang-drive"
+        lab = self._lab(tmp_path, {
+            "dslr_cameras": {"cameras": {
+                "Nakdong": {},
+                "Hangang": {"output_dir": str(hangang)},
+            }},
+        })
+        assert lab.dslr_cameras.output_dirs["Nakdong"] == (
+            lab.run.directory / "dslr_cameras" / "Nakdong"
+        )
+        assert lab.dslr_cameras.output_dirs["Hangang"] == hangang
+        assert not (lab.run.directory / "dslr_cameras" / "Hangang").exists()
+
+    def test_pi_frames_land_under_the_run_directory(self, tmp_path):
+        lab = self._lab(tmp_path, {"pi_cameras": {"hosts": ["sirius.lab"]}})
+        assert lab.pi_cameras.output_dir == lab.run.directory / "pi_cameras"
+
+    def test_configured_pi_output_dir_beats_the_run_directory(self, tmp_path):
+        mine = tmp_path / "separate_drive"
+        lab = self._lab(tmp_path, {"pi_cameras": {"output_dir": str(mine)}})
+        assert lab.pi_cameras.output_dir == mine
+        assert not (lab.run.directory / "pi_cameras").exists()
+
+    def test_pi_without_a_run_directory_stays_in_captures_pi(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        lab = self._lab(tmp_path, {"pi_cameras": {"hosts": ["sirius.lab"]}}, run_dir=False)
+        assert lab.pi_cameras.output_dir == Path("./captures/pi")
+        assert (tmp_path / "captures" / "pi").is_dir()
 
 
 class TestTimeline:
@@ -168,8 +262,20 @@ class TestFlumeLabIntegration:
     def test_a_run_id_exists_from_construction(self):
         assert FlumeLab().run.run_id
 
-    def test_run_dir_off_unless_configured(self):
-        assert FlumeLab().run.directory is None
+    def test_run_dir_defaults_to_runs_in_the_working_directory(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        lab = FlumeLab()
+        assert lab.run.root == Path("runs")
+        assert lab.run.directory == Path("runs") / lab.run.run_id
+        assert (tmp_path / "runs" / lab.run.run_id).is_dir()
+
+    def test_a_null_run_dir_turns_the_run_directory_off(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        cfg = tmp_path / "cfg.yaml"
+        cfg.write_text("timing:\n  run_dir: null\n")
+        lab = FlumeLab(str(cfg))
+        assert lab.run.directory is None
+        assert not (tmp_path / "runs").exists()
 
     def test_pause_and_resume_are_recorded(self):
         lab = FlumeLab()

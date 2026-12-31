@@ -62,7 +62,7 @@ print(list(SUBSYSTEM_REGISTRY))
 ```
 
 `mqtt` is deliberately not in this list even though `MqttSubscriber` has a
-`from_config()` — each rangefinder already builds its own private
+`from_config()` — weir, gauge and flow already build their own private
 `MqttSubscriber` from the shared `mqtt:` config section, so a standalone
 `lab.mqtt` would just be a second, unused connection to the same broker.
 Build one directly if you actually need one:
@@ -85,12 +85,8 @@ class SaflWeirController(WeirController, SubsystemLogging):
 class RangefinderSubsystem:
     @classmethod
     def from_config(cls, config: "Config") -> "RangefinderSubsystem":
-        # Reaches into the *sibling* 'mqtt:' section to build its own
-        # private MqttSubscriber — every rangefinder gets its own client
-        # ID, so several can share one broker without fighting.
-        section = config.get(cls.subsystem_name)
-        mqtt_subscriber = MqttSubscriber(config.get("mqtt"))
-        return cls(section, mqtt_subscriber)
+        # Polls the AL1342 over HTTP, so no MQTT client is needed.
+        return cls(config.get(cls.subsystem_name))
 ```
 
 ```python
@@ -194,20 +190,41 @@ segments themselves:
 
 ### Persisting the operational log to disk
 
-Set `timing.run_dir` and it's written automatically, alongside anything
-else the run produces:
-
-```yaml
-timing:
-  run_dir: ./runs
-```
+It is written automatically, alongside anything else the run produces. The
+run directory is on by default (`timing.run_dir: ./runs`):
 
 ```
 runs/20260805T120400Z-9f3a/laguna.log
 ```
 
-No `run_dir` configured → terminal only, exactly like before this system
-existed.
+Set `timing.run_dir: null` to turn it off → terminal only, and each subsystem
+writes to its own default directory.
+
+### One run folder per process: what that means after a crash
+
+Every `FlumeLab` (so every process start) gets a **new** `run_id` and folder.
+`run.json` is rewritten at start, at every pause and resume, whenever a subsystem
+records an output, and at a clean end. So after a crash you can see what the run
+had done: `RunContext.load("runs/<run_id>")` gives the pause intervals and the
+recorded outputs, a run that never ended has `ended_wall: null`, and its
+`laguna.log` is still there. A restart never writes into the crashed run's
+folder, so nothing in it is overwritten or mixed with the new run's files.
+
+What a restart does **not** do (as of this writing):
+
+- It does not re-attach to the crashed run's folder or `run_id`. The remainder of
+  the experiment lands in a new folder; nothing records that it continues the
+  first.
+- It does not restore the clock. Runtime restarts at 0, so a `t<runtime>` in the
+  new folder is not the same instant as the same `t<runtime>` in the old one, and
+  scheduled events start again from the beginning of the schedule.
+- The checkpoint and the event log are deliberately **not** in the run folder:
+  `timing.checkpoint_file` and `timing.event_log` stay at their cwd-relative
+  paths, because a new `run_id` could not find a checkpoint kept inside the old
+  folder. `lab.experiment(resume=True)` reloads the checkpoint; today only
+  surveys use it to skip completed passes.
+- Pi frames are not in `run.json` yet (see GH #104), so for those, list
+  `pi_cameras/*/`.
 
 ### `FlumeLab(debug=True)` — one switch, not N config edits
 
@@ -261,9 +278,9 @@ simulated backend today — gantry, gocator, weir, flow, gauge,
   is `fences.py`'s job, real in every mode, and a rehearsal that let
   fence-violating scripts through would be worse than no rehearsal.
 - **The rangefinders (`od2000`/`wtt12l`) rehearse too** — `connect()`
-  succeeds with no MQTT broker or AL1342 needed, `activate()`/
+  succeeds with no AL1342 needed, `activate()`/
   `deactivate()` skip the real IO-Link HTTP write, and every reading
-  (`get_distance_mm()`, `read_mm()`, `get_status()`'s numeric fields) comes
+  (`read_mm()`, `get_status()`'s numeric fields) comes
   back `NaN`. Every entry in `laguna.registry.SUBSYSTEM_REGISTRY` has a
   simulated path today — `_NO_SIMULATED_BACKEND` is empty, kept only as
   the fail-closed guard for whatever gets added next without one.
