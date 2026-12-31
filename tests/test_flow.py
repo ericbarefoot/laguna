@@ -535,17 +535,60 @@ class TestSaflFlowControllerPauseResumeRunState:
         assert controller.resume() is None
         assert "start_motor" not in self._sent(mqtt)
 
-    def test_unacknowledged_start_falls_back_to_the_vfd_status(self):
+    def test_rejected_start_is_retried_on_resume(self):
+        controller, mqtt = self._connected()
+        controller.stop()
+        _accept_all_vfd_replies(mqtt, ok=False)
+        assert controller.start() is False
+        _accept_all_vfd_replies(mqtt, ok=True)
+        controller.pause()
+        assert controller.resume() is None
+        assert self._sent(mqtt).count("start_motor") == 2
+
+    def test_unacknowledged_start_is_retried_on_resume(self):
         controller, mqtt = self._connected()
         controller.stop()
         controller._command_timeout_s = 0.05
         del mqtt._auto_replies["node/vfd/commands"]
         assert controller.start() is False
         _accept_all_vfd_replies(mqtt, ok=True)
-        self._report(mqtt, "motor On - Forward")
+        self._report(mqtt, "motor Off")
         controller.pause()
         controller.resume()
         assert self._sent(mqtt).count("start_motor") == 2
+
+    def test_estop_while_start_awaits_its_reply_stays_stopped(self):
+        controller, mqtt = self._connected()
+        hit = []
+
+        def reply(payload):
+            if payload["command"] == "start_motor" and not hit:
+                hit.append(1)
+                controller.estop()
+            return {"request_id": payload["request_id"], "ok": True}
+
+        # estop()'s own request drains the shared reply topic, so keep the wait short
+        controller._command_timeout_s = 0.05
+        mqtt.auto_reply_on("node/vfd/commands", "node/vfd/replies", reply)
+        controller.start()
+        controller.pause()
+        controller.resume()
+        assert self._sent(mqtt).count("start_motor") == 1
+
+    @pytest.mark.parametrize("payload", ["offline", 3, ["x"]])
+    def test_pause_still_stops_the_pump_on_a_malformed_status(self, payload):
+        controller, mqtt = self._connected()
+        mqtt.push("node/vfd", payload)
+        controller.pause()
+        assert self._sent(mqtt) == ["stop_motor"]
+
+    def test_leaving_the_pump_off_is_recorded_in_the_event_log(self):
+        controller, _ = self._connected()
+        log = _FakeEventLog()
+        controller.attach_event_log(log, _FakeClock())
+        controller.estop()
+        controller.resume()
+        assert "resume_left_off" in str(log.rows)
 
 
 class TestSaflFlowControllerSimulated:

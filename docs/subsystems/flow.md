@@ -165,13 +165,18 @@ the topic defaults get derived from `mqtt.node_name`.
 
 ## What `resume()` restarts
 
-`resume()` starts the pump only if it was meant to be running when it was
-paused: started with `start()` and not since ended with `stop()` or `estop()`.
-An idle pump stays off, so a pause and resume can't run it against closed valves.
+`resume()` starts the pump only if `start()` has been called and neither
+`stop()` nor `estop()` since. A start that failed or got no reply still counts,
+so `resume()` retries it and reports if it fails again. Otherwise nothing is
+sent and `resume_left_off` is written to the event log.
 
-If the controller has commanded nothing yet (a new process, or a `start()` that
-got no reply), `pause()` goes by the VFD's published state. With no state to go
-by, the pump is left off and the pause note in the event log says so.
+So after `estop()` or `end_run()`, then `rearm()` and `resume()`, the pump
+stays off and the valves stay closed until the next scheduled flow row or your
+own `start()`.
+
+If the controller has commanded nothing yet (a new process), `pause()` goes by
+the VFD's published state. With no state to go by, the pump is left off and the
+pause note says so.
 
 ## Spin-up lag: `resume_lag_s`
 

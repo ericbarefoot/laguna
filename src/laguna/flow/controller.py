@@ -238,10 +238,10 @@ class SaflFlowController(FlowController, SubsystemLogging):
         self._mqtt = mqtt_subscriber
         self._is_connected = False
         self._current_flowrate = 0.0
-        # Whether the pump is meant to be running: True after start(), False
-        # after stop()/estop(), None if this object doesn't know (new process,
-        # or a start() that was never acknowledged). pause() deliberately
-        # leaves a known value alone, so repeated pauses can't forget it.
+        # Whether the pump is meant to be running: True once start() is called
+        # (acknowledged or not), False after stop()/estop(), None if nothing
+        # has been commanded yet. pause() deliberately leaves a known value
+        # alone, so repeated pauses can't forget it.
         self._run_wanted: Optional[bool] = None
         self._qin_state = False
         self._qaux_state = False
@@ -424,18 +424,17 @@ class SaflFlowController(FlowController, SubsystemLogging):
             RuntimeError: If not connected.
         """
         self._require_connected()
+        # Set before sending, not on the reply: a failed start is still wanted
+        # (resume() retries it and reports), and a stop()/estop() that lands
+        # while this waits for the reply must be the one that sticks.
+        self._run_wanted = True
         try:
             reply = self._command_vfd("start_motor")
         except RequestTimeout:
             logger.error("start(): no reply from confluence node")
-            if not self._run_wanted:
-                self._run_wanted = None  # it may have started anyway
             return False
         self.log_event("start")
-        ok = bool(reply.get("ok", True))
-        if ok:
-            self._run_wanted = True
-        return ok
+        return bool(reply.get("ok", True))
 
     def _vfd_stop(self) -> None:
         """Stop the pump drive itself. See stop() for the safety verb.
@@ -518,6 +517,7 @@ class SaflFlowController(FlowController, SubsystemLogging):
             self._require_connected()
             if not self._run_wanted:
                 logger.info("resume(): the pump was not running; leaving it off.")
+                self.log_event("resume_left_off")
                 return None
             if target and target == target and not self.set_flowrate(target):  # target==target: not NaN
                 raise RuntimeError(f"set_flowrate({target}) was not acknowledged")
@@ -666,7 +666,9 @@ class SaflFlowController(FlowController, SubsystemLogging):
         """The VFD's last published "state" string, or None if there is none."""
         if self._simulated or not self._is_connected:
             return None
-        state = (self._mqtt.get_latest(self._vfd_status_topic) or {}).get("state")
+        # A non-JSON payload arrives as a str; pause() must still reach the stop.
+        status = self._mqtt.get_latest(self._vfd_status_topic)
+        state = status.get("state") if isinstance(status, dict) else None
         return state if isinstance(state, str) else None
 
     def get_status(self) -> Dict[str, Any]:
