@@ -226,6 +226,8 @@ class FlumeLab:
         # during its pre-roll clears the event, so the event alone would let
         # that thread wait out a second lag and release the clock beside resume().
         self._spinup_gen = 0
+        #: Counts stops and estops only, so a rearm() can't hide one.
+        self._run_halt_count = 0
         # The thread whose spin-up is current (start()'s, or the latest
         # resume()). Only it may re-send a verb after being abandoned: a late
         # pause() from an older one would stop the pump a newer resume() had
@@ -1534,10 +1536,54 @@ class FlumeLab:
                 self._safety_state = state
             # Under the lock with the state: rearm() uses it to notice a halt.
             self._spinup_gen += 1
+            if state.severity >= SafetyState.STOPPED.severity:
+                self._run_halt_count += 1
         # After the update, so a spin-up woken by this reads the new state. Set
         # on every escalation, even a long-after PAUSED -> STOPPED: start() and
         # resume() clear it, so a stale flag can't outlive the run it belongs to.
         self._spinup_abort.set()
+
+    @property
+    def halt_pending(self) -> bool:
+        """True from a pause/stop/estop until start() or resume() begins again.
+
+        A scheduled action that sends several commands checks this between
+        them. It is False during resume()'s spin-up, when the rig still reads
+        PAUSED but the T=0 actions are meant to run.
+        """
+        return self._spinup_abort.is_set()
+
+    @property
+    def halt_count(self) -> int:
+        """Number of pauses, stops and estops so far. A change means one landed."""
+        return self._spinup_gen
+
+    @property
+    def run_halt_count(self) -> int:
+        """Number of stops and estops so far, which rearm() does not reset."""
+        return self._run_halt_count
+
+    def reapply_halt(self, name: str) -> None:
+        """Send the current halt verb to subsystem `name` again.
+
+        For an action that was mid-command when the rig halted: that command
+        can take effect after the halt's own verb did. No-op on a RUNNING rig.
+
+        Args:
+            name: Registered subsystem name.
+        """
+        verb = {
+            SafetyState.PAUSED: "pause",
+            SafetyState.STOPPED: "stop",
+            SafetyState.ESTOPPED: "estop",
+        }.get(self._safety_state)
+        if verb is None:
+            return
+        self.event_log.log(
+            self.clock.elapsed(), "flume_lab", "halt_reapplied",
+            notes=f"{verb}() to {name}: an action was in progress when the rig halted",
+        )
+        self._for_each_subsystem(verb, only={name})
 
     def _refused_by_estop(self) -> bool:
         """True if ESTOPPED, which a lesser halt must not downgrade.

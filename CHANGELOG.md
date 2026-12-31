@@ -94,6 +94,17 @@ them into a dated release section when you cut a version.
   `data/scans/` are left where they are: pass `LOAD_FROM` the old folder to reuse one.
 
 ### Fixed
+- **A pause or stop landing during a scheduled flow update now sticks.** The update kept sending, so it could start the
+  pump or open a valve on a halted rig. It now stops at the next command and the halt is sent again. After a pause,
+  `resume()` applies the interrupted row, valves before pump.
+- **A scheduled 0 L/min row now always stops the pump.** It called `set_flowrate(0)` first, which raises for a pump
+  calibration with a positive intercept, so `stop()` was never reached and the pump ran on. A stop that fails is now an
+  error, and the row's valve changes are not applied.
+- **`lab.resume()` no longer starts a pump that was off.** `SaflFlowController.resume()` sent `start_motor` after any
+  pause, so pausing an idle rig and resuming it started the pump, possibly against closed valves. It now restarts only
+  a pump that should be running: calling `start()` marks it so, `stop()` and `estop()` clear it. So after an estop,
+  `rearm()` and `resume()` leave the pump off (logged as `resume_left_off`). After a restart of the program, the VFD's
+  published state decides, and with no state the pump is left off and the pause note says so.
 - **`lab.start()` and `lab.experiment()` refuse a rig that is not `RUNNING`.** After `pause()`, `end_run()`,
   `estop()`, or `estop()` then `rearm()`, they used to log "Experiment started" and run the clock while every
   scheduled action was refused, so experiment time passed and nothing was collected. They now raise `RuntimeError`

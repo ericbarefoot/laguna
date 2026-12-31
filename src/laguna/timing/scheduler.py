@@ -290,7 +290,13 @@ class Scheduler:
         return False
 
     def pending(self, subsystems: Collection[str], up_to: float = 0.0) -> Set[str]:
-        """Names in `subsystems` with a one-shot due at or before `up_to` that has not fired."""
+        """Names in `subsystems` with a one-shot due at or before `up_to` that has not fired.
+
+        Waits for a pre-roll in progress, whose action is not marked fired yet:
+        resume() would otherwise skip both it and the subsystem's resume().
+        """
+        with self._preroll_lock:
+            pass
         return {
             e["subsystem"] for e in self._oneshot
             if not e["_fired"] and e["subsystem"] in subsystems and e["runtime_s"] <= up_to

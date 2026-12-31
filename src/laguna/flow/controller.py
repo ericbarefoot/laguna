@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, Optional
+import threading
+from contextlib import contextmanager
+from typing import Any, Callable, ContextManager, Dict, Iterator, Optional, TYPE_CHECKING, Tuple
 import logging
 
 from ..mqtt import MqttSubscriber, RequestTimeout, request
@@ -89,12 +91,24 @@ class FlowController(ABC):
 
     @abstractmethod
     def pause(self) -> Optional[str]:
-        """Quiesce the pump, remembering the setpoint so resume() can restore it."""
+        """Quiesce the pump, remembering its setpoint and whether it was running."""
         ...
 
     @abstractmethod
     def resume(self) -> Optional[str]:
-        """Restore the setpoint captured by pause() and restart the pump."""
+        """Restart the pump at its paused setpoint, only if it was running."""
+        ...
+
+    @abstractmethod
+    def applying_row(self) -> ContextManager[None]:
+        """Held while a schedule row is being sent, so resume() waits for it."""
+        ...
+
+    @abstractmethod
+    def hold_for_resume(
+        self, lpm: float, qin: bool, qaux: bool, still_valid: Callable[[], bool]
+    ) -> None:
+        """Keep a schedule row that a pause interrupted, for resume() to apply."""
         ...
 
     @abstractmethod
@@ -238,6 +252,15 @@ class SaflFlowController(FlowController, SubsystemLogging):
         self._mqtt = mqtt_subscriber
         self._is_connected = False
         self._current_flowrate = 0.0
+        # Whether the pump is meant to be running: True once start() is called
+        # (acknowledged or not), False after stop()/estop(), None if nothing
+        # has been commanded yet. pause() deliberately leaves a known value
+        # alone, so repeated pauses can't forget it.
+        self._run_wanted: Optional[bool] = None
+        #: (lpm, qin, qaux, still_valid) from a schedule row a pause interrupted.
+        self._held_row: Optional[Tuple[float, bool, bool, Callable[[], bool]]] = None
+        #: Never taken by pause(), stop() or estop(): a halt must not queue.
+        self._row_lock = threading.Lock()
         self._qin_state = False
         self._qaux_state = False
 
@@ -419,6 +442,10 @@ class SaflFlowController(FlowController, SubsystemLogging):
             RuntimeError: If not connected.
         """
         self._require_connected()
+        # Set before sending, not on the reply: a failed start is still wanted
+        # (resume() retries it and reports), and a stop()/estop() that lands
+        # while this waits for the reply must be the one that sticks.
+        self._run_wanted = True
         try:
             reply = self._command_vfd("start_motor")
         except RequestTimeout:
@@ -456,21 +483,71 @@ class SaflFlowController(FlowController, SubsystemLogging):
     # ------------------------------------------------------------------
 
     def pause(self) -> Optional[str]:
-        """Stop the pump, remembering the setpoint so resume() can restore it.
+        """Stop the pump, remembering what resume() should restore.
+
+        The stop command is always sent, whether or not the pump is thought to
+        be running. If this object doesn't know (nothing commanded since it was
+        built), the VFD's last published state decides: a pump started from
+        elsewhere is restarted by resume(), and one with no status is left off.
 
         Returns:
             Note about any issues encountered, or None if successful.
         """
         self._paused_flowrate = self._current_flowrate
+        reported = None
+        if self._run_wanted is None:
+            # Read before stopping, or the status would show our own stop.
+            reported = self._reported_state()
+            if reported is not None and reported.lower().startswith("motor on"):
+                self._run_wanted = True
         try:
             self._vfd_stop()
         except Exception as exc:
             logger.error("Could not stop the pump for pause: %s", exc)
             return f"pump may still be running: {exc}"
-        return f"pump stopped, setpoint {self._paused_flowrate} L/min held for resume"
+        if self._run_wanted:
+            return f"pump stopped, setpoint {self._paused_flowrate} L/min held for resume"
+        if self._run_wanted is None and reported is None:
+            return "pump stopped; its state was unknown, so resume() will not start it"
+        return "pump was not running; resume() will leave it off"
+
+    @contextmanager
+    def applying_row(self) -> Iterator[None]:
+        """Hold while sending a schedule row; resume() waits until it is done.
+
+        Entering drops any row held from earlier, which the new one replaces.
+        """
+        with self._row_lock:
+            self._held_row = None
+            yield
+
+    def hold_for_resume(
+        self, lpm: float, qin: bool, qaux: bool, still_valid: Callable[[], bool]
+    ) -> None:
+        """Keep a schedule row that a pause interrupted, for resume() to apply.
+
+        Sends nothing. resume() sets the valves and then, if `lpm` is above
+        zero, the pump, in place of whatever was in effect at pause().
+
+        Args:
+            lpm: The row's flow rate; 0 means the pump should be off.
+            qin: The row's inlet valve state.
+            qaux: The row's auxiliary valve state.
+            still_valid: Asked by resume(); False once the run has been
+                stopped or estopped, which discards the row.
+        """
+        self._held_row = (lpm, qin, qaux, still_valid)
 
     def resume(self) -> Optional[str]:
-        """Restore the setpoint captured by pause() and restart the pump.
+        """Restart the pump at its paused setpoint, only if it was running.
+
+        Waits for a schedule row that is still being sent.
+
+        A schedule row held by hold_for_resume() takes precedence, with its
+        valves set before the pump starts.
+
+        A pump that was idle, stopped or estopped is left alone and nothing is
+        sent: restarting it could run it against closed valves.
 
         set_flowrate()/start() return a bool rather than raising on
         failure, so their result is checked explicitly here — silently
@@ -485,8 +562,25 @@ class SaflFlowController(FlowController, SubsystemLogging):
         NaN as a real target (NaN is truthy in Python, so a naive `if
         target:` would call set_flowrate(nan) and send NaN to the drive).
         """
+        with self._row_lock:
+            return self._resume_locked()
+
+    def _resume_locked(self) -> Optional[str]:
         target = getattr(self, "_paused_flowrate", None)
         try:
+            self._require_connected()
+            if self._held_row is not None:
+                lpm, qin, qaux, still_valid = self._held_row
+                if still_valid():
+                    target, self._run_wanted = lpm, lpm > 0
+                    self.qin, self.qaux = qin, qaux
+                else:
+                    self._held_row, self._run_wanted = None, False
+            if not self._run_wanted:
+                logger.info("resume(): the pump was not running; leaving it off.")
+                self.log_event("resume_left_off")
+                self._held_row = None
+                return None
             if target and target == target and not self.set_flowrate(target):  # target==target: not NaN
                 raise RuntimeError(f"set_flowrate({target}) was not acknowledged")
             if not self.start():
@@ -494,6 +588,7 @@ class SaflFlowController(FlowController, SubsystemLogging):
         except Exception as exc:
             logger.error("Could not restart the pump on resume: %s", exc)
             return f"pump did not restart: {exc}"
+        self._held_row = None
         return None
 
     def stop(self) -> Optional[str]:
@@ -509,6 +604,8 @@ class SaflFlowController(FlowController, SubsystemLogging):
         Returns:
             Note about any issues encountered, or None if successful.
         """
+        self._run_wanted = False  # not resumable, even if the drive doesn't answer
+        self._held_row = None
         try:
             self._vfd_stop()
             self.log_event("stop")
@@ -535,6 +632,8 @@ class SaflFlowController(FlowController, SubsystemLogging):
         prevent qaux from being closed, and neither must prevent the pump
         being stopped. Never raises.
         """
+        self._run_wanted = False
+        self._held_row = None
         problems = []
         for label, action in (
             ("stop the pump", lambda: self._vfd_stop()),
@@ -627,6 +726,15 @@ class SaflFlowController(FlowController, SubsystemLogging):
             raise RuntimeError(f"qaux={state}: confluence node rejected the command: {reply}")
         self._qaux_state = state
         self.log_event("qaux", state=state)
+
+    def _reported_state(self) -> Optional[str]:
+        """The VFD's last published "state" string, or None if there is none."""
+        if self._simulated or not self._is_connected:
+            return None
+        # A non-JSON payload arrives as a str; pause() must still reach the stop.
+        status = self._mqtt.get_latest(self._vfd_status_topic)
+        state = status.get("state") if isinstance(status, dict) else None
+        return state if isinstance(state, str) else None
 
     def get_status(self) -> Dict[str, Any]:
         """Return connection state, flow setpoint, valve states, and raw VFD/valve status.

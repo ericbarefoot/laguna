@@ -494,6 +494,26 @@ def setup_run(
             logger.error("Flow status query failed: %s", e)
             raise
 
+    def _settle_flow_row(lpm: float, qin: bool, qaux: bool, run_halts: int) -> None:
+        """Deal with a flow row that a halt interrupted."""
+        def _not_stopped() -> bool:
+            return lab.run_halt_count == run_halts
+
+        if not _not_stopped() or lab.safety_state.severity > SafetyState.PAUSED.severity:
+            # A plain stop leaves the valves alone if the pump may still be
+            # running. Otherwise estop(), whatever the state now reads: a
+            # rearm() may already have taken it back to PAUSED.
+            stopped = lab.safety_state is SafetyState.STOPPED
+            problem = lab.flow.stop() if stopped else lab.flow.estop()
+            lab.event_log.log(
+                lab.clock.elapsed(), "flow", "row_abandoned",
+                notes=problem or "stop/estop during a flow row: pump off, valves closed",
+            )
+            return
+        # Held before the pause is re-sent, which blocks on its reply.
+        lab.flow.hold_for_resume(lpm, qin, qaux, _not_stopped)
+        lab.reapply_halt("flow")
+
     def _make_update_flow(t_s: float) -> Callable:
         def _update_flow():
             # set_flowrate()/start()/stop()/qin/qaux each log their own key
@@ -503,10 +523,39 @@ def setup_run(
                 lpm = float(exp_schedule.pump_flow(t_s)) if "pump_flow_lpm" in df.columns else 0.0
                 qin = bool(exp_schedule.qin_open(t_s)) if "qin_open" in df.columns else False
                 qaux = bool(exp_schedule.qaux_open(t_s)) if "qaux_open" in df.columns else False
-                lab.flow.set_flowrate(lpm)
-                lab.flow.start() if lpm > 0 else lab.flow.stop()
-                lab.flow.qin = qin
-                lab.flow.qaux = qaux
+
+                def _stop_pump():
+                    # No set_flowrate(0): a calibration with a positive
+                    # intercept raises on it, leaving the pump running.
+                    problem = lab.flow.stop()
+                    if problem and problem.startswith("pump may still be running"):
+                        # Leave the valves: closing them on a running pump
+                        # would dead-head it.
+                        raise RuntimeError(problem)
+
+                if lpm > 0:
+                    steps = [lambda: lab.flow.set_flowrate(lpm), lab.flow.start]
+                else:
+                    steps = [_stop_pump]
+                steps += [lambda: setattr(lab.flow, "qin", qin),
+                          lambda: setattr(lab.flow, "qaux", qaux)]
+
+                halts, run_halts = lab.halt_count, lab.run_halt_count
+
+                def _halted() -> bool:
+                    return lab.halt_pending or lab.halt_count != halts
+
+                with lab.flow.applying_row():
+                    try:
+                        for step in steps:
+                            if _halted():
+                                break
+                            step()
+                    finally:
+                        # A halt can land while a command awaits its reply, and
+                        # that command can then take effect after it.
+                        if _halted():
+                            _settle_flow_row(lpm, qin, qaux, run_halts)
                 logger.info("Flow: %.2f lpm  qin=%s qaux=%s  (t=%.0f s)", lpm, qin, qaux, t_s)
             except Exception as e:
                 logger.error("Flow update failed: %s", e)
