@@ -24,8 +24,9 @@ class NoiseParams:
         enabled: Whether to do this step.
         step_xy: Horizontal cell size in mm.
         step_z: Vertical cell size in mm.
-        isolated: Points with this many neighbours or fewer are removed. Neighbours
-            are counted in the 3 x 3 x 3 cells around the point.
+        isolated: Points with fewer neighbours than this are removed. Neighbours
+            are counted in the 3 x 3 x 3 cells around the point. The LAStools manual
+            is unclear about points with exactly this many.
     """
 
     enabled: bool = True
