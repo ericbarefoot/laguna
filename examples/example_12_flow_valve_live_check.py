@@ -2,7 +2,7 @@
 Example 12: Live-hardware check for the qin/qaux solenoid valves
 
 Flow has been implemented and code-reviewed (see
-docs/integration-notes/CONFLUENCE_INTEGRATION.md) but never exercised
+archive/docs-pre-rework:docs/integration-notes/CONFLUENCE_INTEGRATION.md) but never exercised
 against the real ClearCore-driven solenoids on red.lab. This script is
 that first live check, plus a regression check for a bug just fixed in
 qin/qaux's setters: they used to only guard against a reply *timeout* —

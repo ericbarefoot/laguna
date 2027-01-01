@@ -1,6 +1,5 @@
 # Schedule
 
-Time-elevation schedule loading from CSV/Excel, with spline/linear/step
-interpolation.
+Load and interpolate experiment schedules.
 
-::: laguna.schedule
+::: laguna.schedule.experiment_schedule

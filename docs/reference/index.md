@@ -1,30 +1,27 @@
 # API reference
 
-These pages are generated directly from the docstrings in `src/laguna/` —
-they will always match the code, because they render from the code. If
-something here looks wrong, the fix is a docstring edit, not a page edit.
+These pages are generated from the docstrings in `src/laguna/`. To correct one, edit the
+docstring.
 
-The narrative guides (Architecture, Gantry usage guide, subsystem articles)
-explain *why* and *how to use* a subsystem. These reference pages are the
-exhaustive *what* — every public class, method, and parameter.
-
-| Section | Covers |
+| Page | Covers |
 |---|---|
-| [Core & config](core.md) | `FlumeLab` orchestrator, `Config` loading, subsystem registry, logging |
-| [Safety](safety.md) | The pause/stop/estop/resume vocabulary every subsystem shares |
-| [Macron gantry driver](macron.md) | Connection, commands, G-code, fences, homing, controller, motion arbiter, position store, profiler, Pi bridge |
-| [Camera](camera.md) | `CameraManager`, DSLR, networked Pi array, local capture, Pi-side agent, gvfs recovery |
-| [Weir](weir.md) | Tailgate elevation control |
-| [Gauge](gauge.md) | Ultrasonic water-level sensing |
-| [Rangefinder](rangefinder.md) | OD2000 / WTT12L distance sensors via AL1342 (HTTP polling) |
-| [Scanner](scanner.md) | Gocator 2690 3D laser scanner, simulation stand-in |
-| [Flow](flow.md) | Pump / solenoid flow control |
-| [Reference frames](frames.md) | `FrameRegistry` — one coordinate system for every instrument |
-| [Survey](survey.md) | Multi-pass coverage: `Tile`, `Traverse` |
-| [Visualization](viz.md) | `plot_acquisition()`, `plot_trajectory()` — quick-look plots for scans/profiles/planned passes |
-| [Post-processing](postprocess.md) | `run()`, `PostprocessConfig`, `ShapeEditor`: saved scans to ground-surface DEMs |
-| [Schedule](schedule.md) | Time-elevation schedule loading and interpolation |
-| [Timing](timing.md) | Experiment clock, scheduler, checkpointing, event log |
-| [Experiment runner](experiment.md) | YAML-driven experiment setup and blocking run, run context |
-| [Simulation](simulation.md) | `simulate=True` full-experiment rehearsal with no hardware |
-| [Data & storage](data_storage.md) | Post-processing and remote storage backends |
+| [Lab and config](core.md) | The `FlumeLab` orchestrator, config loading, subsystem registry and logging. |
+| [Safety](safety.md) | What pause, resume, stop and estop mean on every subsystem. |
+| [Experiment runner](experiment.md) | Set up and run an experiment from a config file. |
+| [Simulation](simulation.md) | Rehearse an experiment with no hardware attached. |
+| [Timing](timing.md) | Clock, scheduler, checkpoints and event log. |
+| [Schedule](schedule.md) | Load and interpolate experiment schedules. |
+| [Gantry](gantry.md) | Gantry control, motion safety and the Raspberry Pi bridge. |
+| [Wireless pendant](joystick.md) | Step jog and safety buttons on the handheld pendant. |
+| [Surveys](survey.md) | Plan multi-pass coverage of an area or a line. |
+| [Laser scanner](scanner.md) | Gocator scans, settings, mounting and point clouds. |
+| [Rangefinders](rangefinder.md) | OD2000 and WTT12L distance sensors. |
+| [Cameras](camera.md) | DSLR, Raspberry Pi and local cameras. |
+| [Weir](weir.md) | Tailgate elevation. |
+| [Gauge](gauge.md) | Water level. |
+| [Flow](flow.md) | Pump and valves. |
+| [MQTT](mqtt.md) | Messaging shared by the weir, gauge and flow subsystems. |
+| [Frames and alignment](frames.md) | Put every instrument's data in one coordinate system. |
+| [Post-processing](postprocess.md) | Turn saved scans into elevation models. |
+| [Plotting](viz.md) | Quick-look plots of scans, profiles and planned moves. |
+| [Data and storage](data.md) | Data export and remote storage. |

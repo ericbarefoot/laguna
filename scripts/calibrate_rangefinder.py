@@ -35,7 +35,7 @@ Design note on what "raw_value" means per device:
   - wtt12l_powerprox: current_ma from decode_dp4200_wtt12l_analog_pdin() —
     deliberately the *raw current*, not that function's own distance_mm
     (which already bakes in an assumed, unconfirmed 4-20mA=100-1400mm
-    span — see docs/WTT12L_POWERPROX_SETUP.md). Fitting directly from
+    span — see archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md). Fitting directly from
     current to real height in one step avoids compounding two separate
     uncertain linear transforms (assumed current->distance, then
     distance->real height) into one, and should be more accurate.
@@ -201,7 +201,8 @@ def main() -> None:
     common.add_argument("--pdin-port", type=int, default=None,
                          help="defaults per-device: od2000=2, wtt12l_powerprox=7 "
                               "(confirm on your own hardware — see docs/MQTT_AL1342_SETUP.md "
-                              "and docs/WTT12L_POWERPROX_SETUP.md)")
+                              "and docs/WTT12L_POWERPROX_SETUP.md on the "
+                              "archive/docs-pre-rework branch)")
 
     p_cal = subparsers.add_parser("calibrate", parents=[common],
                                    help="interactively collect known-height points and fit a calibration")

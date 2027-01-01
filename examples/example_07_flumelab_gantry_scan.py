@@ -4,8 +4,8 @@ Example 7: FlumeLab with gantry + OD2000 + WTT12L PowerProx together
 Demonstrates the "simple verb" API added on top of FlumeLab: one lab
 instance owns the gantry and both rangefinders, then does a few
 move_to()s and acquire_scan()s through it — the same shapes described in
-the API-consistency refactor (see docs/archive/GANTRY_UNIT_CALIBRATION.md and
-docs/subsystems/rangefinder.md), rather than reaching into
+the API-consistency refactor (see archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md and
+archive/docs-pre-rework:docs/subsystems/rangefinder.md), rather than reaching into
 GantryController/TopographicProfiler/MMCCommands directly (still
 available via lab.gantry.cmd / lab.gantry.gcode for anything this
 convenience layer doesn't cover).
@@ -25,18 +25,18 @@ gantry connection, handled automatically below from the same flag).
    not scan at all. This script sets transport: pi_agent explicitly below
    so it stays runnable standalone against an older local config file; a
    real experiment script would just rely on the config default. See
-   docs/MACRON_GANTRY.md and
+   archive/docs-pre-rework:docs/MACRON_GANTRY.md and
    examples/example_05_gantry_single_axis.py.
 2. Requires both rangefinders wired through the AL1342 IO-Link master —
-   see docs/MQTT_AL1342_SETUP.md (OD2000) and
-   docs/WTT12L_POWERPROX_SETUP.md (WTT12L, via a DP4200 analog bridge —
+   see archive/docs-pre-rework:docs/MQTT_AL1342_SETUP.md (OD2000) and
+   archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md (WTT12L, via a DP4200 analog bridge —
    no programmatic laser control on that path, hence no activate() call
    for it below). pdin_port defaults here (2 for OD2000, 7 for WTT12L)
    are what was confirmed on the 2026-07-28 session's hardware —
    re-confirm on yours.
 3. mm_per_acp_unit (config/example_config.yaml's gantry section, default
    15.0) is a stopgap for this specific machine's uncorrected axis scale,
-   not a universal constant — see docs/archive/GANTRY_UNIT_CALIBRATION.md. It's
+   not a universal constant — see archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md. It's
    what makes the move_to()/acquire_scan() calls below speak real mm.
 4. move_to()'s vector form is [X, Y, Z, Theta], matching the axis order
    in config/example_config.yaml's gantry.axes list — reorder the values

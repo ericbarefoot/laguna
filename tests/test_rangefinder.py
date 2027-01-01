@@ -276,7 +276,7 @@ class TestRangefinderSubsystem:
 # Layout taken from SICK's official "Technical Information: Photoelectric
 # sensors, SICK Smart Sensors / IO-Link" (www.sick.com/8022709), table 6 —
 # NOT yet confirmed against physical WTT12L-A2523 hardware. If real readings
-# come back wrong, see docs/WTT12L_POWERPROX_SETUP.md Step 4 for the likely
+# come back wrong, see archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md Step 4 for the likely
 # culprits (byte order, Process data select mode, units).
 # ---------------------------------------------------------------------------
 

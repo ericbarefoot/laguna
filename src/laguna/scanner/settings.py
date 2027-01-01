@@ -846,7 +846,8 @@ class GocatorSettingsMixin:
                 "ceiling of %.3f Hz in its current configuration. Raise the "
                 "ceiling first — shrink the active area, use x subsampling, or "
                 "enable uniform spacing (each measured to help; see "
-                "docs/subsystems/scanner.md) — or lower the feed rate.",
+                "docs/subsystems/scanner.md on the archive/docs-pre-rework branch) "
+                "— or lower the feed rate.",
                 float(frame_rate_hz), ceiling,
             )
 
@@ -1176,7 +1177,7 @@ class GocatorSettingsMixin:
             # Software trigger: one GoSensor_Trigger() call = one profile
             # exposure (GoSensor_Trigger's doc comment: "will trigger
             # individual frames in Profile ... mode" — see
-            # docs/archive/gocator/GOCATOR_SDK_NOTES.md §2). There's no
+            # archive/docs-pre-rework:docs/archive/gocator/GOCATOR_SDK_NOTES.md §2). There's no
             # travel to space triggers against, so TIME's free-run has
             # nothing to offer here.
             lib.call("GoSetup_SetTriggerSource", setup, _g.k32s(_g.GO_TRIGGER_SOFTWARE))
@@ -1187,7 +1188,7 @@ class GocatorSettingsMixin:
             # flash — the achieved rate is read back after flushing, below,
             # since GoSetup_FrameRateLimitMax is itself dynamic (depends on
             # FOV/exposure/uniform spacing, and on max-frame-rate mode being
-            # enabled at all — see docs/subsystems/scanner.md).
+            # enabled at all — see archive/docs-pre-rework:docs/subsystems/scanner.md).
             lib.call("GoSetup_EnableMaxFrameRate", setup, _g.kBool(_g.kTRUE))
             self._frame_rate_hz = None   # unknown until read back post-flush
             self._frame_rate_max = True

@@ -1398,7 +1398,8 @@ class GocatorScanner(GocatorSettingsMixin):
                 written["csv"] = scan.save_csv(base.with_suffix(".csv"), points=points)
         # Remembered so a scheduled run can put the output path in the event
         # log — otherwise the only cross-subsystem index has no idea a scan
-        # happened. See experiment.runner and COSCRIPTING_ROADMAP workstream 2.
+        # happened. See experiment.runner and workstream 2 of
+        # archive/docs-pre-rework:docs/archive/COSCRIPTING_ROADMAP.md.
         self._last_saved_path = str(next(iter(written.values()))) if written else None
         logger.info("Saved scan: %s", {k: str(v) for k, v in written.items()})
         return written

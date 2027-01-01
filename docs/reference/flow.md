@@ -1,9 +1,7 @@
 # Flow
 
-Pump / solenoid flow-rate control.
+Pump and valves.
 
-::: laguna.flow
-
-## Calibration
+::: laguna.flow.controller
 
 ::: laguna.flow.calibration

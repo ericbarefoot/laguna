@@ -70,11 +70,23 @@ the change and update call sites.
 Substantive code belongs in descriptively named modules, not
 `__init__.py` — `__init__.py` re-exports and wires things together, it
 doesn't implement them. New subsystems should follow the shape documented
-in [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md#adding-a-new-subsystem)
+in [`docs/guides/add-a-subsystem.md`](docs/guides/add-a-subsystem.md)
 (config dict / `from_config()`, `connect()`/`disconnect()`,
 `get_status()`, `stop()`, a `subsystem_name` attribute) rather than a new
 pattern — deviations make `FlumeLab.add()` and the runner's config wiring
 harder to reason about uniformly.
+
+## Documentation
+
+The docs were restarted from scratch. The old pages exist only on the
+`archive/docs-pre-rework` branch, and a citation written
+`archive/docs-pre-rework:docs/<page>.md` points there
+(`git show origin/archive/docs-pre-rework:docs/<page>.md`). Open one
+only to check the specific fact a comment cites; don't use the old pages as
+a source or a model when writing new docs. Write from the code instead.
+
+`docs/` is an MkDocs site: every page needs a line in `mkdocs.yml`'s `nav:`,
+and `make docs-build` fails on a page that has none.
 
 ## Comments and docstrings
 
