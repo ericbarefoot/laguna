@@ -1,27 +1,4 @@
-"""Single-profile container plus message-to-array conversion.
-
-A Gocator profile is one instantaneous exposure: a single 2-D line (X across
-the laser line, Z height), with no travel axis and therefore none of
-:mod:`laguna.scanner.pointcloud`'s 2-D-grid/travel-axis concerns
-(``grid_axes``, ``gantry_travel_mm``, ``rescale_y``, ...) — this is why
-:class:`GocatorProfile` is its own small container rather than a
-``SurfaceScan`` with one row. It still carries the sensor's
-:class:`~laguna.scanner.mounting.SensorMounting`, though: a rotated mount
-turns sensor X/Z into different gantry axes even for a stationary exposure,
-so ``to_points()`` needs it to report gantry-frame coordinates correctly —
-see :func:`laguna.frames.orient_gocator_profile` for going one step further,
-into experiment coordinates.
-
-Both message flavours use the same raw-count-to-mm scaling as surfaces (see
-:func:`laguna.scanner.pointcloud._scale`, reused here):
-
-    value_mm = offset_um / 1000 + resolution_nm / 1e6 * raw_count
-
-For ``GO_DATA_MESSAGE_TYPE_UNIFORM_PROFILE`` only Z is transmitted per
-sample — X is implied by index. For
-``GO_DATA_MESSAGE_TYPE_PROFILE_POINT_CLOUD`` every point carries its own
-raw (x, y) pair (y = height), at native non-uniform X spacing.
-"""
+"""Single-line Gocator profiles and their conversion from SDK messages."""
 
 from __future__ import annotations
 
@@ -45,21 +22,14 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class GocatorProfile:
-    """One Gocator profile: a single X-Z line from one exposure.
+    """One laser line: height against position across the line.
 
     Attributes:
-        z_mm: (n,) float array of heights in mm, invalid points as NaN.
-        x_mm: (n,) lateral positions in mm — evenly spaced (implied by
-            index) for a resampled profile, or explicit per-point for a raw
-            one. See ``is_uniform``.
-        metadata: Acquisition context — message type, resolutions/offsets,
-            timestamps, configured exposure, etc.
-        is_uniform: True when built from a UNIFORM_PROFILE message (implied
-            X), False for a PROFILE_POINT_CLOUD message (explicit per-point
-            X, native non-uniform spacing).
-        mounting: How the sensor sits on the gantry. Defaults to the identity
-            map, i.e. gantry frame == sensor frame. Rotation only — there's
-            no travel-axis sign to carry, unlike SurfaceScan's mounting.
+        z_mm: Heights in mm. NaN where the laser had no return.
+        x_mm: Positions along the laser line, in mm.
+        metadata: Sensor settings and capture details.
+        is_uniform: True if the sensor resampled to even spacing.
+        mounting: How the sensor's axes map to the gantry's.
     """
 
     z_mm: np.ndarray
@@ -70,7 +40,7 @@ class GocatorProfile:
 
     @property
     def valid_count(self) -> int:
-        """Number of samples holding a real measurement (non-NaN)."""
+        """Number of samples with a laser return."""
         return int(np.count_nonzero(~np.isnan(self.z_mm)))
 
     def to_points(
@@ -79,25 +49,19 @@ class GocatorProfile:
         dtype: Any = np.float64,
         frame: str = "gantry",
     ) -> np.ndarray:
-        """Flatten to an (N, 3) [x, y, z] array in mm.
-
-        The sensor's own Y (travel) is always 0 here — a profile is one
-        exposure, nothing moved — but after the mounting rotation, sensor X
-        and Z can still land in any of the 3 gantry columns (e.g. this rig's
-        90-degree mount puts sensor X in gantry Y), so the output is a full
-        (N, 3) array even though only 2 sensor axes ever carry data.
+        """Return the profile as 3-D points. The coordinate along travel is 0.
 
         Args:
-            drop_invalid: Drop points whose Z is NaN (no laser return).
-            dtype: Output dtype.
-            frame: ``"gantry"`` (default) or ``"sensor"`` for the raw,
-                untransformed sensor axes.
+            drop_invalid: If True, leave out samples without a return.
+            dtype: Type of the output array.
+            frame: `"gantry"` to turn points to gantry axes, or `"sensor"`. No gantry
+                position is added in either case.
 
         Returns:
-            (N, 3) array of [x, y, z] in mm, in the requested frame.
+            Array of shape (N, 3), in mm.
 
         Raises:
-            ValueError: On an unknown `frame`.
+            ValueError: If `frame` is anything else.
         """
         if frame not in ("gantry", "sensor"):
             raise ValueError(f"frame must be 'gantry' or 'sensor', got {frame!r}")
@@ -124,13 +88,16 @@ class GocatorProfile:
         drop_invalid: bool = True,
         points: Optional[np.ndarray] = None,
     ) -> Path:
-        """Write the profile as ``x_mm,y_mm,z_mm`` CSV, gantry frame.
+        """Write points to a CSV file, replacing any existing file.
 
         Args:
-            path: Destination .csv path.
-            drop_invalid: Drop points with no laser return.
-            points: Precomputed ``to_points()`` output, to avoid recomputing
-                it when writing several formats.
+            path: File to write.
+            drop_invalid: If True, leave out samples without a return.
+            points: Points to write in place of the profile's own, such as the result
+                of `orient_gocator_profile()`.
+
+        Returns:
+            The file written.
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -143,9 +110,16 @@ class GocatorProfile:
         return path
 
     def save_npz(self, path: str | Path) -> Path:
-        """Write the full profile (including NaNs) plus metadata as .npz.
+        """Write the whole profile to a compressed NumPy file.
 
-        Load a saved file back with :meth:`from_npz`.
+        Use this to keep a profile that you want to load again.
+
+        Args:
+            path: File to write. Give it the `.npz` suffix; NumPy adds one if it is
+                missing, and the returned path then does not match.
+
+        Returns:
+            `path`.
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,13 +136,16 @@ class GocatorProfile:
 
     @classmethod
     def from_npz(cls, path: str | Path) -> "GocatorProfile":
-        """Reconstruct a GocatorProfile saved by :meth:`save_npz`.
+        """Load a profile written by `save_npz()`.
+
+        Warning:
+            Loading uses pickle, which can run code. Only open files that you trust.
 
         Args:
-            path: A file written by ``save_npz()``.
+            path: File to read.
 
         Returns:
-            The reconstructed GocatorProfile.
+            The profile.
         """
         import ast
 
@@ -196,13 +173,19 @@ def uniform_profile_to_scan(
     metadata: Optional[Dict[str, Any]] = None,
     mounting: Optional[SensorMounting] = None,
 ) -> GocatorProfile:
-    """Convert a ``GoUniformProfileMsg`` handle into a :class:`GocatorProfile`.
+    """Convert an evenly spaced SDK profile message.
+
+    The data is copied, so the message can be freed afterwards. Only the first
+    profile in the message is used.
 
     Args:
-        lib: A :class:`laguna.scanner.gosdk.GoSdkLib`.
-        msg: The message handle from ``GoDataSet_At``.
-        metadata: Extra context to merge into the result's metadata.
-        mounting: Sensor-to-gantry axis transform. Defaults to identity.
+        lib: Loaded SDK.
+        msg: Handle of a uniform profile message.
+        metadata: Extra metadata to store.
+        mounting: How the sensor is mounted.
+
+    Returns:
+        The profile.
     """
     import ctypes
 
@@ -260,16 +243,19 @@ def profile_point_cloud_to_scan(
     metadata: Optional[Dict[str, Any]] = None,
     mounting: Optional[SensorMounting] = None,
 ) -> GocatorProfile:
-    """Convert a ``GoProfilePointCloudMsg`` handle into a :class:`GocatorProfile`.
+    """Convert an SDK profile message that has a position for every point.
 
-    Unlike the resampled profile, each point carries its own raw (x, y)
-    pair (y = height) at native, non-uniform X spacing.
+    The data is copied, so the message can be freed afterwards. Only the first
+    profile in the message is used.
 
     Args:
-        lib: A :class:`laguna.scanner.gosdk.GoSdkLib`.
-        msg: The message handle from ``GoDataSet_At``.
-        metadata: Extra context to merge into the result's metadata.
-        mounting: Sensor-to-gantry axis transform. Defaults to identity.
+        lib: Loaded SDK.
+        msg: Handle of a profile point cloud message.
+        metadata: Extra metadata to store.
+        mounting: How the sensor is mounted.
+
+    Returns:
+        The profile.
     """
     import ctypes
 

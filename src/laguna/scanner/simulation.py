@@ -1,13 +1,7 @@
-"""A GoSdk stand-in that returns synthetic surfaces.
+"""Stand-in for the Gocator SDK, used in rehearsals.
 
-Lets a whole experiment be rehearsed without the vendor SDK built or the
-sensor on the network — see :mod:`laguna.simulation`.
-
-The surfaces have the right shape, dtype and scaling, and carry the same
-no-data sentinel, so everything downstream is genuinely exercised: the
-raw-count conversion, NaN handling, the mounting transform, point
-flattening, and every export format. What they do not have is real geometry
-— the returned heightmap is a smooth synthetic ramp, not a bed.
+Settings can be written and read back, and scans return data at once. The data
+is a smooth synthetic ramp with a small gap, and says nothing about a real bed.
 """
 
 from __future__ import annotations
@@ -33,7 +27,10 @@ SIM_PROFILE_WIDTH = 400
 
 
 class _SimGo:
-    """Stands in for the libGoSdk CDLL object."""
+    """Fake `libGoSdk`, with a method for each SDK function that matters.
+
+    Any other SDK function succeeds and does nothing.
+    """
 
     def __init__(self) -> None:
         self.travel_speed = 20.0
@@ -60,7 +57,11 @@ class _SimGo:
 
     @staticmethod
     def _make_surface() -> np.ndarray:
-        """A smooth ramp with a few invalid cells, as raw 16-bit counts."""
+        """Build the synthetic surface.
+
+        Returns:
+            Raw 16-bit heights. A small patch holds the no-return value.
+        """
         rows = np.linspace(-2000, 2000, SIM_ROWS, dtype=np.float64)
         cols = np.linspace(-1000, 1000, SIM_COLS, dtype=np.float64)
         grid = (rows[:, None] * 0.1 + cols[None, :] * 0.05).astype(np.int16)
@@ -70,7 +71,11 @@ class _SimGo:
 
     @staticmethod
     def _make_profile() -> np.ndarray:
-        """A smooth ramp with a few invalid samples, as raw 16-bit counts."""
+        """Build the synthetic profile.
+
+        Returns:
+            Raw 16-bit heights. A short stretch holds the no-return value.
+        """
         cols = np.linspace(-1000, 1000, SIM_PROFILE_WIDTH, dtype=np.float64)
         profile = (cols * 0.05).astype(np.int16)
         profile[10:20] = -32768
@@ -361,23 +366,52 @@ class _SimGo:
 
 
 class SimulatedGoSdkLib:
-    """Stands in for :class:`laguna.scanner.gosdk.GoSdkLib`."""
+    """Drop-in replacement for `GoSdkLib` that needs no SDK or sensor.
+
+    Attributes:
+        lib_dir: The text `<simulated>`.
+        go: The fake SDK functions.
+    """
 
     def __init__(self, lib_dir: Optional[str] = None) -> None:
-        """Initialize the simulated GoSdk library (lib_dir is ignored)."""
+        """Create a simulated SDK.
+
+        Args:
+            lib_dir: Ignored. Present to match `GoSdkLib`.
+        """
         self.lib_dir = "<simulated>"
         self.go = _SimGo()
 
     def call(self, name: str, *args) -> None:
-        """Invoke a named method on the simulated GoSdk."""
+        """Call a fake SDK function. Never reports an error.
+
+        Args:
+            name: SDK function name.
+            *args (Any): Arguments for it.
+        """
         getattr(self.go, name)(*args)
 
     def handle(self, name: str, *args) -> int:
-        """Invoke a named handle-accessor method on the simulated GoSdk."""
+        """Call a fake SDK function that returns a handle.
+
+        Args:
+            name: SDK function name.
+            *args (Any): Arguments for it.
+
+        Returns:
+            A dummy handle.
+        """
         return getattr(self.go, name)(*args)
 
     def parse_ip(self, ip: str) -> Any:
-        """Parse a dotted-quad IP string into a simulated kIpAddress."""
+        """Return an empty address. The text is not checked.
+
+        Args:
+            ip: Ignored.
+
+        Returns:
+            An empty `kIpAddress`.
+        """
         return _g.kIpAddress() if hasattr(_g, "kIpAddress") else ctypes.c_int(0)
 
 
