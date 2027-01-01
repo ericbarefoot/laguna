@@ -1,12 +1,9 @@
-"""Camera subsystem — manages local and networked Pi cameras uniformly.
+"""Cameras: networked Raspberry Pi cameras and USB Canon DSLRs.
 
-Public API:
-    CameraManager     — façade over one or more cameras defined in config
-    CameraArray       — networked Pi camera array (also usable standalone)
-    CaptureResult     — result dataclass from a network capture
-    LocalCamera       — single locally-attached camera via OpenCV
-    CameraAcquisition — backwards-compatibility alias for LocalCamera
-    DslrCameraSubsystem — Canon DSLRs bound by body serial (see canon.py)
+- `CameraArray`: Raspberry Pi cameras, triggered together over SSH.
+- `DslrCameraSubsystem`: Canon DSLRs on USB.
+- `CameraManager`: several `CameraArray` and `LocalCamera` objects together.
+- `LocalCamera`: placeholder for a camera on this computer. Not finished.
 """
 
 from .dslr import DslrCameraSubsystem

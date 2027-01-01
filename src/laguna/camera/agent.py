@@ -1,27 +1,15 @@
 #!/usr/bin/env python3
-"""Camera agent — runs on each Raspberry Pi.
+"""Capture agent that runs on each Raspberry Pi.
 
-CameraArray copies this file to /tmp/laguna_camera_agent.py and runs it with
-a bare `python3`. The Pi does not have the laguna package installed, so this
-file must stay standalone and must not import laguna.
+`CameraArray` copies this file to the Pi and runs it over SSH::
 
-Invoked by the coordinator over SSH:
-    python3 camera_agent.py capture <target_unix_timestamp> [output_dir] [--controls JSON]
-    python3 camera_agent.py calibrate [output_dir] [--warmup-s SECONDS]
+    python3 camera_agent.py capture TARGET_TIME [OUTPUT_DIR] [--controls JSON]
+    python3 camera_agent.py calibrate [OUTPUT_DIR] [--warmup-s SECONDS]
 
-``capture`` waits until target_unix_timestamp, takes one image, then writes a
-single JSON line to stdout with timing metadata.
+The result is one line of JSON on stdout, with an `error` key if it failed.
+Progress goes to stderr.
 
-* Without ``--controls`` it uses picamzero, i.e. libcamera's automatic
-  exposure and white balance (historical behaviour).
-* With ``--controls`` it uses picamera2 directly, switches AE/AWB off and
-  applies the fixed exposure time, gain and colour gains. If picamera2 is
-  missing it returns an error rather than capturing in auto mode: a frame at
-  the wrong exposure cannot be retaken.
-
-``calibrate`` lets AE/AWB converge, then reports the values they settled on
-(and a preview frame) for an operator to confirm. It is never run on a
-schedule.
+laguna is not installed on the Pi, so this file must not import it.
 """
 
 import argparse
@@ -88,10 +76,10 @@ CONVERGED_SPREAD = 0.05
 
 
 def utc_local_ts() -> tuple[str, str]:
-    """Return (utc_str, local_str) with millisecond precision for log lines.
+    """Return the current time of day for a log line.
 
-    Kept in this file on purpose: the script is executed on the Pi, outside
-    the laguna package.
+    Returns:
+        Tuple of UTC time, with milliseconds, and local time.
     """
     now = time.time()
     utc = time.strftime("%H:%M:%S", time.gmtime(now)) + f".{int(now % 1 * 1000):03d}Z"
@@ -100,18 +88,33 @@ def utc_local_ts() -> tuple[str, str]:
 
 
 def _log(msg: str) -> None:
-    """Write a timestamped progress line to stderr so the coordinator can stream it."""
+    """Write a progress message to stderr.
+
+    Args:
+        msg: The message.
+    """
     utc, local = utc_local_ts()
     print(f"[agent {utc}/{local}] {msg}", file=sys.stderr, flush=True)
 
 
 def _timestamp_name(target_time: float) -> str:
-    """Millisecond UTC stamp used in capture file names."""
+    """Format a time for use in a file name.
+
+    Args:
+        target_time: Unix time.
+
+    Returns:
+        UTC text such as `20260102T030405678Z`.
+    """
     return datetime.fromtimestamp(target_time, tz=timezone.utc).strftime("%Y%m%dT%H%M%S%f")[:-3] + "Z"
 
 
 def _import_picamera2():
-    """Return the ``Picamera2`` class, or None if picamera2 is not installed."""
+    """Import picamera2 if it is installed.
+
+    Returns:
+        The `Picamera2` class, or None.
+    """
     try:
         return importlib.import_module("picamera2").Picamera2
     except ImportError:
@@ -119,7 +122,15 @@ def _import_picamera2():
 
 
 def _frame_values(metadata: dict) -> dict:
-    """Pick exposure-relevant fields out of a libcamera metadata dict."""
+    """Pick the exposure values out of a frame's metadata.
+
+    Args:
+        metadata: Metadata from picamera2.
+
+    Returns:
+        Dict with `exposure_time_us`, `analogue_gain`, `colour_gains` (red, blue)
+        and `frame_duration_us`. Missing values are None.
+    """
     cg = metadata.get("ColourGains")
     return {
         "exposure_time_us": metadata.get("ExposureTime"),
@@ -130,33 +141,18 @@ def _frame_values(metadata: dict) -> dict:
 
 
 def _sensor_timestamp_wall_time(metadata: dict, t_before: float, t_after: float) -> "float | None":
-    """Wall-clock time of the frame's ``SensorTimestamp``, or None if unusable.
+    """Convert a frame's sensor timestamp to wall time.
 
-    ``capture_request()`` blocks until a frame arrives, so the time the call
-    was made says nothing reliable about when the shutter fired (the frame can
-    start up to a frame period earlier, and the call returns after readout and
-    save). ``SensorTimestamp`` is in ns on CLOCK_BOOTTIME; the offset to wall
-    time is read now.
-
-    Which instant it marks is NOT settled. picamera2 0.3.34 treats it as one
-    exposure after the exposure began (its own ``flush`` compares
-    ``SensorTimestamp - ExposureTime``), and the Raspberry Pi libcamera
-    discussions (libcamera issue 368; the Pi forum thread t=355707) say the Pi
-    stamps the CSI-2 frame-start event. The libcamera API documentation instead
-    says "when the first row is exposed". This agent follows picamera2, so that
-    its frame times and the ``flush`` it asks for agree. Not yet checked against
-    an external time reference: film a millisecond timer or a timed LED and
-    compare with ``capture_time_mid``.
+    Sources differ on which instant of the exposure this timestamp marks. This file
+    follows picamera2, which treats it as the end of the first row's exposure.
 
     Args:
-        metadata: Frame metadata from the request.
-        t_before: Wall time just before ``capture_request()``.
-        t_after: Wall time after the frame was saved.
+        metadata: Metadata from picamera2.
+        t_before: Unix time just before the capture call.
+        t_after: Unix time just after it.
 
     Returns:
-        Wall time (s) of the timestamp, or None if there is no timestamp, the
-        platform has no CLOCK_BOOTTIME, or the converted time falls outside the
-        call window (a wrong clock assumption is detected, not trusted).
+        Unix time, or None if there is no timestamp or it is not close to the call.
     """
     ts = metadata.get("SensorTimestamp")
     clock = getattr(time, "CLOCK_BOOTTIME", None)
@@ -170,7 +166,17 @@ def _sensor_timestamp_wall_time(metadata: dict, t_before: float, t_after: float)
 
 
 def _check_controls(controls: dict) -> dict:
-    """Validate a controls dict from the coordinator; raise ValueError if unusable."""
+    """Check the fixed exposure values sent by the lab computer.
+
+    Args:
+        controls: Dict with `exposure_time_us`, `analogue_gain` and `awb_gains`.
+
+    Returns:
+        The same values, converted to numbers.
+
+    Raises:
+        ValueError: If a value is missing or out of range.
+    """
     try:
         t = float(controls["exposure_time_us"])
         g = float(controls["analogue_gain"])
@@ -183,7 +189,15 @@ def _check_controls(controls: dict) -> dict:
 
 
 def _controls_applied(metadata: dict, fixed: dict) -> bool:
-    """True if a frame's reported values match the requested fixed controls."""
+    """Check whether a frame was taken with the requested values.
+
+    Args:
+        metadata: The frame's metadata.
+        fixed: Values from `_check_controls()`.
+
+    Returns:
+        True if each value is within 5% of the request.
+    """
     got = _frame_values(metadata)
     cg = got["colour_gains"]
     if got["exposure_time_us"] is None or got["analogue_gain"] is None or cg is None:
@@ -198,7 +212,15 @@ def _controls_applied(metadata: dict, fixed: dict) -> bool:
 
 
 def _control_max(cam, name: str) -> "float | None":
-    """Largest value the camera accepts for a control, or None if unknown."""
+    """Read the highest value that the camera allows for a control.
+
+    Args:
+        cam: The open camera.
+        name: Control name.
+
+    Returns:
+        The value, or None if it cannot be read.
+    """
     try:
         return float(cam.camera_controls[name][1])
     except Exception:
@@ -206,15 +228,17 @@ def _control_max(cam, name: str) -> "float | None":
 
 
 def _tuning_ae_caps(picamera2_cls, cam) -> dict:
-    """AE's own ceilings for this camera, from its libcamera tuning file.
+    """Read the limits that auto exposure works within.
 
-    The tuning file (``<model>.json``, ``rpi.agc`` algorithm, ``normal``
-    exposure mode, which AE uses by default) limits both shutter and gain. For
-    the imx477 that is 66666 us and 16, not the sensor's own limits.
+    They come from the camera's tuning file and can be lower than what the sensor
+    allows. Never raises.
+
+    Args:
+        picamera2_cls: The `Picamera2` class.
+        cam: The open camera.
 
     Returns:
-        ``{"exposure_us": ..., "gain": ...}``, or ``{}`` if the file cannot be
-        found or parsed. Never raises: a diagnostic must not cost a calibration.
+        Dict with `exposure_us` (µs) and `gain`. Empty if they cannot be read.
     """
     try:
         model = cam.camera_properties["Model"]
@@ -235,26 +259,19 @@ def _ae_limits(
     sensor_gain_max: "float | None",
     tuning_caps: "dict | None" = None,
 ) -> list:
-    """Describe whether AE ran out of range, i.e. the scene is too dark.
+    """Check whether auto exposure has run out of range.
 
-    AE converging is not the same as AE having enough range: in a dim scene
-    it pins exposure at its cap and then raises gain to its cap, and every
-    locked frame is then under-exposed or noisy. Exposure at its cap by itself
-    is not a warning (AE still has gain to spend), so both must be pinned.
-
-    Each cap is the smaller of AE's tuning cap and the hardware limit (frame
-    duration for exposure, sensor maximum for gain). If a cap cannot be
-    determined at all, nothing is flagged: with one side unknown it cannot be
-    said that both are pinned.
+    That is the case only if exposure and gain are both at their limit, which means
+    that the scene is too dark.
 
     Args:
-        med: Median converged ``exposure_time_us`` and ``analogue_gain``.
-        frame_durations: ``FrameDuration`` (us) from the sampled frames.
-        sensor_gain_max: The sensor's maximum analogue gain, if known.
-        tuning_caps: AE caps from :func:`_tuning_ae_caps` (empty if unreadable).
+        med: Median `exposure_time_us` and `analogue_gain`.
+        frame_durations: Frame durations in µs.
+        sensor_gain_max: Highest gain of the sensor.
+        tuning_caps: Limits from `_tuning_ae_caps()`.
 
     Returns:
-        A single human-readable string in a list, or an empty list.
+        One message if both are at their limit, otherwise an empty list.
     """
     tuning_caps = tuning_caps or {}
     durations = [d for d in frame_durations if d]
@@ -278,23 +295,17 @@ def _ae_limits(
 
 
 def _request_after(cam, flush_wall_time: float):
-    """Capture a request whose frame began exposing after ``flush_wall_time``.
+    """Get the first frame whose exposure starts after a given time.
 
-    A plain ``capture_request()`` returns whichever frame completes next, and
-    that frame can have started exposing a frame or more before the call, so
-    the shutter fires "early" by an amount that differs per Pi. With
-    ``flush=<timestamp>`` picamera2 discards frames that started before it.
-    The timestamp is compared with ``SensorTimestamp`` on the monotonic clock,
-    which differs from CLOCK_BOOTTIME only by time spent suspended; a Pi
-    running a capture agent does not suspend.
+    Older picamera2 versions cannot do this. They return the next frame to finish,
+    which may have started too early.
 
     Args:
-        cam: The started ``Picamera2``.
-        flush_wall_time: Wall-clock time (s) before which frames are discarded.
+        cam: The running camera.
+        flush_wall_time: Earliest start, as Unix time.
 
     Returns:
-        ``(request, flushed)`` — ``flushed`` is False if this picamera2 has no
-        ``flush`` argument, in which case the next frame is returned as before.
+        Tuple of the request and whether the start time was respected.
     """
     try:
         has_flush = "flush" in inspect.signature(cam.capture_request).parameters
@@ -308,14 +319,32 @@ def _request_after(cam, flush_wall_time: float):
 
 
 def _wait_until(target_time: float) -> None:
-    """Sleep until the wall-clock time ``target_time``."""
+    """Sleep until a time. Returns at once if it has passed.
+
+    Args:
+        target_time: Unix time.
+    """
     wait = target_time - time.time()
     if wait > 0:
         time.sleep(wait)
 
 
 def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict:
-    """Capture one frame with AE/AWB off and fixed controls (picamera2)."""
+    """Capture one image with fixed exposure and white balance.
+
+    Opens the camera early, waits for the fixed values to take effect, then takes
+    the frame that starts closest to the target time. If the values have not
+    settled by then, the frame is still taken and its real values are reported.
+
+    Args:
+        target_time: Unix time to capture at, on the Pi's clock.
+        output_dir: Folder to write the JPEG to.
+        controls: Dict with `exposure_time_us`, `analogue_gain` and `awb_gains`.
+
+    Returns:
+        Dict with the file name, timing and real exposure values. On failure, a
+        dict with `error`. It never falls back to automatic exposure.
+    """
     Picamera2 = _import_picamera2()
     if Picamera2 is None:
         _log("ERROR: picamera2 not available — refusing to capture in auto mode")
@@ -437,7 +466,17 @@ def _capture_locked(target_time: float, output_dir: str, controls: dict) -> dict
 
 
 def _capture_auto(target_time: float, output_dir: str) -> dict:
-    """Capture one frame with libcamera's automatic exposure/white balance (picamzero)."""
+    """Capture one image with automatic exposure.
+
+    Starts the camera at the target time, so start-up delays the real capture.
+
+    Args:
+        target_time: Unix time to capture at, on the Pi's clock.
+        output_dir: Folder to write the JPEG to.
+
+    Returns:
+        Dict with the file name and timing. On failure, a dict with `error`.
+    """
     _log("Starting — importing picamzero...")
     try:
         picamzero = importlib.import_module("picamzero")
@@ -489,23 +528,16 @@ def capture_at_time(
     output_dir: str = "/tmp/laguna_captures",
     controls: "dict | None" = None,
 ) -> dict:
-    """Capture one image at a specific Unix timestamp on a remote Raspberry Pi.
+    """Capture one image at a set time.
 
     Args:
-        target_time: Unix timestamp (seconds since epoch) when capture should occur.
-        output_dir: Directory to write captured image files (default /tmp/laguna_captures).
-        controls: Fixed exposure settings ``{"exposure_time_us", "analogue_gain",
-            "awb_gains": [red, blue]}``. When given, AE and AWB are disabled and
-            these are applied (picamera2). When None, libcamera's automatic
-            exposure and white balance are used (picamzero).
+        target_time: Unix time to capture at, on the Pi's clock. A time more than
+            2 s in the past is refused.
+        output_dir: Folder to write the JPEG to.
+        controls: Fixed exposure values. Automatic exposure if omitted.
 
     Returns:
-        On success, a dict with filename, target_time, capture_time_start,
-        capture_time_end, capture_time_mid, capture_duration_ms, latency_ms,
-        exposure_mode ("locked" or "auto") and, for a locked capture, the
-        exposure_time_us / analogue_gain / colour_gains the camera reported
-        for the frame. On failure, a dict with an "error" key holding a string
-        description.
+        Dict that describes the capture, or a dict with `error`.
     """
     if controls is not None:
         return _capture_locked(target_time, output_dir, controls)
@@ -513,21 +545,18 @@ def capture_at_time(
 
 
 def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -> dict:
-    """Let AE/AWB converge and report the values they settled on.
+    """Let auto exposure and white balance settle, and report their values.
+
+    Run this with the lighting and scene of the experiment.
 
     Args:
-        output_dir: Directory for the preview frame.
-        warmup_s: Seconds to run with AE/AWB on before sampling. Sampling then
-            continues for a further CALIBRATION_WINDOW_S, so drift during that
-            window counts against convergence.
+        output_dir: Folder to write a preview JPEG to.
+        warmup_s: Time to settle before measuring, in seconds.
 
     Returns:
-        A dict with exposure_time_us, analogue_gain, colour_gains (medians over
-        the sampled frames), at_limit (one string if exposure and gain are both at
-        AE's caps, so the scene is too dark to expose well; else empty), ae_caps
-        (the caps read from the tuning file, or empty), converged (bool), spread (largest relative
-        max-min across the sampled frames), samples, and filename of a preview
-        JPEG. On failure, a dict with an "error" key.
+        Dict with the median `exposure_time_us`, `analogue_gain` and
+        `colour_gains`, `converged`, `spread` (relative), `at_limit` (warnings),
+        `ae_caps`, `samples` and `filename`. On failure, a dict with `error`.
     """
     Picamera2 = _import_picamera2()
     if Picamera2 is None:
@@ -595,7 +624,11 @@ def calibrate(output_dir: str = "/tmp/laguna_captures", warmup_s: float = 5.0) -
 
 
 def _parser() -> argparse.ArgumentParser:
-    """Build the command-line parser."""
+    """Build the command-line parser.
+
+    Returns:
+        The parser.
+    """
     p = argparse.ArgumentParser(prog="camera_agent.py")
     sub = p.add_subparsers(dest="action", required=True)
     c = sub.add_parser("capture", help="capture one image at a target time")

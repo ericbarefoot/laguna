@@ -1,35 +1,12 @@
-"""Fixed exposure / white balance for the Pi camera array.
+"""Fixed exposure and white balance for the Raspberry Pi cameras.
 
-Left alone, libcamera runs auto-exposure (AE) and auto white balance (AWB) on
-every frame. The scheduled agent opens the camera fresh for each capture, so
-the algorithms restart from scratch every time and only get a few frames to
-settle: two shots under identical light can differ, and so can two Pis. That
-makes frame-to-frame comparison unreliable, and a frame captured at the wrong
-exposure cannot be retaken.
+The `pi_cameras.exposure` config section has three modes:
 
-This module holds the coordinator-side half of the fix:
+- `auto`: the camera decides for every frame, so frames can differ.
+- `manual`: values written in the config, with optional values for each host.
+- `calibrated`: values for each host from a calibration file.
 
-* :class:`ExposureControls` — one camera's fixed exposure time, gain and
-  white-balance gains.
-* :class:`ExposureSettings` — the ``pi_cameras.exposure:`` config section,
-  resolved to "which controls does this host get?".
-* :func:`save_calibration` / :func:`load_calibration` — the calibration file
-  written by ``laguna-picam calibrate`` and read back at the start of a run.
-
-Modes (``pi_cameras.exposure.mode``):
-
-``auto``
-    Historical behaviour: AE and AWB on. The default, so existing configs are
-    unchanged.
-``manual``
-    Fixed values written in the config (global, with per-host overrides).
-``calibrated``
-    Per-host values read from a calibration file that an operator produced and
-    confirmed under the real flume lighting before the run.
-
-A locked mode never silently degrades to auto. A missing or incomplete
-calibration file raises while the config is read — before the run starts —
-and the agent refuses to capture if it cannot apply the controls.
+The last two are locked modes. They never fall back to automatic exposure.
 """
 
 from __future__ import annotations
@@ -62,12 +39,12 @@ MISMATCH_TOLERANCE = 0.05
 
 @dataclass(frozen=True)
 class ExposureControls:
-    """Fixed exposure settings for one camera.
+    """Fixed exposure values for one camera.
 
     Attributes:
-        exposure_time_us: Shutter time in microseconds.
-        analogue_gain: Sensor analogue gain (1.0 = no gain).
-        awb_gains: ``(red, blue)`` white-balance gains.
+        exposure_time_us: Exposure time in µs.
+        analogue_gain: Sensor gain, 1 or more.
+        awb_gains: White-balance gains for red and blue.
     """
 
     exposure_time_us: int
@@ -75,7 +52,13 @@ class ExposureControls:
     awb_gains: Tuple[float, float]
 
     def __post_init__(self) -> None:
-        """Validate ranges, so a bad value fails at config time, not mid-run."""
+        """Check that the values are plausible.
+
+        The limits catch typing errors. They are not the camera's own limits.
+
+        Raises:
+            ValueError: If a value is not a number or is out of range.
+        """
         t, g = self.exposure_time_us, self.analogue_gain
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
             raise ValueError(f"exposure_time_us must be a number, got {t!r}")
@@ -97,17 +80,17 @@ class ExposureControls:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any], where: str = "exposure") -> "ExposureControls":
-        """Build from a config / calibration-file mapping.
+        """Build the values from a config or calibration entry.
 
         Args:
-            d: Mapping with ``exposure_time_us``, ``analogue_gain``, ``awb_gains``.
-            where: Config path used in error messages.
+            d: Entry with `exposure_time_us`, `analogue_gain` and `awb_gains`.
+            where: Name of the source, for error messages.
 
         Returns:
-            The validated controls.
+            The values.
 
         Raises:
-            ValueError: If a key is missing or a value is out of range.
+            ValueError: If a value is missing or invalid.
         """
         missing = [k for k in ("exposure_time_us", "analogue_gain", "awb_gains") if k not in d]
         if missing:
@@ -129,7 +112,11 @@ class ExposureControls:
             raise ValueError(f"{where}: {exc}") from None
 
     def to_dict(self) -> Dict[str, Any]:
-        """JSON-able form, also the payload handed to the Pi agent."""
+        """Return the values in a form that JSON can hold.
+
+        Returns:
+            Dict that `from_dict()` and the Pi agent can read.
+        """
         return {
             "exposure_time_us": int(self.exposure_time_us),
             "analogue_gain": float(self.analogue_gain),
@@ -144,19 +131,19 @@ def compare_controls(
     colour_gains: Optional[Iterable[float]],
     tolerance: float = MISMATCH_TOLERANCE,
 ) -> Optional[str]:
-    """Describe how a frame's reported values differ from what was requested.
+    """Compare the requested values with the ones a frame was taken with.
 
     Args:
-        expected: The controls that were commanded.
-        exposure_time_us: Exposure the camera reported for the frame.
-        analogue_gain: Gain the camera reported.
-        colour_gains: ``(red, blue)`` gains the camera reported.
-        tolerance: Allowed relative difference.
+        expected: Requested values.
+        exposure_time_us: Reported exposure time in µs.
+        analogue_gain: Reported gain.
+        colour_gains: Reported gains for red and blue.
+        tolerance: Largest relative difference to accept. Small differences are
+            normal, because the sensor works in steps.
 
     Returns:
-        A one-line description of the differences, or ``None`` if the frame
-        matches. Missing metadata counts as a difference: a locked capture
-        whose settings cannot be confirmed is not silently trusted.
+        Description of the differences, or None if there are none. A value that
+        was not reported counts as a difference.
     """
     problems = []
 
@@ -178,16 +165,15 @@ def compare_controls(
 
 @dataclass
 class ExposureSettings:
-    """Resolved ``pi_cameras.exposure:`` section.
+    """The `pi_cameras.exposure` settings for the whole array.
 
     Attributes:
-        mode: One of :data:`MODES`.
-        manual: Global fixed controls (``manual`` mode).
-        per_host: Per-host overrides of ``manual`` (``manual`` mode).
-        calibrated: Per-host controls read from the calibration file
-            (``calibrated`` mode).
-        calibration_file: Path of the calibration file, if one is configured.
-        warmup_s: Seconds the agent lets AE/AWB converge during calibration.
+        mode: `"auto"`, `"manual"` or `"calibrated"`.
+        manual: Values for every host, in manual mode.
+        per_host: Values by host that replace `manual`.
+        calibrated: Values by host from the calibration file.
+        calibration_file: Path of that file.
+        warmup_s: Settling time for a calibration, in seconds.
     """
 
     mode: str = "auto"
@@ -199,18 +185,19 @@ class ExposureSettings:
 
     @classmethod
     def from_config(cls, cfg: Optional[Mapping[str, Any]]) -> "ExposureSettings":
-        """Parse the ``pi_cameras.exposure:`` mapping.
+        """Read the settings from a config section.
+
+        In calibrated mode, this also loads the calibration file.
 
         Args:
-            cfg: The section (``None`` or empty means ``auto``).
+            cfg: The section. Empty or None means automatic.
 
         Returns:
-            The settings. In ``calibrated`` mode the calibration file is read
-            here, so a missing or corrupt file stops the run from starting.
+            The settings.
 
         Raises:
-            ValueError: On an unknown mode, a bad value, or a missing /
-                invalid calibration file.
+            ValueError: If a setting is invalid, or if the calibration file is missing
+                or unreadable.
         """
         cfg = dict(cfg or {})
         mode = cfg.get("mode", "auto")
@@ -250,15 +237,20 @@ class ExposureSettings:
 
     @property
     def locked(self) -> bool:
-        """True when AE/AWB are disabled and fixed values are applied."""
+        """Whether exposure is fixed."""
         return self.mode != "auto"
 
     def controls_for(self, host: str) -> Optional[ExposureControls]:
-        """Return the fixed controls for ``host``, or ``None`` in ``auto`` mode.
+        """Return the fixed values for one host.
+
+        Args:
+            host: Hostname, written as in `pi_cameras.hosts`.
+
+        Returns:
+            The values, or None in auto mode.
 
         Raises:
-            KeyError: In a locked mode, if ``host`` has no controls — a locked
-                mode never falls back to auto for one camera.
+            KeyError: If a locked mode has no values for the host.
         """
         if self.mode == "auto":
             return None
@@ -271,12 +263,14 @@ class ExposureSettings:
         return controls
 
     def validate_hosts(self, hosts: Iterable[str]) -> None:
-        """Check every host has controls, so a gap is found before the run.
+        """Check that a locked mode covers every camera.
+
+        Args:
+            hosts: Hostnames of the array.
 
         Raises:
-            ValueError: Naming each host with no controls, or a ``per_host``
-                entry that matches no configured host (a typo would otherwise
-                leave that Pi on the global values with no error).
+            ValueError: If a host has no values, or if `per_host` names a host that is
+                not in the array.
         """
         if self.mode == "auto":
             return
@@ -310,22 +304,21 @@ def save_calibration(
 ) -> Path:
     """Write a calibration file.
 
-    A calibration file is part of a run's record, so an existing one is never
-    replaced unless ``overwrite`` is set, and when it is, the old file is kept
-    beside it as ``<name>.<utc>.bak``.
+    The file is complete or absent, never partial. When an existing file is
+    replaced, the old one is kept as a `.bak` file with a timestamp.
 
     Args:
-        path: Destination file.
-        controls_by_host: Confirmed controls, keyed by hostname.
-        overwrite: Replace an existing file.
-        notes: Extra context stored under ``"notes"`` (e.g. ``converged`` flags).
+        path: File to write.
+        controls_by_host: Values by hostname.
+        overwrite: If True, replace an existing file.
+        notes: Extra details to store.
 
     Returns:
-        The path written.
+        The file written.
 
     Raises:
-        FileExistsError: If ``path`` exists and ``overwrite`` is false.
-        ValueError: If ``controls_by_host`` is empty.
+        ValueError: If there are no values.
+        FileExistsError: If the file exists and `overwrite` is False.
     """
     path = Path(path)
     if not controls_by_host:
@@ -375,11 +368,13 @@ def save_calibration(
 
 
 def _keep_backup(path: Path) -> Path:
-    """Keep the file about to be replaced as ``<name>.<utc>.bak`` beside it.
+    """Keep a copy of a calibration file that is about to be replaced.
 
-    A calibration records how a run's frames were exposed, so replacing one
-    must not destroy the old values. A hard link keeps it atomic: ``path``
-    is never absent.
+    Args:
+        path: The file.
+
+    Returns:
+        Path of the copy.
     """
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     backup = path.with_name(f"{path.name}.{stamp}.bak")
@@ -395,17 +390,16 @@ def _keep_backup(path: Path) -> Path:
 
 
 def load_calibration(path: os.PathLike | str) -> Dict[str, ExposureControls]:
-    """Read a calibration file written by :func:`save_calibration`.
+    """Read a calibration file.
 
     Args:
-        path: Calibration file.
+        path: File written by `save_calibration()`.
 
     Returns:
-        Controls keyed by hostname.
+        Values by hostname.
 
     Raises:
-        ValueError: If the file is missing, unreadable, an unknown format, or
-            holds an invalid entry. The message says how to produce one.
+        ValueError: If the file is missing, unreadable or invalid.
     """
     path = Path(path)
     hint = "run `laguna-picam --config <config> calibrate` first"
