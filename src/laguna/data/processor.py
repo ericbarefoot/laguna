@@ -1,4 +1,4 @@
-"""Data processing and packaging subsystem."""
+"""Buffer for experiment data. Not finished."""
 
 import logging
 from pathlib import Path
@@ -8,23 +8,25 @@ logger = logging.getLogger(__name__)
 
 
 class DataProcessor:
-    """Interface for data acquisition, processing, and packaging.
+    """Holds data points in memory.
 
-    Aggregates data from multiple sensors and systems, applies processing,
-    and packages data for storage or transmission.
+    Warning:
+        Nothing is written to disk yet. Points are lost when the program ends.
 
     Attributes:
-        output_directory: Directory for processed data output
-        compression: Compression method (gzip, none, etc.)
+        config: The settings.
+        output_directory: Folder meant for the output.
+        compression: Compression meant for the output. Not used.
+        data_buffer: The data points.
+        is_processing: Not used.
     """
 
     def __init__(self, config: Dict[str, Any]):
-        """Initialize data processor.
+        """Create an empty buffer and the output folder.
 
         Args:
-            config: Configuration dictionary with keys:
-                - output_directory: Where to save processed data
-                - compression: Compression type
+            config: Settings. `output_directory` defaults to `./data/` and
+                `compression` to `"gzip"`.
         """
         self.config = config
         self.output_directory = Path(config.get("output_directory", "./data/"))
@@ -39,10 +41,10 @@ class DataProcessor:
         logger.info(f"Data processor initialized (output: {self.output_directory})")
 
     def add_data_point(self, data: Dict[str, Any]) -> None:
-        """Add a single data point to the buffer.
+        """Add one data point to the buffer.
 
         Args:
-            data: Dictionary containing sensor/system data.
+            data: The data point.
         """
         self.data_buffer.append(data)
 
@@ -50,26 +52,24 @@ class DataProcessor:
             logger.debug(f"Data buffer size: {len(self.data_buffer)}")
 
     def add_data_points(self, data_list: List[Dict[str, Any]]) -> None:
-        """Add multiple data points to the buffer.
+        """Add several data points to the buffer.
 
         Args:
-            data_list: List of data dictionaries.
+            data_list: The data points.
         """
         self.data_buffer.extend(data_list)
         logger.debug(f"Added {len(data_list)} data points (total: {len(self.data_buffer)})")
 
     def clear_buffer(self) -> None:
-        """Clear all data from the buffer."""
+        """Delete all data points from the buffer."""
         self.data_buffer.clear()
         logger.debug("Data buffer cleared")
 
     def process_data(self) -> List[Dict[str, Any]]:
-        """Process data in buffer.
-
-        Applies filtering, calibration, and other transformations.
+        """Return a copy of the buffer. No processing is done yet.
 
         Returns:
-            List of processed data dictionaries
+            The data points.
         """
         if not self.data_buffer:
             logger.warning("No data to process")
@@ -87,14 +87,14 @@ class DataProcessor:
         return processed_data
 
     def save_data(self, filename: str, data: Optional[List[Dict[str, Any]]] = None) -> bool:
-        """Save processed data to file.
+        """Not finished.
 
         Args:
-            filename: Output filename (without path).
-            data: Data to save; uses buffer if None.
+            filename: Name of the output file.
+            data: Data points to save.
 
         Raises:
-            NotImplementedError: HDF5/CSV export is not implemented.
+            NotImplementedError: Always.
         """
         raise NotImplementedError(
             "DataProcessor.save_data() does not write anything yet — "
@@ -103,13 +103,13 @@ class DataProcessor:
         )
 
     def export_data(self, format: str = "csv") -> Optional[str]:
-        """Export processed data in specified format.
+        """Not finished. Nothing is written.
 
         Args:
-            format: Export format (csv, hdf5, json).
+            format: File format.
 
         Returns:
-            Path to exported file, or None if buffer empty or export failed.
+            Always None.
         """
         if not self.data_buffer:
             logger.warning("No data to export")
@@ -128,9 +128,5 @@ class DataProcessor:
             return None
 
     def get_buffer_size(self) -> int:
-        """Get current buffer size.
-
-        Returns:
-            Number of data points in buffer
-        """
+        """Return the number of data points in the buffer."""
         return len(self.data_buffer)

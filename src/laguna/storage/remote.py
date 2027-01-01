@@ -1,4 +1,4 @@
-"""Remote storage interface for cloud and remote storage solutions."""
+"""Remote storage for experiment files. Not finished."""
 
 import logging
 from typing import Any, Dict, Optional
@@ -9,24 +9,25 @@ logger = logging.getLogger(__name__)
 
 
 class RemoteStorage:
-    """Interface for interacting with remote storage solutions.
+    """Sends files to a storage backend.
 
-    Supports multiple backends (AWS S3, Google Cloud, SFTP) through a unified interface.
+    Warning:
+        The backends are placeholders. `upload_file()` and `download_file()` return
+        True without copying anything. Do not use this to back up data.
 
     Attributes:
-        storage_type: Type of remote storage (s3, gcs, sftp, local)
-        is_connected: Boolean indicating connection status
+        config: The settings.
+        storage_type: `"s3"`, `"sftp"` or `"local"`.
+        enabled: Whether storage is switched on.
+        is_connected: Whether `connect()` succeeded with storage switched on.
+        backend: The backend, or None if storage is off or the type is unknown.
     """
 
     def __init__(self, config: Dict[str, Any]):
-        """Initialize remote storage interface.
+        """Choose the backend without connecting.
 
         Args:
-            config: Configuration dictionary with keys:
-                - type: Storage type (s3, gcs, sftp, local)
-                - enabled: Whether remote storage is enabled
-                - bucket/path: Storage location details
-                - credentials: Authentication information
+            config: Settings. `type` defaults to `"local"` and `enabled` to False.
         """
         self.config = config
         self.storage_type = config.get("type", "local")
@@ -40,10 +41,10 @@ class RemoteStorage:
         logger.info(f"Remote storage initialized (type: {self.storage_type})")
 
     def connect(self) -> bool:
-        """Establish connection to remote storage.
+        """Connect to the backend.
 
         Returns:
-            True if connection successful, False otherwise
+            True if it worked, or if storage is switched off.
         """
         if not self.enabled:
             logger.info("Remote storage disabled")
@@ -59,24 +60,24 @@ class RemoteStorage:
             return False
 
     def disconnect(self) -> None:
-        """Disconnect from remote storage.
-
-        Sets is_connected to False after backend disconnect.
-        """
+        """Disconnect from the backend."""
         if self.backend and self.is_connected:
             self.backend.disconnect()
             self.is_connected = False
             logger.info("Disconnected from remote storage")
 
     def upload_file(self, local_path: str, remote_path: str) -> bool:
-        """Upload file to remote storage.
+        """Ask the backend to upload a file. Never raises.
+
+        Warning:
+            No backend copies anything yet, even when this returns True.
 
         Args:
-            local_path: Local file path.
-            remote_path: Remote destination path.
+            local_path: File on this computer.
+            remote_path: Destination in the storage.
 
         Returns:
-            True if upload successful, False if disabled or connection unavailable.
+            False if storage is off, not connected, or reported an error.
         """
         if not self.enabled or not self.is_connected:
             logger.warning("Remote storage not available")
@@ -92,14 +93,17 @@ class RemoteStorage:
             return False
 
     def download_file(self, remote_path: str, local_path: str) -> bool:
-        """Download file from remote storage.
+        """Ask the backend to download a file. Never raises.
+
+        Warning:
+            No backend copies anything yet, even when this returns True.
 
         Args:
-            remote_path: Path on remote storage.
-            local_path: Local destination path.
+            remote_path: File in the storage.
+            local_path: Destination on this computer.
 
         Returns:
-            True if download successful, False if disabled or connection unavailable.
+            False if storage is off, not connected, or reported an error.
         """
         if not self.enabled or not self.is_connected:
             logger.warning("Remote storage not available")
@@ -115,13 +119,13 @@ class RemoteStorage:
             return False
 
     def list_files(self, remote_path: str = "") -> Optional[list]:
-        """List files in remote storage.
+        """List the files in the storage. Always empty for now.
 
         Args:
-            remote_path: Path on remote storage to list.
+            remote_path: Folder to list.
 
         Returns:
-            List of filenames, empty list if path empty, or None on error.
+            The files, or None if storage is off, not connected, or reported an error.
         """
         if not self.enabled or not self.is_connected:
             return None
@@ -135,10 +139,10 @@ class RemoteStorage:
             return None
 
     def _get_backend(self) -> Optional["StorageBackend"]:
-        """Factory method to instantiate storage backend by type.
+        """Create the backend for the configured type.
 
         Returns:
-            StorageBackend instance (S3, SFTP, or Local) or None if unsupported.
+            The backend, or None if the type is unknown.
         """
         storage_type = self.storage_type.lower()
 
