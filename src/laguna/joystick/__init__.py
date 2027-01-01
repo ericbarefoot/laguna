@@ -1,7 +1,9 @@
-"""Wireless pendant: input drivers, and step jog built on them.
+"""Hand control of the gantry with an XHC WHB04B wireless pendant.
 
-The drivers command no motion. Only ``StepJogController`` moves the gantry,
-and only after ``arm()``.
+- `JoystickSubsystem`: the pendant as part of a lab. Start here.
+- `StepJogController`: turns buttons and wheel clicks into steps and halts.
+- `Whb04bPendant`: driver for the real pendant.
+- `FakePendant`: scripted pendant for tests and rehearsals.
 """
 
 from .events import (
