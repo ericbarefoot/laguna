@@ -1,4 +1,4 @@
-"""Timing subsystem — experiment clock, scheduler, checkpointing, and event logging."""
+"""Experiment clock, scheduler, event log and checkpoints."""
 
 from .clock import ExperimentClock
 from .checkpoint import CheckpointCorruptError, CheckpointStore
