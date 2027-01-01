@@ -1,16 +1,4 @@
-"""Find a scan's files and put its points in the coordinates the config uses.
-
-A scan is named by its file stem. It may be saved as ``.laz``/``.las``
-(points only), as ``.npz`` (the full grid plus metadata: gantry position,
-travel direction, mounting), or as both side by side, which is what
-``GocatorScanner.save_scan`` writes by default. Which file is read depends
-on :attr:`~laguna.postprocess.config.PostprocessConfig.orient`:
-
-- ``metadata`` reads the ``.npz``; nothing else has the gantry position.
-- ``scanner`` and ``frame`` read the ``.laz`` when there is one and fall
-  back to the ``.npz``. Both give the same points, and the same DEM, since
-  ``save_scan`` writes the LAZ from the same grid.
-"""
+"""Find a scan's files and read its points in the configured coordinates."""
 
 from __future__ import annotations
 
@@ -28,12 +16,16 @@ SCAN_SUFFIXES = POINT_SUFFIXES + (".npz",)
 
 
 def scan_base(scan: str | Path) -> Path:
-    """Return the scan's path without its file suffix.
+    """Remove the scan suffix from a path.
 
-    Only a scan suffix (``.laz``, ``.las``, ``.npz``) is removed. A name
-    with a dot in it, like ``pass_0.5m``, keeps it: ``Path.with_suffix``
-    would turn ``pass_0.5m.laz`` into ``pass_0`` and silently pick the
-    wrong file.
+    Only `.laz`, `.las` and `.npz` are removed, so a name like `pass_0.5m` stays
+    whole.
+
+    Args:
+        scan: Path of a scan, with or without a suffix.
+
+    Returns:
+        The path without the suffix.
     """
     scan = Path(scan)
     if scan.suffix.lower() in SCAN_SUFFIXES:
@@ -46,7 +38,14 @@ def _sibling(base: Path, suffix: str) -> Path:
 
 
 def scan_files(scan: str | Path) -> dict[str, Path | None]:
-    """Return the scan's ``"points"`` (``.laz``/``.las``) and ``"npz"`` files, None if absent."""
+    """Find the files that belong to a scan.
+
+    Args:
+        scan: Path of any of its files, or without a suffix.
+
+    Returns:
+        Dict with `points` (`.laz` or `.las`) and `npz`. None for a missing one.
+    """
     base = scan_base(scan)
     points = next((p for p in (_sibling(base, s) for s in POINT_SUFFIXES) if p.exists()), None)
     npz = _sibling(base, ".npz")
@@ -54,11 +53,17 @@ def scan_files(scan: str | Path) -> dict[str, Path | None]:
 
 
 def source_file(scan: str | Path, cfg: PostprocessConfig | None = None) -> Path:
-    """Return the file :func:`oriented_points` reads for this scan (``cfg=None``: as saved).
+    """Choose the file to read for a scan.
+
+    Args:
+        scan: Path of any of its files, or without a suffix.
+        cfg: Settings. With `orient: metadata`, this is always the `.npz`.
+
+    Returns:
+        The file. Otherwise the point file is preferred.
 
     Raises:
-        FileNotFoundError: If ``orient: metadata`` is set and the scan has no
-            ``.npz``, or the scan has no files at all.
+        FileNotFoundError: If the needed file does not exist.
     """
     files = scan_files(scan)
     if cfg is not None and cfg.orient == "metadata":
@@ -75,9 +80,17 @@ def source_file(scan: str | Path, cfg: PostprocessConfig | None = None) -> Path:
 
 
 def oriented_points(scan: str | Path, cfg: PostprocessConfig | None = None) -> np.ndarray:
-    """Read the scan's valid points as ``(N, 3)`` float64, oriented per ``cfg.orient``.
+    """Read a scan's points in the configured coordinates.
 
-    With ``cfg=None`` the points come back in the coordinates they were saved in.
+    Args:
+        scan: Path of any of its files, or without a suffix.
+        cfg: Settings. Without them, the points are returned as saved.
+
+    Returns:
+        Array of x, y and z in mm, one row for each point.
+
+    Raises:
+        FileNotFoundError: If the needed file does not exist.
     """
     src = source_file(scan, cfg)
     if src.suffix == ".npz":
@@ -96,7 +109,12 @@ def oriented_points(scan: str | Path, cfg: PostprocessConfig | None = None) -> n
 
 
 def write_points(xyz: np.ndarray, path: Path) -> None:
-    """Write points as LAS 1.4, the way ``SurfaceScan.save_las`` does (1e-4 mm scale)."""
+    """Write points to a LAS or LAZ file, to the nearest 0.0001 mm.
+
+    Args:
+        xyz: Array of x, y and z in mm.
+        path: File to write.
+    """
     header = laspy.LasHeader(point_format=0, version="1.4")
     header.scales = np.array([1e-4] * 3)
     header.offsets = np.floor(xyz.min(axis=0)) if len(xyz) else np.zeros(3)
@@ -106,10 +124,18 @@ def write_points(xyz: np.ndarray, path: Path) -> None:
 
 
 def prepare_points(scan: str | Path, cfg: PostprocessConfig, tmp: Path) -> tuple[Path, int]:
-    """Return a point file in config coordinates for LAStools, and its point count.
+    """Provide a point file that LAStools can read.
 
-    The scan's own ``.laz`` is used as it is when no change is needed;
-    otherwise the oriented points are written to ``tmp/oriented.laz``.
+    Args:
+        scan: Path of any of the scan's files, or without a suffix.
+        cfg: Settings.
+        tmp: Folder for a new file, if one is needed.
+
+    Returns:
+        Tuple of the file and its number of points.
+
+    Raises:
+        FileNotFoundError: If the needed file does not exist.
     """
     src = source_file(scan, cfg)
     if src.suffix in POINT_SUFFIXES and cfg.orient == "scanner":

@@ -1,4 +1,4 @@
-"""Quick-look rasters and plots for raw scans, DEMs and region shapes."""
+"""Pictures of scans, regions and DEMs."""
 
 from __future__ import annotations
 
@@ -20,19 +20,17 @@ def scan_grid(
     cell: float = 2.0,
     zclip: tuple[float, float] = (0.5, 99.5),
 ) -> tuple[np.ndarray, tuple]:
-    """Grid a whole scan to mean z per cell, for plotting.
+    """Average a scan's points into a grid, for a quick look.
 
     Args:
-        scan: The scan's ``.laz``, ``.las`` or ``.npz``.
-        cfg: If given, the points are oriented per ``cfg.orient`` first, so
-            the plot is in the coordinates the ROI and shapes use.
-        cell: Cell size, mm.
-        zclip: Percentiles outside which points are ignored, so stray returns
-            don't set the colour scale.
+        scan: Scan file.
+        cfg: Settings that choose the coordinates. Nothing is clipped.
+        cell: Cell size in mm.
+        zclip: Lowest and highest percentile of z to keep.
 
     Returns:
-        ``(z, extent)``: a 2-D array (NaN = empty, row 0 = top) and
-        ``(xmin, xmax, ymin, ymax)`` for ``imshow``.
+        Tuple of the grid in mm, with NaN for empty cells, and its extent (left,
+        right, bottom, top) for `imshow`.
     """
     x, y, z = oriented_points(scan, cfg).T
     lo, hi = np.percentile(z, zclip)
@@ -52,7 +50,15 @@ def scan_grid(
 
 
 def read_dem(path: str | Path) -> tuple[np.ndarray, tuple]:
-    """Read a DEM; returns ``(z, extent)`` with nodata as NaN."""
+    """Read a DEM file.
+
+    Args:
+        path: GeoTIFF file.
+
+    Returns:
+        Tuple of the grid, with NaN for empty cells, and its extent (left, right,
+        bottom, top) for `imshow`.
+    """
     with rasterio.open(path) as ds:
         z = ds.read(1).astype(float)
         if ds.nodata is not None:
@@ -68,7 +74,18 @@ def hillshade(
     altitude: float = 45,
     exaggeration: float = 3.0,
 ) -> np.ndarray:
-    """Return a 0-1 hillshade of ``z``; NaN cells stay NaN."""
+    """Shade a grid as if lit by a low sun.
+
+    Args:
+        z: Heights in mm.
+        cell: Cell size in mm.
+        azimuth: Direction of the light, in degrees clockwise from up.
+        altitude: Height of the light, in degrees above the horizon.
+        exaggeration: Factor applied to the heights.
+
+    Returns:
+        Brightness, up to 1. NaN for empty cells.
+    """
     gy, gx = np.gradient(np.nan_to_num(z, nan=np.nanmedian(z)) * exaggeration, cell)
     slope = np.pi / 2 - np.arctan(np.hypot(gx, gy))
     aspect = np.arctan2(-gx, gy)
@@ -79,7 +96,18 @@ def hillshade(
 
 
 def shape_patch(shape: Shape, **kw) -> patches.Patch:
-    """Return a matplotlib patch for a region shape."""
+    """Turn a region into a matplotlib patch.
+
+    Args:
+        shape: The region.
+        **kw (Any): Style options for the patch.
+
+    Returns:
+        The patch.
+
+    Raises:
+        TypeError: If this is not a region.
+    """
     if isinstance(shape, Rect):
         return patches.Rectangle(
             (shape.xmin, shape.ymin), shape.xmax - shape.xmin, shape.ymax - shape.ymin, **kw
@@ -92,7 +120,15 @@ def shape_patch(shape: Shape, **kw) -> patches.Patch:
 
 
 def draw_shapes(ax, cfg: PostprocessConfig) -> list:
-    """Draw the ROI (gold), include shapes (green) and exclude shapes (red)."""
+    """Draw the regions: gold for the ROI, green for include, red for exclude.
+
+    Args:
+        ax (Axes): Axes to draw on.
+        cfg: Settings with the regions.
+
+    Returns:
+        The patches.
+    """
     artists = [ax.add_patch(shape_patch(cfg.roi, fill=False, ec="gold", lw=2, ls="--"))]
     for s in cfg.include:
         artists.append(ax.add_patch(shape_patch(s, fill=False, ec="lime", lw=1.5)))
@@ -109,10 +145,18 @@ def show_dem(
     vmax: float | None = None,
     shade: bool = True,
 ) -> Axes:
-    """Plot a DEM, optionally hillshaded and with ``cfg``'s shapes on top.
+    """Plot a DEM.
+
+    Args:
+        path: GeoTIFF file.
+        ax (Axes): Axes to draw on. A new figure if omitted.
+        cfg: Settings whose regions to draw as well.
+        vmin: Height in mm at the low end of the colours.
+        vmax: Height in mm at the high end of the colours.
+        shade: If True, add shading. It assumes cells of 1 mm.
 
     Returns:
-        The axes plotted on.
+        The axes.
     """
     import matplotlib.pyplot as plt
 

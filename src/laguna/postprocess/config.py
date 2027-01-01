@@ -1,10 +1,4 @@
-"""Post-processing settings, stored as a standalone YAML file.
-
-This is separate from the rig's :class:`laguna.config.Config`. One file
-describes how to process one experiment's scans, and it usually changes
-after the scans are taken. All lengths are in mm. ``orient`` decides which
-coordinates every other setting is in.
-"""
+"""Settings for post-processing, and the YAML file that holds them."""
 
 from __future__ import annotations
 
@@ -24,10 +18,14 @@ ORIENT_MODES = ("scanner", "frame", "metadata")
 
 @dataclass
 class NoiseParams:
-    """``lasnoise`` settings.
+    """Settings for removing isolated points, with the LAStools program `lasnoise`.
 
-    A point is removed when fewer than ``isolated`` points share the 3x3x3
-    block of ``step_xy`` x ``step_xy`` x ``step_z`` cells around it.
+    Attributes:
+        enabled: Whether to do this step.
+        step_xy: Horizontal cell size in mm.
+        step_z: Vertical cell size in mm.
+        isolated: Points with this many neighbours or fewer are removed. Neighbours
+            are counted in the 3 x 3 x 3 cells around the point.
     """
 
     enabled: bool = True
@@ -38,12 +36,15 @@ class NoiseParams:
 
 @dataclass
 class GroundParams:
-    """``lasground_new`` settings.
+    """Settings for finding ground points, with the LAStools program `lasground_new`.
 
-    ``step`` is the initial ground grid size. ``offset`` is how far above the
-    ground TIN a point can sit and still count as ground. ``spike`` removes
-    up and down spikes larger than it. ``bulge`` lets sloped triangles bulge
-    outward by this much before nearby points stop counting as ground.
+    Attributes:
+        enabled: Whether to do this step. If not, every point goes into the DEM.
+        step: Cell size of the first rough ground grid, in mm.
+        offset: Height above the ground surface at which a point still counts as
+            ground, in mm.
+        spike: Spikes larger than this are removed, in mm.
+        bulge: How far the ground may bulge out from a flat triangle, in mm.
     """
 
     enabled: bool = True
@@ -55,10 +56,12 @@ class GroundParams:
 
 @dataclass
 class DemParams:
-    """``las2dem`` settings.
+    """Settings for the grid, made with the LAStools program `las2dem`.
 
-    ``step`` is the cell size. ``kill`` is the longest TIN edge to
-    interpolate across; wider gaps stay nodata.
+    Attributes:
+        step: Cell size in mm.
+        kill: Longest triangle side to fill across, in mm. Larger gaps stay empty.
+        nodata: Value of empty cells.
     """
 
     step: float = 1
@@ -68,44 +71,29 @@ class DemParams:
 
 @dataclass
 class PostprocessConfig:
-    """Everything that decides how a scan becomes a DEM.
+    """All post-processing settings.
+
+    Lengths are in mm, in the coordinates that `orient` selects.
 
     Attributes:
-        orient: How each scan is placed before anything else happens:
-
-            - ``"scanner"``: keep the coordinates the scan was saved in.
-            - ``"frame"``: apply the fixed transform ``frame`` to every scan.
-              Works from ``.laz`` or ``.npz``.
-            - ``"metadata"``: place each scan in the experiment frame with
-              :func:`laguna.frames.orient_scan`, from the gantry position
-              recorded in its ``.npz`` and the ``frames`` section of
-              ``rig_config``. Needs the ``.npz``.
-        frame: Rigid transform used by ``orient: frame`` (ignored otherwise). Same keys as
-            ``frames.experiment`` in the rig config (see
-            :meth:`laguna.frames.AffineTransform.from_config`):
-            ``rotation_deg`` about Z, then ``translation`` or ``origin``
-            ([x, y, z] mm), or a 4x4 ``matrix``.
-        rig_config: Rig config YAML whose ``frames`` section ``orient:
-            metadata`` uses (ignored otherwise); a relative path resolves
-            against ``base_dir``.
-        roi: Area to keep. It also fixes the DEM grid (origin = upper-left
-            corner, size from ``dem.step``), so every DEM made with one config
-            can be differenced cell by cell.
-        include: If not empty, only points inside at least one of these are kept.
-        exclude: Points inside any of these are dropped before denoising and
-            ground filtering, and the matching DEM cells are set to nodata.
-        z_range: Optional ``(zmin, zmax)`` window applied with the ROI.
-        noise: Denoise settings.
-        ground: Ground-filter settings. When enabled, the DEM uses ground
-            points (class 2) only.
-        dem: DEM settings.
-        output_dir: Where outputs go; relative paths resolve against
-            ``base_dir``.
-        cores: Scans processed in parallel.
-        base_dir: Directory relative ``output_dir`` and ``rig_config`` paths
-            are resolved against.
-            :func:`load_postprocess_config` sets it to the YAML file's folder.
-            Not saved.
+        roi: Rectangle to keep. It also sets the extent of the DEM, so DEMs made with
+            the same settings line up cell by cell.
+        orient: Coordinates to work in. `"scanner"` uses the scan as saved,
+            `"frame"` applies `frame`, and `"metadata"` uses the gantry position
+            stored in the scan's `.npz` file and the frames in `rig_config`.
+        frame: Transform for `"frame"`, in the form that `AffineTransform.from_config()`
+            reads.
+        rig_config: Rig config file with a `frames` section, for `"metadata"`.
+        include: If not empty, keep only points inside one of these shapes.
+        exclude: Remove points inside any of these shapes.
+        z_range: Lowest and highest z to keep, or None.
+        noise: Noise removal settings.
+        ground: Ground settings.
+        dem: Grid settings.
+        output_dir: Folder for the results.
+        cores: Number of scans to process at once.
+        base_dir: Folder that relative paths start from. `load_postprocess_config()`
+            sets it to the folder of the config file.
     """
 
     roi: Rect
@@ -124,21 +112,24 @@ class PostprocessConfig:
 
     @property
     def out_path(self) -> Path:
-        """Absolute output directory."""
+        """Full path of the output folder."""
         return (Path(self.base_dir) / self.output_dir).resolve()
 
     @property
     def transform(self) -> AffineTransform:
-        """``frame`` as a transform; the identity unless ``orient`` is ``"frame"``."""
+        """Transform for `orient: frame`. For other modes, one that changes nothing."""
         if self.orient != "frame":
             return AffineTransform.identity()
         return AffineTransform.from_config(self.frame)
 
     def rig_frames_config(self) -> dict:
-        """Return the ``frames`` section of ``rig_config``.
+        """Read the `frames` section of the rig config file.
+
+        Returns:
+            The section.
 
         Raises:
-            ValueError: If ``rig_config`` isn't set or has no ``frames`` section.
+            ValueError: If `rig_config` is not set or has no such section.
         """
         if not self.rig_config:
             raise ValueError(
@@ -152,19 +143,18 @@ class PostprocessConfig:
 
     @property
     def frames(self) -> FrameRegistry:
-        """The rig's frames, used by ``orient: metadata``."""
+        """Frames from the rig config file.
+
+        Raises:
+            ValueError: If `rig_config` is not set or has no `frames` section.
+        """
         return FrameRegistry.from_config(self.rig_frames_config())
 
     def validate(self) -> None:
-        """Check that ``orient`` and the settings it needs agree.
-
-        ``frame`` and ``rig_config`` may both be filled in; only the one the
-        current ``orient`` uses is checked, so switching ``orient`` is a
-        one-word change.
+        """Check that the settings for `orient` are complete.
 
         Raises:
-            ValueError: If ``orient`` is unknown, ``orient: frame`` has no valid
-                ``frame``, or ``orient: metadata`` can't read the rig's frames.
+            ValueError: If they are not.
         """
         if self.orient not in ORIENT_MODES:
             raise ValueError(f"orient must be one of {ORIENT_MODES}, got {self.orient!r}")
@@ -177,7 +167,7 @@ class PostprocessConfig:
 
     @property
     def grid_shape(self) -> tuple[int, int]:
-        """``(nrows, ncols)`` of the DEM grid."""
+        """Size of the DEM as (rows, columns)."""
         s = self.dem.step
         return (
             round((self.roi.ymax - self.roi.ymin) / s),
@@ -185,7 +175,11 @@ class PostprocessConfig:
         )
 
     def to_dict(self) -> dict:
-        """Return the YAML-ready form (``base_dir`` excluded)."""
+        """Return the settings as plain values for YAML.
+
+        Returns:
+            Dict that `from_dict()` can read. `base_dir` is left out.
+        """
         return {
             "orient": self.orient,
             "frame": self.frame,
@@ -203,13 +197,16 @@ class PostprocessConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> PostprocessConfig:
-        """Build from the :meth:`to_dict` form; missing sections take defaults.
+        """Build the settings from plain values.
 
-        ``orient`` is checked by :meth:`validate` once ``base_dir`` is known
-        (:func:`load_postprocess_config` does this).
+        Args:
+            d: Settings. Only `roi` is required.
+
+        Returns:
+            The settings, not yet checked with `validate()`.
 
         Raises:
-            ValueError: If ``roi`` is not a rectangle.
+            ValueError: If a shape is not valid.
         """
         roi = shape_from_dict({"type": "rect", **d["roi"]})
         if not isinstance(roi, Rect):
@@ -230,14 +227,13 @@ class PostprocessConfig:
         )
 
     def processing_hash(self) -> str:
-        """Return a short hash of every setting that affects outputs.
+        """Identify the settings that affect the results.
 
-        A scan is reprocessed when this changes. Shape labels, ``output_dir``
-        and ``cores`` are left out, since they don't change the result, and
-        so is whichever of ``frame``/``rig_config`` the current ``orient``
-        doesn't use. For ``orient: metadata`` the rig's ``frames`` section is
-        hashed rather than the path to it, so editing the rig's frames
-        reprocesses scans.
+        A scan is processed again when this changes. Labels, the output folder and the
+        number of cores do not count. With `orient: metadata`, the rig's frames do.
+
+        Returns:
+            A short hash.
         """
         d = self.to_dict()
         for k in ("output_dir", "cores", "rig_config"):
@@ -252,14 +248,17 @@ class PostprocessConfig:
 
 
 def load_postprocess_config(path: str | Path, orient: str | None = None) -> PostprocessConfig:
-    """Read and validate a config YAML; relative paths resolve against its folder.
+    """Read and check a config file.
 
     Args:
-        path: The YAML file.
-        orient: Overrides the file's ``orient`` (one of :data:`ORIENT_MODES`).
+        path: YAML file.
+        orient: Value to use in place of the file's `orient`.
 
     Returns:
-        The validated config.
+        The settings.
+
+    Raises:
+        ValueError: If a setting is not valid.
     """
     path = Path(path)
     cfg = PostprocessConfig.from_dict(yaml.safe_load(path.read_text()))
@@ -271,5 +270,10 @@ def load_postprocess_config(path: str | Path, orient: str | None = None) -> Post
 
 
 def save_postprocess_config(cfg: PostprocessConfig, path: str | Path) -> None:
-    """Write ``cfg`` as YAML. Comments in an existing file are not kept."""
+    """Write the settings to a YAML file. An existing file is replaced.
+
+    Args:
+        cfg: The settings.
+        path: File to write.
+    """
     Path(path).write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False, default_flow_style=None))
