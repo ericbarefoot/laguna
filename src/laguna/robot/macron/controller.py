@@ -1,12 +1,4 @@
-"""FlumeLab-facing facade for the macron gantry driver.
-
-Wires together a transport (RS232Connection/EthernetConnection/
-PiGantryConnection), MMCCommands, HomingProcedure, FenceRegistry +
-TrajectoryChecker, and GCodeExecutor into the single object FlumeLab.add()
-expects: something with a subsystem_name attribute and connect()/
-disconnect()/get_status()/stop() methods (see laguna.core.FlumeLab.add and
-laguna.weir.SaflWeirController for the established pattern this mirrors).
-"""
+"""`GantryController`, the gantry as a `FlumeLab` subsystem."""
 
 from __future__ import annotations
 
@@ -71,19 +63,14 @@ _GROUP_INDEX_RANGE = (1, 10)
 
 
 def _validate_group_indices(group_index: int, theta_group_index: int) -> None:
-    """Reject group indices that would alias or that the firmware can't address.
-
-    X/Y (commander node) and Z/Theta (responder node) each need their own
-    coordinated group. Equal indices would make ``INI`` on one re-define the
-    other, and every concurrent-pair move would then talk to a group whose
-    axes are not the ones it expects.
+    """Check the numbers of the two coordinated groups.
 
     Args:
-        group_index: Coordinated group for X/Y.
-        theta_group_index: Coordinated group for Z/Theta.
+        group_index: Group for X and Y.
+        theta_group_index: Group for Z and Theta.
 
     Raises:
-        ValueError: If the two are equal or either is outside 1..10.
+        ValueError: If one is not an integer from 1 to 10, or both are the same.
     """
     low, high = _GROUP_INDEX_RANGE
     for label, value in (("group_index", group_index), ("theta_group_index", theta_group_index)):
@@ -101,11 +88,11 @@ def _validate_group_indices(group_index: int, theta_group_index: int) -> None:
 
 
 def _resolve_axis(name: str, index: int) -> Axis:
-    """Return the known named Axis singleton if name/index match one, else a fresh Axis.
+    """Return the predefined axis with this name and number, or a new one.
 
-    Axis is a frozen dataclass with structural equality, so a freshly built
-    instance still compares equal to the module-level singletons (commands.py's
-    brake helpers rely on this — they compare by == , not identity).
+    Args:
+        name: Axis name.
+        index: The controller's number for the axis.
     """
     known = _NAMED_AXES.get(name)
     if known is not None and known.index == index:
@@ -114,6 +101,12 @@ def _resolve_axis(name: str, index: int) -> Axis:
 
 
 def _axis_index_by_name(axes_cfg: List[Dict[str, Any]], name: str) -> Optional[int]:
+    """Return the controller's number for an axis in the configuration, or None.
+
+    Args:
+        axes_cfg: The `gantry.axes` list.
+        name: Axis name.
+    """
     for entry in axes_cfg:
         if entry.get("name") == name:
             return entry["index"]
@@ -121,12 +114,11 @@ def _axis_index_by_name(axes_cfg: List[Dict[str, Any]], name: str) -> Optional[i
 
 
 def _lookup_axis(axes_cfg: List[Dict[str, Any]], name: str) -> Optional[Axis]:
-    """Resolve an axis by name.
+    """Return an axis from the configuration, or else the predefined one, or None.
 
-    Prefer an explicit axes_cfg entry, falling back to the known
-    named-axis singletons (X/Y/Z/Theta) so that homing.order / gcode axis
-    selection still works even when the config omits the axes: list entirely
-    (using the all-default axis set).
+    Args:
+        axes_cfg: The `gantry.axes` list.
+        name: Axis name.
     """
     index = _axis_index_by_name(axes_cfg, name)
     if index is not None:
@@ -135,13 +127,41 @@ def _lookup_axis(axes_cfg: List[Dict[str, Any]], name: str) -> Optional[Axis]:
 
 
 class GantryController:
-    """FlumeLab subsystem facade for the macron gantry.
+    """The gantry: moving, homing, positions, limits and brakes.
 
-    Build via GantryController.from_config(config) (config is the lab's
-    whole Config, not just its 'gantry:' section — see
-    config/example_config.yaml, or lab.add("gantry") which does this for
-    you) rather than constructing directly, unless custom fences/axes are
-    needed programmatically.
+    Each axis is available by its lower-case name, such as `lab.gantry.x`, for reading and
+    settings.
+
+    Moves return a `MoveHandle` at once and run in the background. Everything that can
+    refuse a move does so before it starts. Only one move runs at a time, and a second one
+    is refused. Positions are in mm, except for Theta, which is in the controller's units.
+
+    What keeps motion in check:
+
+    - `safe_mode` is on by default. All motion is refused until `set_safe_mode(False)`.
+    - After `pause()`, motion is refused until `resume()`. After `stop()` or `estop()`, it
+      is refused until `rearm()`, which also turns `safe_mode` on.
+    - `move_to()` checks its whole path against the fences. Homing, jogging, stepping and
+      the methods named `*_unfenced` do not.
+    - The controller applies its own soft limits to moves, but not to jogs.
+
+    Example:
+        >>> lab.add("gantry")
+        >>> lab.connect_all()
+        >>> lab.gantry.set_safe_mode(False)
+        >>> lab.gantry.home().wait()
+        >>> lab.gantry.move_to(X=500.0, Y=200.0, speed=50.0).wait()
+        >>> lab.gantry.set_safe_mode(True)
+
+    Attributes:
+        subsystem_name: `"gantry"`, the name `FlumeLab` registers this under.
+        arbiter: The `MotionArbiter` that lets one activity at a time use the gantry.
+        cmd: The `MMCCommands` for the controller. It checks nothing.
+        theta_cmd: The `MMCCommands` for the group of Z and Theta.
+        fence_registry: The `FenceRegistry`. Add fences here.
+        checker: The `TrajectoryChecker` that uses it.
+        homing: The `HomingProcedure`.
+        gcode: The `GCodeExecutor`.
     """
 
     subsystem_name = "gantry"
@@ -172,37 +192,35 @@ class GantryController:
         soft_limits: Optional[Dict[str, Tuple[Optional[float], Optional[float]]]] = None,
         soft_limit_backup_file: Optional[str] = None,
     ):
-        """Initialize the gantry controller.
+        """Create a gantry without connecting. `from_config()` is the usual way.
 
         Args:
-            connection: SnapConnection transport to the controller.
-            axes: Tuple of Axis objects to configure (default: X/Y/Z/Theta).
-            group_index: Coordinated group index for XY motion.
-            io_map: IOMap for brake/switch pin configuration.
-            homing_config: HomingConfig for homing parameters.
-            fences: List of exclusion zone fences.
-            gcode_axes: XY axes for coordinated group (default X/Y).
-            gcode_z_axis: Z axis for gcode (default Z_AXIS).
-            gcode_theta_axis: Theta (rotary) axis (default THETA_AXIS).
-            theta_group_index: Coordinated group index for Z/Theta.
-            safe_mode: Whether no-motion restrictions are active.
-            mm_per_unit: Default real mm per raw controller unit, for any
-                linear axis not overridden in axis_mm_per_unit.
-            axis_mm_per_unit: Per-axis mm_per_unit overrides — see
-                MMCCommands.__init__.
-            coordinate_offset_mm: Per-axis position offsets in mm.
-            position_checkpoint_file: Path to position persistence file.
-            arbiter: Motion arbiter for serializing operations.
-            soft_limits: Per-axis (negative_limit_mm, positive_limit_mm)
-                overrides, either value optional. Written to the
-                controller's NLT/PLT registers by connect() — see
-                _apply_soft_limits().
-            soft_limit_backup_file: Where override_soft_limits() keeps the
-                real limits. None makes that method refuse.
+            connection: Link to the controller.
+            axes: The axes, in the order used for position lists.
+            group_index: Controller group for X and Y, 1 to 10.
+            io_map: Wiring of the brakes and switches. None uses the default `IOMap`.
+            homing_config: Homing settings. Without them, axes cannot be homed.
+            fences: Fences in force from the start.
+            gcode_axes: The two axes that move together.
+            gcode_z_axis: The Z axis.
+            gcode_theta_axis: The Theta axis.
+            theta_group_index: Controller group for Z and Theta. Must differ from
+                `group_index`.
+            safe_mode: Whether to refuse motion. A `PiGantryConnection` has its own setting,
+                which must match.
+            mm_per_unit: Real mm per controller unit.
+            axis_mm_per_unit: Real mm per controller unit for single axes, by name.
+            coordinate_offset_mm: Offset in mm added to each axis's position, by name.
+            position_checkpoint_file: File to save the position in. None does not save it.
+            arbiter: Reservation to use. None uses the one shared by the whole program.
+            soft_limits: Lower and upper soft limit in mm, by axis name. Either can be None.
+                They are sent to the controller whenever motion becomes possible.
+            soft_limit_backup_file: Absolute path of the file that keeps the real limits
+                while they are off. None means that they cannot be switched off.
 
         Raises:
-            ValueError: If `group_index` and `theta_group_index` are equal,
-                or either is outside the firmware's 1..10 group range.
+            ValueError: If the groups are invalid, an axis's name clashes with one of this
+                class's attributes, two fences share a name, or the backup path is relative.
         """
         _validate_group_indices(group_index, theta_group_index)
         self._connection = connection
@@ -304,17 +322,21 @@ class GantryController:
 
     @property
     def connection(self) -> SnapConnection:
-        """The underlying transport (PiGantryConnection, RS232Connection, etc.).
-
-        Exposed publicly so callers needing transport-specific capabilities
-        not part of the generic SnapConnection interface (e.g.
-        PiGantryConnection.start_scan/stop_scan/wait_for_scan_result, used
-        by TopographicProfiler) can reach them directly.
-        """
+        """The link to the controller."""
         return self._connection
 
     def __getattr__(self, name: str) -> Any:
-        """Return a dynamically exposed axis handle for configured axes."""
+        """Look up an axis by its exact name, such as `gantry.X`.
+
+        Args:
+            name: The attribute that was not found in the usual way.
+
+        Returns:
+            The axis.
+
+        Raises:
+            AttributeError: If there is no such axis.
+        """
         if name.startswith("_"):
             raise AttributeError(name)
         try:
@@ -323,12 +345,16 @@ class GantryController:
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}") from exc
 
     def axis(self, name: str) -> AxisHandle:
-        """Return the AxisHandle for a configured axis by name.
+        """Look up an axis.
 
-        Case-sensitive, matches the 'name' field in config's gantry.axes
-        list — e.g. "X", "Y", "Z", "Theta". Equivalent to the dynamic
-        lab.gantry.<name.lower()> attribute, but useful when the axis name
-        is only known at runtime.
+        Args:
+            name: Axis name, such as `"Y"`. Upper and lower case matter.
+
+        Returns:
+            The axis, for reading, settings, its brake and stopping.
+
+        Raises:
+            ValueError: If there is no such axis.
         """
         try:
             return self._axis_handles[name]
@@ -339,6 +365,15 @@ class GantryController:
             ) from None
 
     def _resolve_axis_handle(self, axis: "Axis | AxisHandle | str") -> AxisHandle:
+        """Return the handle for an axis given in any form.
+
+        Args:
+            axis: Name, `Axis` or `AxisHandle`.
+
+        Raises:
+            ValueError: If there is no such axis.
+            TypeError: If it is none of these.
+        """
         if isinstance(axis, AxisHandle):
             return axis
         if isinstance(axis, Axis):
@@ -350,47 +385,78 @@ class GantryController:
         )
 
     def engage_brake(self, axis: "Axis | AxisHandle | str") -> None:
-        """Engage the electromagnetic brake on the given axis.
+        """Apply the brake on Y or Z.
 
-        Y or Z only — raises ValueError for axes without a brake. Accepts
-        an axis name ("Y"), an Axis object, or an AxisHandle (e.g.
-        lab.gantry.y) — same effect as lab.gantry.y.engage_brake(), just
-        callable with the axis as an argument instead. See AxisHandle.engage_brake
-        in commands.py.
+        Do not move the axis while its brake is on, because the motor would stall.
+
+        Args:
+            axis: Name, `Axis` or `AxisHandle`.
+
+        Raises:
+            ValueError: If the axis does not exist or has no brake.
         """
         self._resolve_axis_handle(axis).engage_brake()
 
     def disengage_brake(self, axis: "Axis | AxisHandle | str") -> None:
-        """Disengage the electromagnetic brake on the given axis.
+        """Release the brake on Y or Z.
 
-        Y or Z only — raises ValueError for axes without a brake. See
-        engage_brake() above for accepted `axis` forms.
+        `set_safe_mode(False)` already does this, after switching the motors on.
+
+        Warning:
+            Switch the motor on first. Z can drop if neither the motor nor the brake is
+            holding it.
+
+        Args:
+            axis: Name, `Axis` or `AxisHandle`.
+
+        Raises:
+            ValueError: If the axis does not exist or has no brake.
         """
         self._resolve_axis_handle(axis).disengage_brake()
 
     def read_home_switch(self, axis: "Axis | AxisHandle | str") -> bool:
-        """Read the given axis's home switch state.
+        """Read the electrical level of an axis's home switch.
 
-        X/Y/Z only — raises ValueError for Theta (no home switch) or if
-        the underlying IOMap channel hasn't been configured yet. See
-        engage_brake() above for accepted `axis` forms.
+        Args:
+            axis: Name, `Axis` or `AxisHandle`.
+
+        Returns:
+            True if the input is high. On this machine a triggered switch reads low.
+
+        Raises:
+            ValueError: If the axis does not exist or has no home switch.
         """
         return self._resolve_axis_handle(axis).read_home_switch()
 
     def read_limit_switch(self, axis: "Axis | AxisHandle | str") -> bool:
-        """Read the given axis's limit switch state.
+        """Read the electrical level of an axis's limit switch.
 
-        Raises ValueError if the underlying IOMap channel hasn't been
-        configured yet, or NotImplementedError for Theta — its limit
-        switch is architecturally unreachable via ASCII on this hardware
-        (see IOMap in commands.py). See engage_brake() above for accepted
-        `axis` forms.
+        Args:
+            axis: Name, `Axis` or `AxisHandle`.
+
+        Returns:
+            True if the input is high.
+
+        Raises:
+            ValueError: If the axis does not exist or its switch is not configured.
+            NotImplementedError: For Theta, whose switch cannot be read on this machine.
         """
         return self._resolve_axis_handle(axis).read_limit_switch()
 
     @classmethod
     def from_config(cls, config: "Config") -> "GantryController":
-        """Build a GantryController from the lab's Config (its 'gantry:' section)."""
+        """Build a gantry from a loaded configuration.
+
+        Args:
+            config: Configuration with a `gantry` section.
+
+        Returns:
+            The gantry, not yet connected. `safe_mode` is on unless the section turns it off.
+
+        Raises:
+            ValueError: If a setting is invalid.
+            KeyError: If a setting that the transport, a fence or homing needs is missing.
+        """
         config = config.get("gantry")
         connection = _build_transport(config)
 
@@ -441,19 +507,14 @@ class GantryController:
     # ------------------------------------------------------------------
 
     def connect(self) -> bool:
-        """Open the connection to the Snap2Motion controller.
+        """Connect to the controller and read the position. Nothing moves.
 
-        A no-op if already connected. Calling ``self._connection.connect()``
-        a second time (e.g. PiGantryConnection) overwrites its live
-        SSH channel/agent-process handles with a fresh session *before*
-        tearing down the old ones — leaking the old SSH session, its reader
-        thread, and the remote gantry_agent.py process, which holds the
-        serial port exclusively, so the new agent can't get ready either.
-        Both ends up unrecoverable without killing the whole process. See
-        PiGantryConnection.connect()'s docstring for the leak mechanics.
+        Clears a `stop()` or `pause()` from before, but not an `estop()`. If `safe_mode` is off,
+        this also switches the motors on, releases the brakes and sends the soft limits. Does
+        nothing if already connected.
 
         Returns:
-            True if successfully connected (or already was).
+            True if connected. Otherwise the log says why not.
         """
         if self._is_connected and self._connection.is_connected:
             logger.info("connect() called while already connected — no-op")
@@ -464,10 +525,10 @@ class GantryController:
         return self._open_link()
 
     def _open_link(self) -> bool:
-        """Connect without touching the halt latch.
+        """Connect without clearing any halt.
 
-        set_safe_mode() relaunches the link through here: a stop pressed while
-        it does so must still be in force afterwards.
+        Returns:
+            True if connected.
         """
         try:
             self._connection.connect()
@@ -497,20 +558,9 @@ class GantryController:
         return self._is_connected
 
     def _apply_soft_limits(self) -> None:
-        """Write configured software travel limits (NLT/PLT) to the controller.
+        """Send the configured soft limits to the controller. Problems are only logged.
 
-        NLT/PLT writes are on the safe_mode allowlist as bare reads only
-        (see SAFE_COMMANDS in pi_bridge.py) — actually setting a limit is
-        blocked exactly like any other motion-adjacent write while
-        safe_mode is True. Called by connect() and set_safe_mode(False),
-        only once that check has passed — so limits are in place before
-        any motion is possible, whichever way motion got enabled.
-
-        After writing, reads them back via validate_soft_limits() to
-        confirm the values actually took, catching a wiring/unit mistake
-        in config before anything can move. Never raises: like
-        _enable_and_release_brakes(), a failure here is logged, not
-        propagated — connect() itself must still succeed.
+        First restores limits that an earlier session left off.
         """
         self._restore_soft_limits_now()  # an earlier process may have left them wide
         if not self._soft_limits:
@@ -540,39 +590,41 @@ class GantryController:
 
     @property
     def is_connected(self) -> bool:
-        """True while connected to the controller."""
+        """True after a successful `connect()`, until `disconnect()`."""
         return self._is_connected
 
     @property
     def safe_mode(self) -> bool:
-        """True while motion is blocked. Change it with set_safe_mode()."""
+        """True while motion is refused. Change it with `set_safe_mode()`."""
         return self._safe_mode
 
     @property
     def soft_limits_overridden(self) -> bool:
-        """True while soft limits are widened, or a restore has not been confirmed."""
+        """True while the soft limits are off, or not confirmed to be back on."""
         return self._limit_override.active
 
     def override_soft_limits(self, paused_permit: Optional[int] = None) -> None:
-        """Widen X/Y/Z soft limits so that they no longer stop anything.
+        """Switch the soft limits off, to reach beyond them by hand.
 
-        With an unfenced move, nothing in software then prevents driving an
-        axis into its end stop. For freeing or positioning an axis that a
-        limit is blocking. The real limits come back with
-        restore_soft_limits(), and also in resume(), on disconnect(), before
-        safe_mode closes (so in rearm()), and at the next connect with motion
-        enabled (which covers a crash). Until then only the ``*_unfenced``
-        moves are allowed. See soft_limit_override.py.
+        While they are off, only `step_unfenced()`, `jog_unfenced()` and `move_to_unfenced()`
+        work. They come back with `restore_soft_limits()`, and also on `resume()`,
+        `disconnect()`, `rearm()` and `set_safe_mode()`. If the program crashes, they come back
+        at the next connection that allows motion.
+
+        Warning:
+            Nothing but the limit switches then stops an axis from hitting its end.
 
         Args:
-            paused_permit: See step_unfenced().
+            paused_permit: Value of `motion_interruptions` at which someone took manual
+                control of a paused gantry. Allows this despite the pause, unless there was
+                another interruption since.
 
         Raises:
-            SnapMotionError: Not connected, safe_mode is on, no
-                soft_limit_backup_file is configured, or the controller refused.
+            SnapMotionError: If motion is not allowed, no backup file is configured, or the
+                controller does not confirm.
             MotionHalted: If the gantry is halted.
-            MotionBusyError: If a motion operation is in progress.
-            OSError: If the real limits could not be saved first.
+            MotionBusyError: If something is moving.
+            OSError: If the backup file cannot be written.
         """
         description = "override_soft_limits()"
         self._require_motion_allowed(description, limits_off_ok=True, paused_permit=paused_permit)
@@ -580,15 +632,11 @@ class GantryController:
             self._limit_override.activate()
 
     def restore_soft_limits(self) -> bool:
-        """Undo override_soft_limits(). Allowed while halted; never raises.
-
-        Refused while another motion operation holds the gantry: a burst of
-        commands during a coordinated move can make the controller stop
-        answering.
+        """Switch the soft limits back on. Never raises.
 
         Returns:
-            True if the real limits are in force and confirmed. False if not,
-            in which case the saved values are kept for another attempt.
+            True if the real limits are in force. False if something is moving, motion is not
+            allowed, or the controller does not confirm. The log says which.
         """
         if not self._limit_override.active:
             return True
@@ -600,7 +648,11 @@ class GantryController:
             return False
 
     def _restore_soft_limits_now(self) -> bool:
-        """Restore whoever holds the gantry; for when motion has just been halted."""
+        """Restore the soft limits without reserving the gantry.
+
+        Returns:
+            True if the real limits are in force.
+        """
         if not self._limit_override.active:
             return True
         if not self._is_connected or self._safe_mode:
@@ -611,35 +663,10 @@ class GantryController:
         return self._limit_override.restore()
 
     def _enable_and_release_brakes(self) -> None:
-        """Turn every axis's motor on, then release Y/Z's brakes.
+        """Switch every motor on, then release the brakes on Y and Z.
 
-        Every axis, not just the braked ones: estop() turns *all* motors
-        off, and X/Theta have no brake for this to be about, so only
-        turning Y/Z back on left X dead after an estop — commanded moves
-        tracked in ACP while nothing moved. Re-sending MTR 1 to a motor the
-        controller's DSM program already enabled at power-up is harmless.
-
-        Once the motor is on, its own torque holds the axis, so a
-        still-engaged brake serves no purpose — and worse, it is a hazard:
-        the next motion command would stall directly against it, which is
-        exactly what corrupted Y's encoder feedback on 2026-07-30 and
-        needed a power-cycle to clear.
-
-        Motor-on then brake-release, strictly in that order and never the
-        reverse: Z's brake is a fail-safe, spring-engaged design (SOB ON =
-        released), so releasing it before the motor is holding torque would
-        let a loaded Z drop under gravity (see IOMap's docstring in
-        commands.py).
-
-        Sends MTR and SOB only. The source commit for this feature also
-        sent ENA here, which would crash the responder node every time a
-        connection was made with motion enabled — see _ENA_BANNED in
-        commands.py.
-
-        Called by connect() (only when safe_mode is already False) and by
-        set_safe_mode(False). Callers own the safe_mode check: this method
-        always sends output-setting commands, which safe_mode's "no motion,
-        no output-setting commands" guarantee has to cover.
+        The order matters: Z would drop if its brake opened first. A brake stays on if its
+        motor cannot be switched on. Problems are only logged.
         """
         for axis in self._axes:
             handle = self._axis_handles[axis.name]
@@ -662,14 +689,7 @@ class GantryController:
                 logger.info("%s: motor on, brake disengaged", axis.name)
 
     def _engage_brakes(self) -> None:
-        """Re-engage each brake-equipped axis's brake.
-
-        Mirrors _enable_and_release_brakes() for the transition back to
-        safe_mode=True — see set_safe_mode(). Only engages the brake;
-        deliberately leaves the motor on, since safe_mode's own gate (both
-        client-side and, on the pi_agent transport, agent-side) is what
-        actually blocks further motion from here.
-        """
+        """Apply the brakes on Y and Z, and leave the motors on. Link errors are only logged."""
         for axis in self._axes:
             if axis not in (Y_AXIS, Z_AXIS):
                 continue
@@ -684,22 +704,27 @@ class GantryController:
                 logger.info("%s: brake engaged", axis.name)
 
     def disconnect(self) -> None:
-        """Close the connection to the Snap2Motion controller."""
+        """Close the link. This does not stop motion or apply brakes. Call `stop()` first.
+
+        Restores the soft limits if they are off and `safe_mode` is off.
+        """
         if self._is_connected and not self._safe_mode:
             self._restore_soft_limits_now()
         self._close_link()
 
     def _close_link(self) -> None:
-        """Disconnect without touching the soft limits."""
+        """Close the link, and void any manual control."""
         self._permission_losses += 1
         self._connection.disconnect()
         self._is_connected = False
 
     def get_status(self) -> Dict[str, Any]:
-        """Get the current status of the gantry controller.
+        """Return the gantry's state.
 
         Returns:
-            Dictionary with connection status and axis information.
+            A dict with `subsystem`, `is_connected`, `safe_mode`, `halted`, `motors_off` and
+            `soft_limits_overridden`. While connected it also has `positions`, by axis name.
+            A position that cannot be read is replaced by an error message.
         """
         status: Dict[str, Any] = {
             "subsystem": self.subsystem_name,
@@ -721,25 +746,24 @@ class GantryController:
         return status
 
     def get_position(self) -> List[float]:
-        """Get the current position vector.
+        """Read the position of every axis.
 
         Returns:
-            One value per configured axis, in ``self._axes`` order — the
-            same order move_to()'s and set_position()'s vector form use.
+            One value per configured axis, in order. Linear axes are in mm.
+
+        Raises:
+            SnapMotionError: If an axis cannot be read.
         """
         return [self.cmd.get_actual_position(axis) for axis in self._axes]
 
     def stop(self) -> Optional[str]:
-        """End cleanly: decelerate on each axis's ramp, then park the brakes.
+        """Slow to a stop, apply the brakes, and refuse motion until `rearm()`.
 
-        **This changed meaning.** It used to be the zero-decel abort with
-        motors disabled; that is now estop(), where the unified vocabulary
-        says it belongs (see laguna.safety). stop() is the tier below —
-        controlled deceleration into a state safe to disconnect from, with
-        no stall against a brake and no encoder disturbance.
+        The motors stay on. A new `connect()` after disconnecting also allows motion again. Never
+        raises.
 
-        Latches the halt (see halt.py): further motion is refused until
-        rearm(), or a fresh connect() for a new run.
+        Returns:
+            A note if a rangefinder pass was cut short, or None.
         """
         self._halt.trip(HaltLevel.STOP, "stop()")
         note = self._stop_agent_scan("stop()")
@@ -758,12 +782,13 @@ class GantryController:
         return note
 
     def _stop_agent_scan(self, verb: str) -> Optional[str]:
-        """Cancel a topographic scan running on the Pi agent, if there is one.
+        """End a rangefinder pass that is running on the Pi.
 
-        The agent runs the scan's BMT itself, so the controller's own stop
-        commands alone don't tell it to stop reading samples. Returns a note
-        for the event log: the profile acquired so far is kept, but it is
-        partial.
+        Args:
+            verb: The call that wants this, for the log.
+
+        Returns:
+            A note for the operator, or None if no pass was running.
         """
         is_running = getattr(self._connection, "is_scan_running", False)
         if not is_running:
@@ -776,27 +801,9 @@ class GantryController:
         return "topographic scan cut short — the partial profile is kept, but the pass must be re-run"
 
     def _persist_position(self) -> None:
-        """Snapshot every axis's live position to the position checkpoint file.
+        """Save the position to the checkpoint file, if there is one. Never raises.
 
-        Best-effort snapshot to the position checkpoint file, if one is
-        configured (position_checkpoint_file — see position_store.py). Never
-        raises: a persistence failure must not break the caller's actual
-        operation.
-
-        Called at the end of move_to(), set_position(), stop(), and
-        soft_stop() — deliberately including the two stop paths, not just
-        successful moves, so a move cancelled or aborted mid-flight persists
-        wherever the gantry actually ended up, not the destination it was
-        headed for (or nothing at all).
-
-        Note for stop()/soft_stop(): ABT/BST are not blocking — soft_stop()
-        in particular decelerates over its own accel/decel ramp rather than
-        halting instantly, so a read taken immediately after issuing it
-        reflects position at the moment the stop was commanded, not the
-        final rest position a moment later. Deliberately not waited out
-        here: stop() is the emergency path and must return fast, and
-        soft_stop() is documented as non-blocking everywhere else already.
-        Good enough for this store's purpose — see position_store.py.
+        If the gantry is still slowing down, the saved position is a little off.
         """
         if self._position_store is None or not self._is_connected:
             return
@@ -814,28 +821,17 @@ class GantryController:
             logger.warning("Could not write gantry position checkpoint: %s", exc)
 
     def restore_last_position(self) -> bool:
-        """Re-reference every axis from the last position checkpoint.
+        """Tell the controller the position saved before it lost power. Nothing moves.
 
-        Applies whatever _persist_position() (called at the end of
-        move_to(), set_position(), stop(), and soft_stop()) most recently
-        wrote, via set_position() — the same non-motion register
-        recalibration described in its docstring. Useful after a power
-        cycle, which wipes the PLC's ACP registers entirely: this restores
-        the last known position instantly without running home() again.
-
-        Deliberately NOT called automatically by connect() — unlike a fresh
-        physical home, a checkpoint file only proves "this was the position
-        the last time this process wrote it," not "this is where the axis
-        is now." If anything moved an axis by hand while the power was off,
-        or the file is simply stale, applying it silently would be actively
-        wrong — worse than leaving position unreferenced and visibly so.
-        Call this explicitly, only once you've confirmed nothing moved, and
-        check the logged checkpoint age first.
+        Warning:
+            This is only right if nothing has moved since the position was saved. Look at
+            the gantry first. If in doubt, home it. The log shows how old the position is.
 
         Returns:
-            True if a checkpoint was found and applied, False if no
-            position_checkpoint_file is configured, none exists yet, or it
-            has no axes in common with this gantry's configured axes.
+            True if the position was set. False if there is no usable saved position.
+
+        Raises:
+            SnapMotionError: If the controller refuses. In `safe_mode` it always does.
         """
         if self._position_store is None:
             logger.warning(
@@ -878,21 +874,20 @@ class GantryController:
         limits_off_ok: bool = False,
         paused_permit: Optional[int] = None,
     ) -> None:
-        """Refuse motion unless connected, out of safe_mode, not halted, and nothing jogging.
+        """Raise unless motion is allowed right now.
 
-        Checked client-side for every motion path, whatever the transport —
-        RS232Connection/EthernetConnection have no gate of their own, so
-        without this a fenced move_to() reached the wire under safe_mode.
+        Args:
+            description: The action, for error messages.
+            allow_jogging: Accept that an axis is jogging.
+            limits_off_ok: Accept that the soft limits are off.
+            paused_permit: Value of `motion_interruptions` at which someone took manual
+                control of a paused gantry, or None.
 
         Raises:
-            SnapMotionError: If not connected, safe_mode is on, or soft limits
-                are switched off (unless `limits_off_ok`: only the unfenced
-                moves are meant to run that way).
-            MotionHalted: If pause()/stop()/estop() has latched the halt.
-            MotionBusyError: If an axis is still jogging (and `allow_jogging`
-                is False) — the controller would refuse the move anyway
-                (escape 24, "Axis Is Busy"), and a move planned from a
-                position that's still changing is wrong.
+            SnapMotionError: If not connected, in `safe_mode`, the soft limits are off, or a
+                motor was switched off by this program.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If an axis is jogging.
         """
         if not self._is_connected:
             raise SnapMotionError(
@@ -929,17 +924,25 @@ class GantryController:
         limits_off_ok: bool = False,
         paused_permit: Optional[int] = None,
     ) -> MoveHandle:
-        """Run one motion operation: checks and planning now, the traverse in the background.
+        """Check a move, then run it in the background.
 
-        `prepare` runs with the gantry held and must do everything that can
-        refuse the move (validation, live position read, fence check),
-        returning the callable that actually moves. Anything it raises comes
-        straight back out of the calling method, with nothing sent.
+        If the calling thread has already reserved the gantry, the move runs on that thread and
+        is over when this returns. If a move fails, every axis is stopped.
 
-        If the calling thread already holds the arbiter (library code
-        sequencing several moves inside one operation, e.g. acquire_scan()),
-        the whole thing runs inline instead — a background thread would wait
-        forever on the hold its own caller is sitting in.
+        Args:
+            description: The move, in words.
+            prepare: Does everything that can refuse the move, and returns a function that
+                carries it out. It is given the move's guard.
+            limits_off_ok: Allow the move while the soft limits are off.
+            paused_permit: See `_require_motion_allowed()`.
+
+        Returns:
+            A handle for the move.
+
+        Raises:
+            SnapMotionError: If motion is not allowed.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If something else is moving the gantry.
         """
         def _require() -> None:
             self._require_motion_allowed(
@@ -984,7 +987,11 @@ class GantryController:
         )
 
     def _stop_after_failure(self, description: str) -> None:
-        """Best-effort BST on every axis after a motion operation failed mid-flight. Never raises."""
+        """Stop every axis because a move failed. Never raises.
+
+        Args:
+            description: The move, for the log.
+        """
         logger.error("%s failed mid-motion — stopping every axis", description)
         try:
             self.soft_stop()
@@ -1002,7 +1009,23 @@ class GantryController:
         Z: Optional[float],
         Theta: Optional[float],
     ) -> Dict[str, float]:
-        """Turn move_to()/set_position()'s vector-or-keywords forms into {axis name: value}."""
+        """Work out which axes are meant, and check the values.
+
+        Args:
+            verb: The method that was called, for error messages.
+            vector: One value per configured axis, or None to use the others.
+            X: Value for X, or None.
+            Y: Value for Y, or None.
+            Z: Value for Z, or None.
+            Theta: Value for Theta, or None.
+
+        Returns:
+            The values by axis name.
+
+        Raises:
+            ValueError: If none are given, one is not finite, the list has the wrong length,
+                or an axis does not exist.
+        """
         axes_by_name = {axis.name: axis for axis in self._axes}
         if vector is not None:
             if len(vector) != len(self._axes):
@@ -1036,6 +1059,15 @@ class GantryController:
 
     @staticmethod
     def _require_valid_speed(verb: str, speed: Optional[float]) -> None:
+        """Raise unless a speed is None or a positive, finite number.
+
+        Args:
+            verb: The method that was called, for the error message.
+            speed: The speed.
+
+        Raises:
+            ValueError: If it is not valid.
+        """
         if speed is not None and not (isinstance(speed, (int, float)) and math.isfinite(speed) and speed > 0):
             raise ValueError(f"{verb}(): speed must be a positive finite number, got {speed!r}")
 
@@ -1049,55 +1081,35 @@ class GantryController:
         Theta: Optional[float] = None,
         speed: Optional[float] = None,
     ) -> MoveHandle:
-        """Move to an absolute position, in real mm (and degrees/units for Theta). Non-blocking.
+        """Move to a position, checking the whole path against the fences.
 
-        Checks and fence-checks on the calling thread — so a
-        FenceViolation, a safe_mode refusal, or "motion in progress" raises
-        right here with nothing sent — then traverses on a background thread
-        and returns a MoveHandle at once. The REPL stays free, so pause()
-        can be called immediately. Call ``.wait()`` on the handle when the
-        next step depends on the move having finished.
+        Give either a list or single axes. Axes that are left out stay where they are. X and Y
+        move together in a straight line, Z roughly alongside them, and Theta afterwards.
 
-          - ``move_to([x, y, z, theta])`` — one value per configured axis,
-            in the same order as ``self._axes`` (X, Y, Z, Theta by
-            default).
-          - ``move_to(X=100)`` / ``move_to(X=100, Z=5)`` — move only the
-            given axes. Any configured Cartesian axis *not* given is
-            backfilled with its real current position (a live
-            get_actual_position() read) before the fence check runs, so
-            the checked path reflects where the gantry actually is, not
-            an assumed one.
-
-        X/Y/Z run through the coordinated gcode path
-        (GCodeExecutor.plan/execute). Theta is outside the Cartesian
-        gcode/fence model (fences.py only checks X/Y/Z — see
-        ericbarefoot/laguna#62) and is moved as a separate single-axis
-        command. A pure Theta-only call skips the gcode path entirely.
-
-        To move one axis without the fence check — deliberately, e.g. to
-        find where a fence should go — use move_to_unfenced().
+        Example:
+            >>> lab.gantry.move_to(X=500.0, Y=200.0, speed=50.0).wait()
+            >>> lab.gantry.move_to([500.0, 200.0, 50.0, 0.0])
 
         Args:
-            vector: Full-length position vector, or None to use keywords.
-            X: Absolute X target in real mm.
-            Y: Absolute Y target in real mm.
-            Z: Absolute Z target in real mm.
-            Theta: Absolute Theta target in whatever unit that axis's
-                raw-to-real conversion yields.
-            speed: Optional feed rate (mm/s) applied to the move(s).
+            vector: Target of every configured axis, in order. X, Y, Z and Theta are then
+                ignored.
+            X: Target for X, in mm.
+            Y: Target for Y, in mm.
+            Z: Target for Z, in mm.
+            Theta: Target for Theta, in the controller's units.
+            speed: Speed, in mm/s. None keeps the speed that is set on the controller.
 
         Returns:
-            A MoveHandle for the move in progress.
+            A handle for the move, which is now running.
 
         Raises:
-            ValueError: If vector's length doesn't match the configured
-                axes, an axis keyword names an axis not configured on this
-                gantry, neither vector nor any keyword was given, or a
-                target/speed isn't a finite number (speed must be > 0).
-            FenceViolation: If the X/Y/Z path would enter an exclusion zone.
-            SnapMotionError: If not connected, or safe_mode is on.
-            MotionHalted: If the gantry is paused/stopped/estopped.
-            MotionBusyError: If another motion operation is in progress.
+            FenceViolation: If the path enters a fence.
+            ValueError: If a value is not finite, an axis does not exist, no target is given,
+                or the speed is not positive.
+            SnapMotionError: If not connected, in `safe_mode`, the soft limits are off, or a
+                motor is off.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If something else is moving the gantry.
         """
         target_by_name = self._resolve_targets("move_to", vector, X, Y, Z, Theta)
         self._require_valid_speed("move_to", speed)
@@ -1109,7 +1121,19 @@ class GantryController:
     def _plan_move_to(
         self, target_by_name: Dict[str, float], speed: Optional[float], guard: MotionGuard
     ) -> Callable[[], None]:
-        """Fence-check move_to()'s path from the live position; return the traverse."""
+        """Read the position, check the path, and prepare the move.
+
+        Args:
+            target_by_name: Targets by axis name.
+            speed: Speed, in mm/s, or None.
+            guard: The move's permission to continue.
+
+        Returns:
+            A function that carries out the move.
+
+        Raises:
+            FenceViolation: If the path enters a fence.
+        """
         target_by_name = dict(target_by_name)
         theta_value = target_by_name.pop("Theta", None)
 
@@ -1142,6 +1166,7 @@ class GantryController:
             trajectory = self.gcode.plan("G90\nG1 " + " ".join(gcode_words))
 
         def _execute() -> None:
+            """Move the linear axes, then Theta."""
             if trajectory is not None:
                 self.gcode.execute(trajectory, guard=guard)
             if theta_value is not None:
@@ -1150,6 +1175,14 @@ class GantryController:
         return _execute
 
     def _axis_by_name(self, name: str) -> Axis:
+        """Return the configured axis with this name.
+
+        Args:
+            name: Axis name.
+
+        Raises:
+            ValueError: If there is none.
+        """
         for axis in self._axes:
             if axis.name == name:
                 return axis
@@ -1161,7 +1194,18 @@ class GantryController:
     def _move_single_axis(
         self, axis: Axis, position: float, speed: Optional[float], guard: MotionGuard
     ) -> None:
-        """One axis to `position`, under `guard`, waiting for it to finish. No fence check."""
+        """Move one axis and wait for it. Does nothing if it is already there.
+
+        Args:
+            axis: The axis.
+            position: Target, in mm.
+            speed: Speed, in mm/s, or None to keep the present one.
+            guard: The move's permission to continue.
+
+        Raises:
+            TimeoutError: If the move takes too long. It is then aborted.
+            MotionHalted: If the gantry is halted.
+        """
         current = self.cmd.get_actual_position(axis)
         # Skip a move to where the axis already is (within rounding of the
         # raw-unit round trip), same as GCodeExecutor._execute_linear does.
@@ -1180,27 +1224,28 @@ class GantryController:
     def move_to_unfenced(
         self, axis: "Axis | AxisHandle | str", position: float, speed: Optional[float] = None
     ) -> MoveHandle:
-        """Move ONE axis to an absolute position WITHOUT checking fences. Non-blocking.
+        """Move one axis to a position without checking the fences.
 
-        For locating where fences belong, or recovering an axis that a
-        fence (or a stale one) won't let move_to() touch. Everything else
-        still applies: safe_mode, the halt latch, the motion arbiter, and the
-        controller's own soft limits (NLT/PLT). Logged at WARNING so the
-        record shows motion ran unfenced.
+        For finding out where fences should be, or for getting out of one. Each use is logged as
+        a warning. Works even while the soft limits are off.
+
+        Warning:
+            Nothing checks what is in the way. Watch the gantry.
 
         Args:
-            axis: Axis name ("X"), Axis, or AxisHandle.
-            position: Absolute target, real mm (Theta: its own unit).
-            speed: Optional speed for this axis, mm/s.
+            axis: Name, `Axis` or `AxisHandle`.
+            position: Target, in mm.
+            speed: Speed, in mm/s. None keeps the speed that is set on the controller.
 
         Returns:
-            A MoveHandle; ``.wait()`` to block until it finishes.
+            A handle for the move, which is now running.
 
         Raises:
-            ValueError: Unknown axis, or a non-finite position/speed.
-            SnapMotionError: If not connected, or safe_mode is on.
+            ValueError: If the position is not finite, the speed is not positive, or the axis
+                does not exist.
+            SnapMotionError: If not connected, in `safe_mode`, or a motor is off.
             MotionHalted: If the gantry is halted.
-            MotionBusyError: If another motion operation is in progress.
+            MotionBusyError: If something else is moving the gantry.
         """
         target = self._resolve_axis_handle(axis)._axis
         if not math.isfinite(position):
@@ -1226,36 +1271,31 @@ class GantryController:
         speed: Optional[float] = None,
         paused_permit: Optional[int] = None,
     ) -> MoveHandle:
-        """Move ONE axis by `delta` from where it is, WITHOUT checking fences. Non-blocking.
+        """Move one axis by a distance, within the soft limits but without checking fences.
 
-        Same checks and limits as move_to_unfenced(). Use this rather than
-        reading the position and adding to it: here the read happens with the
-        gantry held, so another move cannot shift the axis in between and turn
-        a small step into a long traverse. The target is also checked against
-        the controller's soft limits first, so bumping into one is an ordinary
-        refusal rather than a move that failed.
+        This is what the joystick uses.
+
+        Warning:
+            Nothing checks what is in the way. Watch the gantry.
 
         Args:
-            axis: Axis name ("X"), Axis, or AxisHandle.
-            delta: Signed distance, real mm (Theta: its own unit).
-            speed: Optional speed for this axis, mm/s.
-            paused_permit: Lets this step run although the gantry is paused:
-                the ``motion_interruptions`` value read when a person took
-                manual control. Any halt since then, a second pause included,
-                voids it, and a stop or estop is never overridden. The latch
-                stays tripped, so every other motion is still refused.
+            axis: Name, `Axis` or `AxisHandle`.
+            delta: Signed distance, in mm.
+            speed: Speed, in mm/s. None keeps the speed that is set on the controller.
+            paused_permit: Value of `motion_interruptions` at which someone took manual
+                control of a paused gantry. Allows the step despite the pause, unless there
+                was another interruption since. A stop or estop is never overridden.
 
         Returns:
-            A MoveHandle; ``.wait()`` to block until it finishes.
+            A handle for the move, which is now running.
 
         Raises:
-            ValueError: Unknown axis, or a non-finite delta/speed.
-            SoftLimitExceeded: The step would end past a soft limit, or the
-                axis is already outside one, whichever way it heads. Nothing
-                moved.
-            SnapMotionError: If not connected, or safe_mode is on.
+            SoftLimitExceeded: If the axis is outside its soft limits, or would be.
+            ValueError: If the distance is not finite, the speed is not positive, or the axis
+                does not exist.
+            SnapMotionError: If not connected, in `safe_mode`, or a motor is off.
             MotionHalted: If the gantry is halted.
-            MotionBusyError: If another motion operation is in progress.
+            MotionBusyError: If something else is moving the gantry.
         """
         axis_obj = self._resolve_axis_handle(axis)._axis
         if not math.isfinite(delta):
@@ -1281,10 +1321,17 @@ class GantryController:
         )
 
     def _require_within_soft_limits(self, axis: Axis, start: float, target: float) -> None:
-        """Refuse to end past NLT/PLT, or to move at all from outside them.
+        """Raise unless a step begins and ends within the axis's soft limits.
 
-        An axis outside its limits got there with the limits off, and has to
-        come back the same way: deliberately, not with a step like any other.
+        Theta has none and always passes.
+
+        Args:
+            axis: The axis.
+            start: Present position, in mm.
+            target: Position after the step, in mm.
+
+        Raises:
+            SoftLimitExceeded: If either is outside.
         """
         if not self.cmd._is_linear(axis):
             return  # Theta has no limits, and reading them times out
@@ -1302,27 +1349,25 @@ class GantryController:
             )
 
     def jog_unfenced(self, axis: "Axis | AxisHandle | str", speed: float) -> None:
-        """Start ONE axis jogging at `speed` mm/s WITHOUT any fence check; 0 stops it.
+        """Move one axis at a constant speed until told to stop.
 
-        Open-ended motion: it runs until jog_unfenced(axis, 0), pause(),
-        stop()/estop(), or a hardware limit switch. Nothing fence-checks it,
-        and per the vendor manual (AsciiHelp, "Jog") **jogging is not
-        protected by the controller's soft limits (NLT/PLT)** either — so
-        keep jogs slow and short. safe_mode and the halt latch still apply
-        to starting a jog (never to stopping one), and it refuses while
-        another motion operation holds the gantry. While any axis is
-        jogging, every other motion call is refused. Logged at WARNING.
+        Stop it with `jog_unfenced(axis, 0)`, which waits until the axis is still, or with
+        `pause()`, `stop()` or `estop()`. Other moves are refused meanwhile.
 
-        Stopping sends BST and waits for the axis to decelerate, not
-        ``JOG 0``: the controller treats a zero-speed jog as a move still in
-        progress, so the axis stayed "busy" and the next move failed with
-        escape 24 ("Axis Is Busy").
+        Warning:
+            Neither fences nor soft limits apply. If this program or the link dies, the axis
+            keeps going until a limit switch. Jog slowly, and watch the gantry.
+
+        Args:
+            axis: Name, `Axis` or `AxisHandle`.
+            speed: Signed speed, in mm/s. 0 stops the axis, and is always allowed.
 
         Raises:
-            ValueError: Unknown axis, or a non-finite speed.
-            SnapMotionError: If starting a jog while not connected or in safe_mode.
-            MotionHalted: If starting a jog while the gantry is halted.
-            MotionBusyError: If another motion operation is in progress.
+            ValueError: If the speed is not finite or the axis does not exist.
+            SnapMotionError: If not connected, in `safe_mode`, or a motor is off.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If something else is moving the gantry.
+            TimeoutError: If the axis does not come to rest after a stop.
         """
         target = self._resolve_axis_handle(axis)._axis
         if not math.isfinite(speed):
@@ -1346,25 +1391,27 @@ class GantryController:
                 self.cmd._jog(target, speed)
 
     def plan_scan_move(self, axis: "Axis | AxisHandle | str", end_mm: float) -> MotionGuard:
-        """Fence-check a single-axis scan pass from the live position, without moving.
+        """Check a scan pass without starting it.
 
-        For scan paths that start the traverse themselves (the Pi agent's
-        scan_start) — the caller issues the start under the returned guard's
-        ``issuing()`` and checks it while waiting. The caller must already
-        hold the motion arbiter for the whole pass.
+        For scans that start the move themselves. Send the command that starts the move inside
+        the guard's `issuing()`, and call its `check()` while waiting.
 
         Args:
-            axis: Axis name ("X"), its BLC token ("A1"), Axis, or AxisHandle.
-            end_mm: Absolute end position of the pass, real mm.
+            axis: Name, `Axis`, `AxisHandle` or the controller's name, such as `"A1"`.
+            end_mm: End position, in mm.
 
         Returns:
-            The MotionGuard for this pass.
+            The pass's permission to continue.
 
         Raises:
-            RuntimeError: If the calling thread doesn't hold the arbiter.
-            FenceViolation: If the straight pass would enter an exclusion zone.
-            SnapMotionError: If not connected, or safe_mode is on.
+            RuntimeError: If the calling thread has not reserved the gantry with
+                `arbiter.hold()`.
+            FenceViolation: If the path enters a fence.
+            ValueError: If the position is not finite or the axis does not exist.
+            SnapMotionError: If not connected, in `safe_mode`, the soft limits are off, or a
+                motor is off.
             MotionHalted: If the gantry is halted.
+            MotionBusyError: If an axis is jogging.
         """
         target = self._resolve_scan_axis(axis)
         if not math.isfinite(end_mm):
@@ -1387,16 +1434,29 @@ class GantryController:
     def begin_scan_move(
         self, axis: "Axis | AxisHandle | str", end_mm: float, feed_rate_mm_s: float
     ) -> MotionGuard:
-        """Fence-check, then start (non-blocking) a constant-speed single-axis scan pass.
+        """Check a scan pass and start it, without waiting for it to finish.
 
-        For scan paths that must trigger acquisition while the axis is
-        mid-move (the Gocator). Same contract as plan_scan_move(): hold the
-        arbiter for the whole pass, and poll with the returned guard's
-        ``check()`` so a pause/stop/estop ends the wait.
+        For scans that have to do something while the axis is moving. The caller must wait for
+        the end, and call the guard's `check()` meanwhile.
+
+        Args:
+            axis: Name, `Axis`, `AxisHandle` or the controller's name, such as `"A1"`.
+            end_mm: End position, in mm.
+            feed_rate_mm_s: Speed, in mm/s. It stays set on the axis.
+
+        Returns:
+            The pass's permission to continue.
 
         Raises:
-            ValueError: If feed_rate_mm_s isn't a positive finite number.
-            Everything plan_scan_move() raises.
+            RuntimeError: If the calling thread has not reserved the gantry with
+                `arbiter.hold()`.
+            FenceViolation: If the path enters a fence.
+            ValueError: If the position is not finite, the speed is not positive, or the axis
+                does not exist.
+            SnapMotionError: If not connected, in `safe_mode`, the soft limits are off, or a
+                motor is off.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If an axis is jogging.
         """
         self._require_valid_speed("begin_scan_move", feed_rate_mm_s)
         guard = self.plan_scan_move(axis, end_mm)
@@ -1407,6 +1467,14 @@ class GantryController:
         return guard
 
     def _resolve_scan_axis(self, axis: "Axis | AxisHandle | str") -> Axis:
+        """Return the axis given in any form, including the controller's, such as `"A1"`.
+
+        Args:
+            axis: Name, `Axis`, `AxisHandle` or the controller's name.
+
+        Raises:
+            ValueError: If there is no such axis.
+        """
         if isinstance(axis, str) and axis[:1] == "A" and axis[1:].isdigit():
             index = int(axis[1:])
             for configured in self._axes:
@@ -1424,36 +1492,28 @@ class GantryController:
         Z: Optional[float] = None,
         Theta: Optional[float] = None,
     ) -> bool:
-        """Redefine the controller's notion of current position for the given axes.
+        """Tell the controller where the gantry is. Nothing moves.
 
-        Mirrors laguna.weir.SaflWeirController.set_elevation() — this
-        recalibrates each given axis's position register (ACP) to the given
-        real-mm value without commanding any motion. Use it to re-reference
-        the gantry after it has been repositioned by other means (e.g.
-        manually), as an alternative to running home() again. To actually
-        move, use move_to().
+        For use when the true position is known, such as after measuring it. To move, use
+        `move_to()`.
 
-        Both forms mirror move_to()'s shape — a full vector (one value per
-        configured axis, in self._axes order) or per-axis keywords — except
-        that unlike move_to(), any axis *not* given is left completely
-        untouched: there is no backfill, since there is no fence-checked
-        path to compute one for.
+        Warning:
+            Fences and soft limits rely on this. A wrong value makes both useless.
 
         Args:
-            vector: Full-length position vector, or None to use keywords.
-            X: New X position in real mm.
-            Y: New Y position in real mm.
-            Z: New Z position in real mm.
-            Theta: New Theta position in whatever unit that axis's
-                raw-to-real conversion yields.
+            vector: Position of every configured axis, in order. X, Y, Z and Theta are then
+                ignored.
+            X: Position of X, in mm.
+            Y: Position of Y, in mm.
+            Z: Position of Z, in mm.
+            Theta: Position of Theta, in the controller's units.
 
         Returns:
-            True if every given axis's position register was set.
+            True.
 
         Raises:
-            ValueError: If vector's length doesn't match the configured
-                axes, an axis keyword names an axis not configured on this
-                gantry, or neither vector nor any keyword was given.
+            ValueError: If a value is not finite, an axis does not exist, or none is given.
+            SnapMotionError: If the controller refuses. In `safe_mode` it always does.
         """
         axes_by_name = {axis.name: axis for axis in self._axes}
         target_by_name = self._resolve_targets("set_position", vector, X, Y, Z, Theta)
@@ -1463,16 +1523,10 @@ class GantryController:
         return True
 
     def soft_stop(self) -> None:
-        """Decelerate every configured axis to a stop.
+        """Start slowing every axis to a stop. Motion stays allowed afterwards. Never raises.
 
-        Leaves brakes and motors alone. The gentle counterpart to stop():
-        each axis decelerates using its own accel/decel ramp (BST) rather
-        than a zero-decel abort, and nothing is disabled — so the gantry is
-        immediately ready for another move_to() with no re-enable cycle. Use
-        this to cancel an ordinary move; use stop() for an emergency.
-
-        Never raises: one axis failing to stop is logged and does not
-        prevent the rest from getting their stop command.
+        Brakes and motors are left alone. To keep the gantry from moving again, use `pause()` or
+        `stop()`, which also cancel the remaining steps of a move.
         """
         for axis in self._axes:
             try:
@@ -1487,44 +1541,20 @@ class GantryController:
         self._sync_position_after_direct_motion("soft_stop()")
 
     def resync_position(self, source: str) -> None:
-        """Re-read every axis into the planning cache and the position checkpoint.
+        """Read the position again after something moved the gantry directly. Never raises.
 
-        Call after moving an axis directly — through an AxisHandle, self.cmd, or
-        anything else that bypasses move_to()'s gcode path — once that motion
-        has finished. move_to() also resyncs on its own before planning, so
-        this mainly keeps the on-disk checkpoint honest. Never raises.
+        Also saves it to the checkpoint file, if there is one.
 
         Args:
-            source: Caller name, for the log message if the resync fails.
+            source: What moved it, for the log.
         """
         self._sync_position_after_direct_motion(source)
 
     def _sync_position_after_direct_motion(self, source: str) -> None:
-        """Resync gcode's cached position and the on-disk checkpoint after direct motion.
-
-        home()/home_axis()/locate_limit_switch()/soft_stop()/estop()/
-        set_position() all move hardware (or redefine position registers)
-        directly through HomingProcedure/MMCCommands rather than through
-        GCodeExecutor.plan()/execute(), which normally keeps two things in
-        sync on its own: gcode's in-memory `_current_pos`/`_current_theta`
-        cache, and (via _persist_position(), also called here) the
-        on-disk position checkpoint file used by restore_last_position()
-        after a power cycle. Skipping either leaves it believing wherever
-        it was before this call:
-          - A stale gcode cache makes the next move_to() plan a leg
-            against the wrong starting position. A wrong-enough leg
-            distance from that mismatch can scale ACL/DCL down to 0 raw
-            units (ASCII escape 16/17, "0 Or Negative") — see
-            GCodeExecutor._sync_position_from_hardware's docstring for
-            the full mechanism.
-          - A stale checkpoint file means restore_last_position() would
-            recalibrate to the wrong place after a power cycle.
-        Never raises: called from a `finally`/cleanup path, so a resync
-        failure is logged, not propagated. _persist_position() itself
-        never raises either — see its own docstring.
+        """Read the position for the next fence check, and save it. Never raises.
 
         Args:
-            source: Caller name, for the log message if the resync fails.
+            source: What moved the gantry, for the log.
         """
         try:
             self.gcode.sync_position_from_hardware()
@@ -1537,12 +1567,13 @@ class GantryController:
     # ------------------------------------------------------------------
 
     def pause(self) -> Optional[str]:
-        """Decelerate on each axis's own ramp, leaving brakes and motors alone.
+        """Slow to a stop, and refuse motion until `resume()`.
 
-        Latches a pause (see halt.py): the move in flight is cancelled — its
-        next leg is never issued — and new motion is refused until resume().
-        Brakes and motors are untouched, so resuming needs no re-enable
-        cycle, which is what makes a pause cheap enough to use liberally.
+        A running move is cancelled, and `resume()` does not continue it. Motors and brakes are
+        left as they are. Never raises.
+
+        Returns:
+            A note if a rangefinder pass was cut short, or None.
         """
         self._halt.trip(HaltLevel.PAUSE, "pause()")
         note = self._stop_agent_scan("pause()")
@@ -1550,15 +1581,12 @@ class GantryController:
         return note
 
     def resume(self) -> Optional[str]:
-        """Undo pause(): allow motion again. Never undoes a stop() or estop().
+        """Allow motion again after `pause()`. Nothing moves.
 
-        Motion is re-commanded by the caller, not resumed implicitly: the
-        gantry has no notion of an interrupted move to pick back up.
+        Soft limits that are off are restored first. If that fails, the gantry stays paused.
 
-        Soft limits switched off before the pause are put back first; if that
-        cannot be confirmed the gantry stays paused. That includes a pendant
-        step under way during the pause: writing limits while an axis moves
-        can make the controller stop answering.
+        Returns:
+            None if motion is allowed, or a note saying why it is not.
         """
         if self._halt.level is HaltLevel.PAUSE and self._limit_override.active:
             try:
@@ -1577,15 +1605,13 @@ class GantryController:
         return None
 
     def estop(self) -> Optional[str]:
-        """Zero-decel abort, brakes engaged, motors disabled. Never raises.
+        """Abort all motion at once, apply the brakes and switch the motors off.
 
-        This is what stop() used to do. Latches an estop: all motion is
-        refused until rearm(), which leaves safe_mode on — re-enabling
-        motion is a separate, explicit set_safe_mode(False).
+        Axes stop without slowing down first. Motion is refused until `rearm()`. Never raises.
 
-        Deliberately does not re-read positions afterwards: estop must
-        finish fast so FlumeLab can move on to the pump and valves.
-        FlumeLab.estop() resyncs (resync_position()) once everything is safe.
+        Returns:
+            A note if a rangefinder pass was cut short, or None. Other problems are only
+            logged.
         """
         self._halt.trip(HaltLevel.ESTOP, "estop()")
         note = self._stop_agent_scan("estop()")
@@ -1599,16 +1625,14 @@ class GantryController:
         return note
 
     def rearm(self) -> bool:
-        """Clear a stop() or estop() latch, leaving the gantry in safe_mode.
+        """Clear any halt, and turn `safe_mode` on. Nothing moves.
 
-        Re-arming never re-enables motion by itself: whoever re-arms has
-        checked the cause is cleared, which is not the same as checking
-        it's safe to move. Motion needs a separate set_safe_mode(False),
-        which turns the motors back on and releases the brakes.
+        Call `set_safe_mode(False)` afterwards to allow motion. That also switches the motors back
+        on and releases the brakes.
 
         Returns:
-            True if the latch is clear and safe_mode is on. False also if a
-            new halt fired while re-arming; that halt stays latched.
+            True if the halt is cleared and `safe_mode` is on. False if that failed, or if the
+            gantry was halted again meanwhile.
         """
         self._halt.clear(up_to=HaltLevel.ESTOP)
         ok = self._safe_mode or bool(self.set_safe_mode(True))
@@ -1616,67 +1640,42 @@ class GantryController:
 
     @property
     def halted(self) -> Optional[str]:
-        """The latched halt tier ("pause", "stop", "estop"), or None if motion is allowed."""
+        """`"pause"`, `"stop"` or `"estop"` while halted, otherwise None."""
         return self._halt.level.name.lower() if self._halt.level else None
 
     @property
     def motion_interruptions(self) -> int:
-        """Goes up each time a halt fires, safe_mode closes, or the link is closed.
+        """How many times something has interrupted motion. It never goes down.
 
-        For anything holding a standing permission to move, such as the
-        pendant: checking `halted` and safe_mode misses an interruption that
-        came and went between two checks. If this number has changed, the
-        permission is void, whatever the current state says.
+        Counts every halt, `safe_mode` being turned on, and the link being closed. Two equal
+        readings mean that nothing happened in between.
         """
         return self._halt.generation + self._permission_losses
 
     @property
     def permission_losses(self) -> int:
-        """The part of ``motion_interruptions`` that is not a halt: safe_mode or the link closing."""
+        """The part of `motion_interruptions` that was not a halt."""
         return self._permission_losses
 
     def set_safe_mode(self, enabled: bool) -> bool:
-        """Enable or disable safe_mode.
+        """Forbid or allow motion. Nothing moves.
 
-        Reconnects the transport if needed so the change actually takes
-        effect, and syncs Y/Z's brakes to match.
+        Turning it off switches the motors on, releases the brakes on Y and Z, and sends the soft
+        limits. Turning it on stops all axes and applies the brakes first. Over the Pi, either one
+        reconnects, which takes a moment.
 
-        Setting ``self.connection.safe_mode`` directly is not enough for the
-        pi_agent transport: gantry_agent.py enforces its own independent
-        safe-mode gate (deliberate defense-in-depth — see pi_bridge.py's
-        module docstring), fixed at process launch via the --allow-motion
-        flag baked into the SSH command in PiGantryConnection.connect(). An
-        already-running agent keeps enforcing whatever it was launched with,
-        no matter what the client-side attribute says. This method updates
-        the flag and, if a PiGantryConnection is currently connected,
-        disconnects and reconnects so the agent relaunches to match.
+        Warning:
+            Turn it off only when you can see the gantry and its path is clear. It stays off
+            until you turn it back on.
 
-        Brakes follow the same transition, for the same reason as
-        connect()'s automatic release (see _enable_and_release_brakes()):
-        turning safe_mode off means motion is now possible, so Y/Z release
-        (motor on first, brake released second — never leave an axis with
-        neither holding it); turning it back on re-engages them, since
-        safe_mode's own gate is about to stop motor torque being
-        re-commanded.
-
-        Turning safe_mode *off* requires an explicit connect() first and
-        raises otherwise, changing nothing. Without a live connection there is
-        no agent to relaunch and no brakes to release, so "off" would only
-        flip flags while whatever agent might exist keeps its old gate — the
-        flag would say motion is allowed when it isn't (or, worse, lie about
-        which state the hardware is in). Turning safe_mode *on* while
-        disconnected is always allowed: it can only make things safer, and
-        connect() applies the release side itself using whatever safe_mode is
-        set to by then.
+        Args:
+            enabled: True to forbid motion, False to allow it.
 
         Returns:
-            True if the change took effect (including a successful
-            reconnect, if one was needed); False if a required reconnect
-            failed — check logs and call connect() again once resolved.
+            True on success. False if reconnecting failed.
 
         Raises:
-            SnapMotionError: If ``enabled`` is False and connect() has not
-                been called (or the gantry was disconnected).
+            SnapMotionError: If turning it off while not connected.
         """
         if not enabled and not self._is_connected:
             raise SnapMotionError(
@@ -1720,12 +1719,14 @@ class GantryController:
         return True
 
     def _run_homing(self, description: str, body: Callable[[], Any]) -> MoveHandle:
-        """Run a HomingProcedure operation as a non-blocking, halt-aware motion.
+        """Run a homing routine in the background, and read the position afterwards.
 
-        Homing is never fence-checked — until it finishes there is no
-        reference frame for fences to mean anything in. safe_mode, the halt
-        latch and the arbiter still apply, and the planning position and
-        checkpoint are resynced afterwards however it ends.
+        Args:
+            description: The routine, in words.
+            body: Carries it out.
+
+        Returns:
+            A handle for the routine.
         """
         def _prepare(guard: MotionGuard) -> Callable[[], Any]:
             def _execute() -> Any:
@@ -1740,12 +1741,24 @@ class GantryController:
         return self._run_motion(description, _prepare)
 
     def home(self) -> MoveHandle:
-        """Run the homing routine on all configured axes. Non-blocking.
+        """Home every axis in the configured order, by default Z, then X, then Y.
+
+        Each axis drives to its home switch, which becomes its 0, and comes to rest a little way
+        off. Theta is not homed.
+
+        Warning:
+            Fences do not apply. Make sure that the whole path is clear, and watch the
+            gantry.
 
         Returns:
-            A MoveHandle; ``.wait()`` raises HomingFailed (naming the axis
-            and cause) if any axis failed — every axis has been stopped by
-            then. ``result`` is True on success.
+            A handle for the move, which is now running. Its `wait()` raises `HomingFailed` if
+            an axis could not be homed.
+
+        Raises:
+            SnapMotionError: If not connected, in `safe_mode`, the soft limits are off, or a
+                motor is off.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If something else is moving the gantry.
         """
         def _home_all() -> bool:
             result = self.homing.home_all()
@@ -1759,14 +1772,24 @@ class GantryController:
         return self._run_homing("home()", _home_all)
 
     def home_axis(self, axis: "Axis | AxisHandle | str") -> MoveHandle:
-        """Home a single axis. Non-blocking.
+        """Home one axis. See `home()`.
 
-        Prefer this over calling self.homing.home_axis() directly — that
-        bypasses safe_mode, the halt latch, the arbiter, and the position
-        resync afterwards. See engage_brake() above for accepted `axis` forms.
+        Warning:
+            Fences do not apply. Raise Z first if an instrument could hit something.
+
+        Args:
+            axis: Name, `Axis` or `AxisHandle`.
 
         Returns:
-            A MoveHandle; its ``result`` is the standoff position after homing.
+            A handle for the move, which is now running. Its `result` is the axis's final
+            position, in mm.
+
+        Raises:
+            ValueError: If the axis does not exist.
+            SnapMotionError: If not connected, in `safe_mode`, the soft limits are off, or a
+                motor is off.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If something else is moving the gantry.
         """
         target = self._resolve_axis_handle(axis)._axis
         return self._run_homing(
@@ -1774,18 +1797,28 @@ class GantryController:
         )
 
     def locate_limit_switch(self, axis: "Axis | AxisHandle | str") -> MoveHandle:
-        """Jog toward and record the given axis's limit switch position. Non-blocking.
+        """Drive an axis to its far limit switch, to measure its travel.
 
-        Unlike home(), this does not redefine the origin — it reports the
-        limit switch's position in the current (already-homed) coordinate
-        frame, then backs off to standoff_distance so the axis isn't left
-        resting against the hard stop. See
-        HomingProcedure.locate_limit_switch for the direction/polarity
-        assumptions this reuses from the axis's homing config. See
-        engage_brake() above for accepted `axis` forms.
+        Home the axis first. The zero is not changed.
+
+        Warning:
+            Fences do not apply, and the switch's place and polarity are assumed. See
+            `HomingProcedure.locate_limit_switch()`. Watch the axis, with a hand on the
+            emergency stop.
+
+        Args:
+            axis: Name, `Axis` or `AxisHandle`.
 
         Returns:
-            A MoveHandle; its ``result`` is the limit switch's position.
+            A handle for the move, which is now running. Its `result` is the switch's position,
+            in mm.
+
+        Raises:
+            ValueError: If the axis does not exist.
+            SnapMotionError: If not connected, in `safe_mode`, the soft limits are off, or a
+                motor is off.
+            MotionHalted: If the gantry is halted.
+            MotionBusyError: If something else is moving the gantry.
         """
         target = self._resolve_axis_handle(axis)._axis
         return self._run_homing(
@@ -1794,48 +1827,45 @@ class GantryController:
         )
 
     def enable(self) -> None:
-        """Turn motor drive on for all configured axes (MTR only).
+        """Switch every motor on. Brakes are left as they are.
 
-        Does NOT send ENA. Addressing ENA on a responder-node axis (Z,
-        Theta) crashes this controller — see MMCCommands._ENA_BANNED. The
-        controller's own DSM program enables the axes at power-up, so the
-        drive-enable half of this was never load-bearing here.
+        `set_safe_mode(False)` does this too, and releases the brakes.
+
+        Raises:
+            SnapMotionError: If the controller refuses. In `safe_mode` it always does.
         """
         for axis in self._axes:
             self.cmd.set_motor(axis, True)
             self._motors_off.discard(axis.name)
 
     def disable(self) -> None:
-        """Turn motor drive off for all configured axes.
+        """Switch every motor off, so that the gantry can be moved by hand.
 
-        Allows manual repositioning (MTR only). Does NOT send ENA — see
-        enable(). Motion is refused until enable() or set_safe_mode(False)
-        turns them back on.
+        Motion is refused until the motors are on again. The controller does not notice if the
+        gantry is moved by hand, so home it afterwards.
+
+        Warning:
+            A motor that is off holds nothing. Apply the brake on Z first, or it can drop.
+
+        Raises:
+            SnapMotionError: If the controller refuses. In `safe_mode` it always does.
         """
         for axis in self._axes:
             self._motors_off.add(axis.name)
             self.cmd.set_motor(axis, False)
 
     def wait_for_move(self, timeout: Optional[float] = None, predicted_s: float = 0.0) -> None:
-        """Block until the coordinated group's current move completes, or timeout elapses.
+        """Wait for the X/Y group to finish moving.
 
-        Only tracks the coordinated (X/Y) group — a Theta-only move issued
-        via move_to(Theta=...) isn't covered by this; poll
-        self.cmd.move_is_finished(THETA_AXIS) directly for that.
+        For moves that were started through `cmd`. Otherwise, use the `wait()` of the `MoveHandle`.
 
-        polls
-        sparsely via commands.poll_until_move_finished. This is the public
-        "wait for the move I just started" entry point, so it is exactly
-        the loop most likely to be querying C<n> MIF while a group move is
-        interpolating — the pattern confirmed on hardware to make this
-        controller stop answering the wire; see commands.py's module note.
-        Pass `predicted_s` (distance / speed) when known so most of the
-        wait costs no wire traffic at all. `timeout` defaults to
-        poll_until_move_finished's own predicted-duration-scaled timeout
-        when omitted — see that function's docstring.
+        Args:
+            timeout: Seconds to wait. None derives it from `predicted_s`, and is at least 10 s.
+            predicted_s: How long the move should take, in seconds. Give it if you can, because
+                the controller is then asked less often.
 
         Raises:
-            TimeoutError: If the move hasn't finished within `timeout`.
+            TimeoutError: If the group is still moving. It is not stopped.
         """
         if not poll_until_move_finished(
             self.cmd.group_move_is_finished, predicted_s=predicted_s, timeout_s=timeout
@@ -1850,14 +1880,16 @@ class GantryController:
         predicted_s: float = 0.0,
         check_halt: Optional[Callable[[], None]] = None,
     ) -> None:
-        """Block until a single axis's move-finished flag is set, aborting on timeout.
+        """Wait for one axis, and abort it if it takes too long.
 
-        used by the
-        Theta branch of move_to() now that it issues a non-blocking
-        begin_move_to instead of a blocking move_to() (banned — see
-        commands.py). Polls sparsely via commands.poll_until_move_finished
-        — see that function's module note. `timeout` default matches
-        wait_for_move's.
+        Args:
+            axis: The axis.
+            timeout: Seconds to wait. None derives it from `predicted_s`.
+            predicted_s: How long the move should take, in seconds.
+            check_halt: Called while waiting. Raises if the gantry is halted.
+
+        Raises:
+            TimeoutError: If it took too long.
         """
         if not poll_until_move_finished(
             lambda: self.cmd.move_is_finished(axis), predicted_s=predicted_s, timeout_s=timeout,
@@ -1869,6 +1901,20 @@ class GantryController:
 
 
 def _build_transport(config: Dict[str, Any]) -> SnapConnection:
+    """Create the link that `gantry.transport` names.
+
+    Args:
+        config: The `gantry` section. `transport` is `"pi_agent"` (the default),
+            `"ethernet"`, `"rs232"`, `"simulated"` or `"socket_bridge"`, which is no longer
+            in use.
+
+    Returns:
+        The link, not yet connected.
+
+    Raises:
+        ValueError: If the transport is unknown.
+        KeyError: If a setting that it needs is missing.
+    """
     transport = config.get("transport", "pi_agent")
 
     if transport == "simulated":
@@ -1915,6 +1961,14 @@ def _build_transport(config: Dict[str, Any]) -> SnapConnection:
 
 
 def _build_io_map(axes_cfg: List[Dict[str, Any]]) -> IOMap:
+    """Create the wiring table, with the brakes and Theta switch from the configuration.
+
+    Args:
+        axes_cfg: The `gantry.axes` list.
+
+    Returns:
+        The wiring table. The other switches keep their defaults.
+    """
     kwargs: Dict[str, Any] = {}
     for entry in axes_cfg:
         name = entry.get("name", "").lower()
@@ -1933,10 +1987,13 @@ def _build_io_map(axes_cfg: List[Dict[str, Any]]) -> IOMap:
 def _build_soft_limits(
     axes_cfg: List[Dict[str, Any]],
 ) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
-    """Resolve per-axis (negative_limit_mm, positive_limit_mm) from config.
+    """Collect the soft limits from the configuration.
 
-    Only axes with at least one bound set in config appear in the result
-    — see GantryController._apply_soft_limits(), the only consumer.
+    Args:
+        axes_cfg: The `gantry.axes` list.
+
+    Returns:
+        Lower and upper limit in mm, by axis name. Axes without any are left out.
     """
     limits: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
     for entry in axes_cfg:
@@ -1950,6 +2007,21 @@ def _build_soft_limits(
 def _build_homing_config(
     homing_cfg: Dict[str, Any], axes_cfg: List[Dict[str, Any]], io_map: IOMap
 ) -> HomingConfig:
+    """Create the homing settings from the configuration.
+
+    Args:
+        homing_cfg: The `gantry.homing` section.
+        axes_cfg: The `gantry.axes` list.
+        io_map: Wiring of the switches.
+
+    Returns:
+        The settings. Each axis homes toward its negative end, onto a switch that reads low
+        when triggered, unless the configuration says otherwise.
+
+    Raises:
+        KeyError: If the order names an unknown axis.
+        ValueError: If `home_switch` is neither `"home"` nor `"limit"`, or has no input.
+    """
     config = HomingConfig(
         homing_speed=homing_cfg.get("speed_mm_s", 10.0),
         standoff_distance=homing_cfg.get("standoff_mm", 5.0),
@@ -2003,14 +2075,10 @@ def _build_homing_config(
 
 
 def _resolve_gcode_axes(axes_cfg: List[Dict[str, Any]]) -> Tuple[Axis, Axis]:
-    """Pick the X/Y axes for the GCodeExecutor's commander-node group.
+    """Return the X and Y axes, from the configuration if it has both.
 
-    By name for the coordinated group.
-
-    Z/Theta are deliberately not included — they cannot join this group on
-    this hardware (different PLC node) and are passed separately as the
-    executor's z_axis/theta_axis/theta_cmd. See gcode.py's module
-    docstring.
+    Args:
+        axes_cfg: The `gantry.axes` list.
     """
     resolved = [axis for axis in (_lookup_axis(axes_cfg, name) for name in ("X", "Y")) if axis]
     if len(resolved) == 2:
@@ -2019,6 +2087,19 @@ def _resolve_gcode_axes(axes_cfg: List[Dict[str, Any]]) -> Tuple[Axis, Axis]:
 
 
 def _build_fences(fence_configs: List[Dict[str, Any]]) -> List[Fence]:
+    """Create the fences from the configuration.
+
+    Args:
+        fence_configs: The `gantry.fences` list. Each has a `type`, `"box"` or
+            `"cylinder"`, a `name` and its dimensions in mm.
+
+    Returns:
+        The fences.
+
+    Raises:
+        ValueError: If a type is unknown.
+        KeyError: If a dimension is missing.
+    """
     fences: List[Fence] = []
     for f in fence_configs:
         kind = f.get("type")

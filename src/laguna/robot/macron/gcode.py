@@ -1,123 +1,37 @@
-"""G-code parsing and fence-checked execution for the macron gantry.
+"""Runs G-code on the gantry, with every path checked against the fences first.
 
-Supported G/M codes:
-  G0, G1   — rapid / linear moves (treated identically; no distinct "rapid"
-             speed concept in the underlying protocol)
-  G2, G3   — arcs (clockwise / counter-clockwise), specified with I/J center
-             offsets or an R radius. Tessellated into short linear segments
-             at parse time — see _tessellate_arc for why.
-  G4       — dwell (P milliseconds or S seconds)
-  G28      — home (drives HomingProcedure.home_all(); no per-axis selection
-             yet — always homes everything HomingProcedure is configured for)
-  G90/G91  — absolute / relative distance mode
-  G21      — millimeters (asserted; this is the only unit this driver uses)
-  G20      — inches — NOT supported, raises GCodeError
-  M0, M1   — program pause (delegates to confirm_cb; see GCodeExecutor)
-  M114     — position query — accepted as a no-op here; callers should read
-             position via MMCCommands.read_axis_state() directly instead
+`GCodeExecutor.plan()` parses a program and checks its whole path.
+`GCodeExecutor.execute()` then runs exactly what was checked.
 
-E and S words (extruder / spindle, common in slicer output) are accepted
-and ignored wherever they appear. Any other G/M code raises GCodeError
-naming it, rather than silently skipping potentially-motion-relevant
-instructions.
+Supported codes. Any other G or M code is an error.
 
-Arc handling note: the vendor's native ARC command (radius/theta/phi
-parameters, see MMCCommands.append_arc) is CONFIRMED NON-FUNCTIONAL on
-this hardware — curve-buffer motion (LNK/ARC/AMT/AMB/BMC/CLR) is an
-optional firmware feature this controller doesn't have; link_curve_buffer()
-fails with SnapMotion error 33 ("Option Not Present") before an ARC
-segment is ever reached (see the note above MMCCommands.append_move_to()
-and sandbox/probe_arc.py for the full record). Rather than guess at an
-unusable wire format,
-G2/G3 arcs are tessellated here into a sequence of short straight-line
-moves, each individually fence-checked and executed as an ordinary
-coordinated group move. This fully supports arc G-code without sending any
-command whose semantics aren't verified.
+=============  ============================================================
+Code           Meaning
+=============  ============================================================
+`G0`, `G1`     Straight move to `X`, `Y`, `Z` (mm) and `A` (Theta) at feed
+               rate `F` (mm/min). Both are the same. `F` stays in force.
+`G2`, `G3`     Clockwise or counterclockwise arc in X and Y, with the center
+               at offsets `I` and `J` from the start, or with radius `R`.
+`G4`           Wait for `P` milliseconds or `S` seconds.
+`G21`          Millimetres. This is always the case. `G20` is refused.
+`G28`          Home all axes. Axis words are not used.
+`G90`, `G91`   Absolute (the default) or relative positions.
+`M0`, `M1`     Ask for confirmation, if the executor was given a callback.
+`M114`         Accepted and does nothing.
+=============  ============================================================
 
-Node topology and the A (Theta) word: this hardware has two PLC nodes —
-commander (X=1, Y=2) and responder (Z=5, Theta=6, the rotary axis). A
-coordinated-group command cannot span both: `C1 INI 1 2` (X, Y) succeeds,
-`C1 INI 1 2 5` (adding Z) fails with error 1010. Since Z and Theta share
-the responder node, they *can* form their own group (`C2 INI 5 6`) —
-this module accepts an optional `A` word (RepRap/CNC convention for a
-rotary axis) on `G0`/`G1` lines, resolved into `GCodeMove.theta` exactly
-like X/Y/Z, and represents Theta motion through the same LINEAR move
-Z/X/Y already use, rather than as a separate concept.
+Warning:
+    Put one G or M code on each line. Only the last G on a line is used, so
+    `G91 G1 X10` loses the `G91` and moves to X = 10. A line without a G or M code
+    is skipped without an error, and so is an `A` word on an arc.
 
-Concurrent responder/commander legs: when one LINEAR move changes both
-X/Y (commander) and Z and/or Theta (responder), `GCodeExecutor` cannot
-send it as a single group command (the node-boundary limit above), but it
-does not have to run the two halves sequentially either. Since Z and
-Theta already share a node, `GCodeExecutor._execute_concurrent_pair`
-fires the responder leg's `BMT` (single-axis, or the `C2` Z/Theta group
-if both are moving) and the commander leg's `C1` `BMT` back-to-back,
-non-blocking, then polls both to completion — the two legs genuinely
-interpolate at the same time on hardware, which is a much closer
-approximation of true multi-axis coordination than running one leg fully
-to completion before starting the next.
+How moves really run:
 
-Matched trapezoids, not just matched start times: firing two BMTs
-together only makes them *start* together — with no further adjustment,
-a short leg (say Z dips 5mm while X/Y travels 500mm) would reach its
-target almost immediately and then sit idle while the other leg finishes
-alone, which is barely better than the old sequential split. So before
-issuing either BMT, `_execute_concurrent_pair` compares the two legs'
-distances: whichever is shorter has its speed *and* accel/decel scaled
-down by the same ratio `k` (short distance ÷ long distance), read fresh
-from whichever the long leg's controller-configured ramp is at that
-moment. Scaling every rate by `k` scales every phase's distance by `k`
-but leaves every phase's *duration* unchanged (`t = v/a` and the
-accel-phase distance `v²/(2a)` both cancel the common factor the same
-way), so the shorter leg's whole trapezoid — ramp-up, cruise, ramp-down —
-takes exactly as long as the longer leg's, at every instant covering
-exactly `k` times the longer leg's progress. The two legs accelerate
-together, cruise together, and decelerate together, not just start
-together. The longer leg is left entirely alone (nominal commanded feed
-rate, whatever accel/decel it already had) — only the shorter leg's
-numbers change, and even those are restored to their own pre-scaling
-values once both legs finish: this driver otherwise never touches
-ACL/DCL (every other move leaves it at whatever the controller already
-has), so a scaled-down ramp must not outlive the one move it was
-computed for — left stale, it would silently slow every later move on
-that axis, including pause()/stop()'s deceleration.
-
-For a Z+Theta responder leg specifically, "distance" is
-`max(|delta Z|, |delta Theta|)`, not Z alone — Z (mm) and Theta (raw
-controller units) aren't truly commensurate, and there's no verified
-hardware data on how the shared `C<theta_group_index>` SPD/ACL/DCL
-actually governs a combined interpolation (see
-`MMCCommands.group_set_speed`'s "assumes uniform mm_per_unit across the
-group" docstring, known false for this pairing). Using Z alone let a
-Theta-dominated move (a big rotation with a tiny Z step) get scaled down
-to a crawl on the assumption it was short, badly undershooting the
-default 30s poll timeout on what should have been an ordinary move;
-max() is a conservative stand-in that avoids silently discounting
-whichever axis is actually doing the work.
-
-This still isn't a guaranteed diagonal, for two reasons neither leg's
-own timing can fix: the commander and responder are two independent
-node-local interpolators with no verified guarantee of simultaneous
-start at the motor level (the responder is reached over a separate
-networked link), and a G-code program authored for genuine simultaneous
-N-axis motion still won't reproduce an exact vector path — this is a
-hard hardware limitation (no cross-node group support), not a bug to
-route around.
-
-Because of that residual uncertainty, the actual swept path can't be
-assumed to be a single line or a single L-shaped elbow. What *is*
-guaranteed: X and Y run as one coordinated group, so they stay on their
-straight line; Z moves monotonically from start to end on its own clock.
-The true envelope is therefore a vertical "ribbon" — the X/Y line, with Z
-anywhere in its start–end range at every point along it.
-`GCodeExecutor.plan()` fence-checks exactly that region
-(`TrajectoryChecker.check_ribbon`). It used to check only the two extreme
-"elbow" corner paths, which missed the interior of the move — including
-the straight diagonal itself.
-
-Halting: `execute()` takes an optional `MotionGuard` (see halt.py). Every
-motion-starting command is issued under it and every poll checks it, so a
-pause/stop/estop fired from another thread cancels the rest of a program
-instead of letting the next leg start.
+- X and Y move together in a straight line. Z and Theta are driven by another
+  controller node and only approximately keep pace. When both nodes move, the
+  shorter part is slowed to take as long as the longer one. The fence check
+  therefore allows for any Z between the two ends, all along the path.
+- Arcs are run as short straight lines that stay within 0.05 mm of the arc.
 """
 
 from __future__ import annotations
@@ -143,20 +57,19 @@ logger = logging.getLogger(__name__)
 
 
 class GCodeError(Exception):
-    """Raised for G-code this parser/executor doesn't support or can't resolve."""
+    """Raised when G-code cannot be understood or carried out."""
 
 
 class GCodeExecutionAborted(Exception):
-    """Raised when confirm_cb rejects a motion or control segment during execute()."""
+    """Raised when the confirmation callback declines a move."""
 
 
 class RampRestoreError(RuntimeError):
-    """A scaled ACL/DCL/SPD could not be put back after a concurrent-pair move.
+    """Raised when a temporary speed or acceleration setting could not be undone.
 
-    The controller may still hold the scaled-down values. Because a reduced
-    accel/decel also lengthens how far ``pause()``/``stop()`` coast, the
-    executor refuses to start any further motion until a retry of the
-    restore succeeds (see GCodeExecutor.retry_ramp_restore()).
+    The gantry then refuses to run more G-code moves until it has been undone, because a
+    low deceleration would make a pause or stop take longer. See
+    `GCodeExecutor.retry_ramp_restore()`.
     """
 
 
@@ -170,17 +83,29 @@ _WORD_RE = re.compile(r"([A-Za-z])\s*([+-]?[0-9]*\.?[0-9]+)")
 
 
 def _strip_comments(line: str) -> str:
-    """Remove `(...)` and `;`-to-end-of-line G-code comments, and trailing/leading whitespace."""
+    """Remove comments in parentheses, and after a semicolon, from a line.
+
+    Args:
+        line: One line of G-code.
+
+    Returns:
+        The rest of the line, without surrounding spaces.
+    """
     line = _COMMENT_PAREN.sub(" ", line)
     line = _COMMENT_SEMI.sub("", line)
     return line.strip()
 
 
 def _parse_words(line: str) -> Dict[str, float]:
-    """Split a comment-stripped G-code line into {letter: value} words, e.g. {'G': 1, 'X': 10.0}.
+    """Split a line into its letters and numbers.
 
-    Letters are uppercased; a line with the same letter repeated keeps only
-    the last occurrence (dict construction overwrites earlier keys).
+    If a letter occurs more than once, only the last one is kept.
+
+    Args:
+        line: One line of G-code, without comments.
+
+    Returns:
+        The number for each letter, in upper case.
     """
     return {letter.upper(): float(number) for letter, number in _WORD_RE.findall(line)}
 
@@ -192,12 +117,27 @@ _POSITION_EPSILON_MM = 1e-3
 
 
 def _moved(a: float, b: float) -> bool:
+    """Return True if two positions differ by more than rounding error.
+
+    Args:
+        a: First position.
+        b: Second position.
+    """
     return abs(a - b) > _POSITION_EPSILON_MM
 
 
 @dataclass
 class GCodeMove:
-    """One resolved, ready-to-execute step of a parsed G-code program."""
+    """One step of a parsed program.
+
+    Attributes:
+        kind: `"LINEAR"`, `"HOME"`, `"DWELL"` or `"PAUSE"`.
+        target: Position to move to, in mm.
+        theta: Theta to move to, or None to leave Theta alone.
+        feed_mm_s: Speed in mm/s, or None to keep the controller's present speed.
+        dwell_s: Seconds to wait.
+        source_line: The G-code line that this step came from.
+    """
 
     kind: str  # "LINEAR" | "HOME" | "DWELL" | "PAUSE"
     target: Optional[Point3D] = None
@@ -209,22 +149,24 @@ class GCodeMove:
 
 @dataclass
 class GCodeProgram:
-    """An ordered sequence of resolved moves, ready for fence-checking/execution."""
+    """A parsed program.
+
+    Attributes:
+        moves: The steps, in order.
+    """
 
     moves: List[GCodeMove] = field(default_factory=list)
 
     def to_waypoints(self, start: Point3D) -> List[Point3D]:
-        """Expand this program into the flat XYZ waypoint list TrajectoryChecker expects.
+        """List the corners of the program's path, for the fence check.
 
-        Only LINEAR and HOME moves contribute waypoints (DWELL/PAUSE don't
-        move; Theta never does — fences.py only checks XYZ). G28's landing
-        point is assumed to be the conventional origin for pre-flight
-        checking purposes — the real homed position is whatever
-        HomingProcedure actually finds, but this is only used to validate
-        what happens *after* the G28 in the same program.
+        Homing is taken to end at 0, 0, 0. Theta is not part of the path.
 
-        Each consecutive pair is one move's start and end; plan() checks
-        each as a ribbon, not a line — see the module docstring.
+        Args:
+            start: Position at the start of the program, in mm.
+
+        Returns:
+            The corners in mm, beginning with `start`.
         """
         waypoints = [start]
         pos = start
@@ -239,7 +181,21 @@ class GCodeProgram:
 
 
 def _radius_to_ij(start: Point3D, end: Point3D, radius: float, clockwise: bool) -> Tuple[float, float]:
-    """Convert G2/G3 R<radius> form into I/J center offsets from `start`."""
+    """Find the center of an arc that is given by its radius.
+
+    Args:
+        start: Start of the arc, in mm.
+        end: End of the arc, in mm.
+        radius: Radius, in mm. A negative one selects the arc of more than half a
+            circle.
+        clockwise: True for `G2`, False for `G3`.
+
+    Returns:
+        X and Y offset of the center from the start, in mm.
+
+    Raises:
+        GCodeError: If start and end coincide, or the radius is too small to reach.
+    """
     x1, y1 = start[0], start[1]
     x2, y2 = end[0], end[1]
     dx, dy = x2 - x1, y2 - y1
@@ -265,13 +221,23 @@ def _tessellate_arc(
     clockwise: bool,
     max_chord_error: float = 0.05,
 ) -> List[Point3D]:
-    """Tessellate an XY-plane circular arc into short line segments.
+    """Approximate an arc with straight lines. Z changes evenly along it.
 
-    i, j are the offsets from `start` to the arc center (standard G2/G3
-    semantics). Z is linearly interpolated across the arc (helical
-    support). Segment count is chosen via the classic sagitta estimate so
-    the chord never deviates from the true arc by more than
-    max_chord_error (mm).
+    If start and end coincide, this makes a full circle.
+
+    Args:
+        start: Start of the arc, in mm.
+        end: End of the arc, in mm.
+        i: X offset of the center from the start, in mm.
+        j: Y offset of the center from the start, in mm.
+        clockwise: True for `G2`, False for `G3`.
+        max_chord_error: Largest distance between a line and the arc, in mm.
+
+    Returns:
+        The end point of each line, in mm.
+
+    Raises:
+        GCodeError: If the radius is 0.
     """
     cx = start[0] + i
     cy = start[1] + j
@@ -308,16 +274,13 @@ def _tessellate_arc(
 
 
 class GCodeParser:
-    """Parses the G-code subset documented in the module docstring."""
+    """Turns G-code text into a `GCodeProgram`. It moves nothing.
+
+    The module documentation lists the supported codes.
+    """
 
     def __init__(self) -> None:
-        """Create a parser with fresh state (absolute mode, no feed rate set).
-
-        A GCodeParser instance is stateful across the lines of a single
-        parse() call (distance mode, current position, last feed rate),
-        but that state is reset at the start of every parse() call, so a
-        single instance can safely be reused for multiple programs.
-        """
+        """Create a parser."""
         self._absolute = True
         self._position: Point3D = (0.0, 0.0, 0.0)
         self._theta: float = 0.0
@@ -326,30 +289,18 @@ class GCodeParser:
     def parse(
         self, text: str, start: Point3D = (0.0, 0.0, 0.0), start_theta: float = 0.0
     ) -> GCodeProgram:
-        """Parse a multi-line G-code program into a GCodeProgram of resolved moves.
-
-        Resets parser state (absolute mode, feed rate) before parsing, then
-        processes the text line by line, tracking position/mode as it goes
-        so that relative moves, unspecified axes, and carried-over feed
-        rates all resolve correctly.
+        """Parse a program. Positions start out absolute, and no feed rate is set.
 
         Args:
-            text: Raw G-code source, one instruction per line.
-            start: Starting XYZ position moves are resolved relative/
-                absolute to (default origin).
-            start_theta: Starting Theta (rotary axis) position `A` words
-                are resolved relative/absolute to (default 0). Only
-                matters for programs that use `A` in relative mode (G91).
+            text: The program, one code per line.
+            start: Position at the start of the program, in mm.
+            start_theta: Theta at the start of the program.
 
         Returns:
-            A GCodeProgram containing one GCodeMove per resolved motion/
-            control instruction (arcs expand into multiple LINEAR moves).
+            The parsed program.
 
         Raises:
-            GCodeError: If any line uses an unsupported G/M code, or a
-                supported code with invalid/missing parameters. The error
-                is re-raised with the offending line number and text
-                prepended.
+            GCodeError: If a line cannot be understood. The message gives the line number.
         """
         self._absolute = True
         self._position = start
@@ -372,21 +323,17 @@ class GCodeParser:
     # -- dispatch --------------------------------------------------------
 
     def _handle_line(self, words: Dict[str, float], raw_line: str) -> List[GCodeMove]:
-        """Dispatch one line's parsed words to the matching `_g<N>`/`_m<N>` handler method.
+        """Call the `_g<number>` or `_m<number>` method for a line.
 
         Args:
-            words: Parsed {letter: value} words for the line (from
-                _parse_words). A "G" or "M" word selects the handler; a
-                line with neither produces no moves.
-            raw_line: Original line text, threaded through into any
-                resulting GCodeMove.source_line / error message.
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
 
         Returns:
-            Zero or more GCodeMove objects produced by the handler.
+            The steps that the line makes. Empty if it has no G or M code.
 
         Raises:
-            GCodeError: If the line specifies a G/M code with no matching
-                `_g<N>`/`_m<N>` method (i.e. an unsupported code).
+            GCodeError: If the code is not supported.
         """
         if "G" in words:
             code = int(words["G"])
@@ -405,12 +352,13 @@ class GCodeParser:
     # -- shared helpers ----------------------------------------------------
 
     def _resolve_target(self, words: Dict[str, float]) -> Point3D:
-        """Resolve a move's target XYZ from the current position, distance mode, and given words.
+        """Work out the position that a line moves to.
 
-        In absolute mode (G90), an axis word gives its new coordinate
-        directly; any axis not mentioned in `words` stays at its current
-        value. In relative mode (G91), an axis word is a delta added to
-        the current position; an omitted axis contributes zero.
+        Args:
+            words: The number for each letter on the line.
+
+        Returns:
+            The position in mm. An axis that is not mentioned stays where it is.
         """
         x, y, z = self._position
         if self._absolute:
@@ -424,15 +372,13 @@ class GCodeParser:
         return (x, y, z)
 
     def _resolve_theta(self, words: Dict[str, float]) -> Optional[float]:
-        """Resolve a move's Theta target from an `A` word or None.
+        """Work out the Theta that a line moves to.
 
-        None if this line doesn't touch Theta at all.
+        Args:
+            words: The number for each letter on the line.
 
-        Unlike X/Y/Z (which always resolve to a value — an axis not
-        mentioned just stays at its current position), Theta has no
-        Cartesian home in fences.py's model, so a line with no `A` word
-        must produce no Theta motion whatsoever, not an implicit "hold
-        current position" target — see GCodeExecutor's leg classification.
+        Returns:
+            The Theta, or None if the line has no `A`.
         """
         if "A" not in words:
             return None
@@ -441,13 +387,16 @@ class GCodeParser:
         return self._theta + words["A"]
 
     def _resolve_feed(self, words: Dict[str, float]) -> Optional[float]:
-        """Update and return the parser's carried-over feed rate in mm/s.
+        """Work out the speed of a line, and keep it for the following lines.
 
-        G-code feed rate (F word) is conventionally mm/min; this converts
-        to mm/s on the way in. If `words` has no F word, the previously
-        set feed rate (from an earlier line) is returned unchanged — feed
-        rate persists across moves until explicitly overridden, per
-        standard G-code semantics.
+        Args:
+            words: The number for each letter on the line.
+
+        Returns:
+            The speed in mm/s, or None if no feed rate has been given so far.
+
+        Raises:
+            GCodeError: If the feed rate is not positive.
         """
         if "F" in words:
             if not words["F"] > 0:
@@ -461,15 +410,33 @@ class GCodeParser:
     # -- G-codes -------------------------------------------------------
 
     def _g0(self, words, raw_line):
-        """G0 (rapid move) — treated identically to G1; see module docstring."""
+        """Straight move. This is the same as `G1`, not a faster one.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         return self._linear_move(words, raw_line)
 
     def _g1(self, words, raw_line):
-        """G1 (linear move) — resolve target/feed and emit a single LINEAR move."""
+        """Straight move.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         return self._linear_move(words, raw_line)
 
     def _linear_move(self, words: Dict[str, float], raw_line: str) -> List[GCodeMove]:
-        """Shared G0/G1 implementation: resolve target/theta/feed, advance position, emit one move."""
+        """Parse a straight move.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+
+        Returns:
+            One step.
+        """
         target = self._resolve_target(words)
         theta = self._resolve_theta(words)
         feed = self._resolve_feed(words)
@@ -481,27 +448,37 @@ class GCodeParser:
         ]
 
     def _g2(self, words, raw_line):
-        """G2 (clockwise arc) — tessellate and emit as a series of LINEAR moves."""
+        """Clockwise arc.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         return self._arc_move(words, raw_line, clockwise=True)
 
     def _g3(self, words, raw_line):
-        """G3 (counter-clockwise arc) — tessellate and emit as a series of LINEAR moves."""
+        """Counterclockwise arc.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         return self._arc_move(words, raw_line, clockwise=False)
 
     def _arc_move(self, words: Dict[str, float], raw_line: str, clockwise: bool) -> List[GCodeMove]:
-        """Shared G2/G3 implementation.
+        """Parse an arc into straight moves.
 
-        Resolves the arc's end point and center (from I/J offsets or an R
-        radius via _radius_to_ij), tessellates it into short line segments
-        (see _tessellate_arc / module docstring for why arcs are never sent
-        as a single vendor ARC command), and emits one LINEAR GCodeMove per
-        segment, all sharing this line's feed rate.
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+            clockwise: True for `G2`, False for `G3`.
+
+        Returns:
+            One step for each straight line.
 
         Raises:
-            GCodeError: If neither I/J nor R is given, or if the R form's
-                radius can't reach the requested end point (see
-                _radius_to_ij), or if the resolved center gives a
-                zero-radius arc (see _tessellate_arc).
+            GCodeError: If neither a center nor a radius is given, or the arc is
+                impossible.
         """
         start = self._position
         end = self._resolve_target(words)
@@ -520,7 +497,12 @@ class GCodeParser:
         ]
 
     def _g4(self, words, raw_line):
-        """G4 (dwell) — P is milliseconds (RepRap convention), S is seconds; defaults to 0."""
+        """Wait.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         if "P" in words:
             seconds = words["P"] / 1000.0  # P is milliseconds (RepRap convention)
         elif "S" in words:
@@ -530,46 +512,85 @@ class GCodeParser:
         return [GCodeMove(kind="DWELL", dwell_s=seconds, source_line=raw_line)]
 
     def _g20(self, words, raw_line):
-        """G20 (inch units) — unsupported; this driver only ever operates in mm."""
+        """Refuse inches.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+
+        Raises:
+            GCodeError: Always.
+        """
         raise GCodeError("G20 (inch units) is not supported — this driver assumes mm (G21)")
 
     def _g21(self, words, raw_line):
-        """G21 (millimeter units) — accepted as a no-op; mm is the only unit this driver uses."""
+        """Accept millimetres, which are always used.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         return []  # mm is the only unit supported; nothing to resolve
 
     def _g28(self, words, raw_line):
-        """G28 (home) — emit a HOME move targeting the conventional origin.
+        """Home all axes.
 
-        No per-axis selection is supported: this always homes everything
-        HomingProcedure.home_all() is configured for. The (0, 0, 0) target
-        is only a pre-flight-checking convention (see
-        GCodeProgram.to_waypoints) — the actual post-home position is
-        whatever HomingProcedure finds on hardware.
+        The parser's own position does not change, so the following lines should give all
+        axes as absolute positions.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
         """
         return [GCodeMove(kind="HOME", target=(0.0, 0.0, 0.0), source_line=raw_line)]
 
     def _g90(self, words, raw_line):
-        """G90 (absolute distance mode) — subsequent axis words are absolute coordinates."""
+        """Switch to absolute positions.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         self._absolute = True
         return []
 
     def _g91(self, words, raw_line):
-        """G91 (relative distance mode) — subsequent axis words are deltas from the current position."""
+        """Switch to relative positions.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         self._absolute = False
         return []
 
     # -- M-codes -------------------------------------------------------
 
     def _m0(self, words, raw_line):
-        """M0 (unconditional program pause) — emit a PAUSE move handled via confirm_cb at execute time."""
+        """Ask for confirmation.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         return [GCodeMove(kind="PAUSE", source_line=raw_line)]
 
     def _m1(self, words, raw_line):
-        """M1 (optional program pause) — treated identically to M0 here; see GCodeExecutor._execute_pause."""
+        """Ask for confirmation.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         return [GCodeMove(kind="PAUSE", source_line=raw_line)]
 
     def _m114(self, words, raw_line):
-        """M114 (position query) — accepted as a no-op; read live position via MMCCommands directly."""
+        """Accept a request for the position, and do nothing.
+
+        Args:
+            words: The number for each letter on the line.
+            raw_line: The line, for error messages.
+        """
         return []  # position query — no motion; read state via MMCCommands directly
 
 
@@ -579,23 +600,15 @@ class GCodeParser:
 
 
 def _zt_distance(move: GCodeMove, current_pos: Point3D, current_theta: float) -> float:
-    """"Distance" travelled by a Z/Theta group leg.
+    """Return the larger of the Z and Theta changes of a move.
 
-    For duration prediction and speed/ramp scaling (see
-    GCodeExecutor._execute_concurrent_pair).
+    Z is in mm and Theta is not, so this is only good for estimating how long the move
+    takes.
 
-    Z (mm) and Theta (raw controller units, not a physical length) aren't
-    truly commensurate — there's no verified hardware data on how the
-    C<theta_group_index> group's single shared SPD/ACL/DCL actually governs
-    a combined Z+Theta interpolation (see MMCCommands.group_set_speed's
-    "assumes uniform mm_per_unit across the group" docstring, which is
-    known false for this pairing). Using max() rather than Z alone is a
-    conservative choice: it guarantees neither axis's real travel is
-    silently discounted to near-zero when computing which leg is "longer"
-    and by how much to scale the other — using Z alone let a
-    Theta-dominated move (e.g. a big rotation with a tiny Z step) get
-    scaled down to a crawl, badly undershooting the 30s poll timeout on
-    what should have been an ordinary move.
+    Args:
+        move: The move.
+        current_pos: Position before the move, in mm.
+        current_theta: Theta before the move.
     """
     dz = abs(move.target[2] - current_pos[2])
     dtheta = abs(move.theta - current_theta) if move.theta is not None else 0.0
@@ -603,26 +616,13 @@ def _zt_distance(move: GCodeMove, current_pos: Point3D, current_theta: float) ->
 
 
 class GCodeExecutor:
-    """Parses, fence-checks, and executes G-code against the gantry.
+    """Plans G-code against the fences, and runs it.
 
-    plan() is the only way to obtain a CheckedTrajectory; execute() only
-    accepts the exact CheckedTrajectory object plan() returned for the same
-    program (checked by identity), so the straight-line segments that were
-    fence-checked are the ones actually followed.
+    Call `plan()`, then `execute()` with what it returned. Each plan can be run once.
 
-    X/Y drive via the commander-node coordinated group (`C<group_index>`).
-    Z and Theta live on the responder node and drive via whichever of
-    three shapes a given move actually needs: a single-axis command (Z
-    alone, or Theta alone), or — when both change together — their own
-    coordinated group (`C<theta_group_index>`, only available if
-    `theta_cmd` is configured). A move that changes both the commander
-    axes and the responder axes cannot be sent as one group command (see
-    the module docstring's node-topology note), so `_execute_concurrent_pair`
-    fires both legs' BMTs non-blocking, back-to-back, and polls both to
-    completion — genuinely concurrent, not the commander-then-responder
-    sequence this used to be. plan() fence-checks both possible elbow
-    orderings of any such move before allowing it (see
-    GCodeProgram.to_waypoints).
+    The gantry owns one, `lab.gantry.gcode`. Calling its `execute()` yourself does not
+    reserve the gantry, and a halt does not cancel the program unless you pass a
+    `guard`. For ordinary moves, use `GantryController.move_to()`.
     """
 
     def __init__(
@@ -639,45 +639,26 @@ class GCodeExecutor:
         confirm_cb: Optional[Callable[[GCodeMove], bool]] = None,
         dry_run: bool = False,
     ):
-        """Configure an executor bound to a specific command interface, fence checker, and axis mapping.
+        """Prepare without sending anything.
 
         Args:
-            cmd: Live MMCCommands wrapper the executor sends the X/Y group
-                moves, single-axis Z/Theta moves, and homing/IO commands
-                through.
-            checker: TrajectoryChecker used by plan() to fence-check the
-                waypoints a parsed program would visit.
-            homing: HomingProcedure driving G28. Required only if the
-                program being executed actually contains a G28 — omitting
-                it is fine for programs with no homing move.
-            axes: The two commander-node coordinated-group axes, in (X, Y)
-                order — must have exactly 2 elements. Confirmed on
-                hardware that Z can't join this group (see module
-                docstring).
-            z_axis: The axis driven whenever a move changes Z and Theta
-                doesn't move with it.
-            theta_axis: The axis driven whenever a move changes Theta (the
-                `A` word) and Z doesn't move with it.
-            group_index: Coordinated-group index (the `C<N>` in the ASCII
-                protocol) used for the X/Y group.
-            theta_cmd: A second MMCCommands instance (sharing the same
-                connection, configured with `group_axes=(z_axis,
-                theta_axis)`) used for the Z/Theta coordinated group, sent
-                only when a move changes both Z and Theta together. A
-                move that needs this group raises GCodeError if `theta_cmd`
-                wasn't given — Z-only and Theta-only moves never need it.
-            theta_group_index: Coordinated-group index used for the
-                Z/Theta group — must differ from `group_index`.
-            confirm_cb: Optional callback invoked before each LINEAR/HOME/
-                PAUSE move; returning falsy raises GCodeExecutionAborted
-                and stops execution. If None, all moves proceed
-                unconfirmed.
-            dry_run: If True, execute() logs what it would send instead of
-                calling into `cmd`/`homing` at all — no hardware I/O
-                occurs.
+            cmd: Command interface for single axes and for the X/Y group.
+            checker: The fence check.
+            homing: Homing procedure for `G28`. Without one, `G28` fails.
+            axes: The two axes that move together, X and Y.
+            z_axis: The axis for the `Z` word.
+            theta_axis: The axis for the `A` word.
+            group_index: Controller group for X and Y.
+            theta_cmd: Command interface for the Z/Theta group. Without one, a move that
+                changes both fails.
+            theta_group_index: Controller group for Z and Theta. Must differ from
+                `group_index`.
+            confirm_cb: Called before each move, homing or `M0`/`M1`. Returning False
+                aborts the program. None confirms everything.
+            dry_run: Log what would happen and send nothing.
 
         Raises:
-            ValueError: If `axes` does not have exactly 2 elements.
+            ValueError: If `axes` does not have two axes.
         """
         if len(axes) != 2:
             raise ValueError(
@@ -713,27 +694,32 @@ class GCodeExecutor:
 
     @property
     def dry_run(self) -> bool:
-        """True if moves are only logged and tracked, never sent to hardware."""
+        """True if this executor only logs what it would do."""
         return self._dry_run
 
     @property
     def current_position(self) -> Point3D:
-        """The (X, Y, Z) this executor plans its next move from, in mm.
+        """X, Y and Z in mm, as last read from the gantry or assumed.
 
-        A cache, not a live read — see sync_position_from_hardware().
+        It is 0, 0, 0 until `sync_position_from_hardware()` is called.
         """
         return self._current_pos
 
     def plan(self, text: str) -> CheckedTrajectory:
-        """Parse G-code and fence-check every region it could sweep.
+        """Parse a program and check its whole path against the fences.
 
-        Each move is checked as a ribbon (X/Y line, Z anywhere in its
-        range) — the true envelope of a move whose Z leg runs independently
-        of the X/Y group. See the module docstring.
+        The path starts at `current_position`. If something else may have moved the gantry,
+        call `sync_position_from_hardware()` first.
 
-        Raises FenceViolation if any move's region enters an exclusion
-        zone. The returned CheckedTrajectory must be passed to execute()
-        unmodified — it is the only object execute() will accept.
+        Args:
+            text: The program, one code per line.
+
+        Returns:
+            The checked path, to pass to `execute()`. It replaces any earlier plan.
+
+        Raises:
+            GCodeError: If a line cannot be understood.
+            FenceViolation: If the path enters a fence.
         """
         program = GCodeParser().parse(text, start=self._current_pos, start_theta=self._current_theta)
         trajectory = self._checker.check_and_wrap(
@@ -744,14 +730,24 @@ class GCodeExecutor:
         return trajectory
 
     def execute(self, trajectory: CheckedTrajectory, guard: Optional[MotionGuard] = None) -> None:
-        """Execute a trajectory previously returned by plan(). Never call with anything else.
+        """Run the program that was planned last, and wait for it to finish.
 
         Args:
-            trajectory: The exact object the most recent plan() returned.
-            guard: Halt guard for this move (see halt.py). Each
-                motion-starting command is issued under it and each poll
-                checks it, so a halt from another thread raises
-                MotionHalted here instead of letting the next leg start.
+            trajectory: What the last `plan()` returned.
+            guard: The move's permission to continue. A halt of the gantry then cancels the
+                program. Without one, halts are not noticed.
+
+        Raises:
+            TypeError: If `trajectory` is not a `CheckedTrajectory`.
+            FenceViolation: If `trajectory` has violations.
+            RuntimeError: If `trajectory` is not from the last plan, or has been run.
+            RampRestoreError: If a temporary speed setting could not be undone, by this
+                program or an earlier one.
+            GCodeExecutionAborted: If the callback declines a move.
+            GCodeError: If a step cannot be carried out.
+            SnapMotionError: If a move takes too long, in which case it is aborted, or the
+                controller reports an error.
+            MotionHalted: If the gantry is halted.
         """
         if not isinstance(trajectory, CheckedTrajectory):
             raise TypeError("execute() requires a CheckedTrajectory produced by plan()")
@@ -791,12 +787,23 @@ class GCodeExecutor:
             self._guard = None
 
     def _check_halt(self) -> None:
-        """Raise MotionHalted if this execute() call's guard has been tripped."""
+        """Raise if the gantry has been halted since the program began.
+
+        Raises:
+            MotionHalted: If it has.
+        """
         if self._guard is not None:
             self._guard.check()
 
     def _issue(self, send: Callable[[], None]) -> None:
-        """Send one motion-starting command under the halt guard (see halt.py)."""
+        """Send one motion command, unless the gantry has been halted.
+
+        Args:
+            send: Sends the command.
+
+        Raises:
+            MotionHalted: If the gantry has been halted since the program began.
+        """
         if self._guard is None:
             send()
             return
@@ -806,25 +813,20 @@ class GCodeExecutor:
     # -- internal execution steps --------------------------------------
 
     def _confirm(self, move: GCodeMove) -> bool:
-        """Ask `confirm_cb` (if configured) whether `move` should proceed; default to True if unset."""
+        """Ask the callback whether to go ahead.
+
+        Args:
+            move: The next step.
+
+        Returns:
+            True to go ahead, which is also the answer without a callback.
+        """
         if self._confirm_cb is None:
             return True
         return bool(self._confirm_cb(move))
 
     def _init_group(self) -> None:
-        """Initialize the commander-node (X, Y) group (`C<group_index> INI <indices>`).
-
-        Sent at most once per executor, lazily on the first leg that needs
-        it — MMCCommands.init_group's own docstring says "call once after
-        connecting", and re-sending it per move (the original behaviour
-        here) contradicted that: a 40-move run re-sent an identical
-        `C1 INI 1 2` 40 times. Programs that never move X/Y never touch
-        this group at all.
-
-        Call reset_group_init() if the controller may have lost its group
-        state (power-cycle, reflash) — GantryController does so on
-        connect().
-        """
+        """Set up the X/Y group on the controller, once per connection."""
         if self._group_initialized:
             return
         indices = [axis.index for axis in self._axes]
@@ -836,18 +838,10 @@ class GCodeExecutor:
         self._group_initialized = True
 
     def _init_theta_group(self) -> None:
-        """Initialize the responder-node (Z, Theta) coordinated group.
-
-        Sends `C<theta_group_index> INI <z_index> <theta_index>`.
-
-        Sent at most once per executor, lazily on the first leg that needs
-        it — mirrors _init_group. Only reached when a move changes both Z
-        and Theta together (see _leg_kinds); Z-only and Theta-only moves
-        never touch this group.
+        """Set up the Z/Theta group on the controller, once per connection.
 
         Raises:
-            GCodeError: If no `theta_cmd` was configured — a move that
-                reaches here has no other way to run.
+            GCodeError: If this executor has no command interface for that group.
         """
         if self._theta_cmd is None:
             raise GCodeError(
@@ -870,34 +864,21 @@ class GCodeExecutor:
         self._theta_group_initialized = True
 
     def reset_group_init(self) -> None:
-        """Forget that coordinated groups were initialized.
+        """Set up the controller's groups again before they are next used.
 
-        So the next leg that needs one re-sends its INI.
-
-        Call after anything that may have cleared the controller's own
-        group state — a power-cycle, a reflash, or a reconnect that might
-        span one. See _init_group/_init_theta_group.
+        Needed after reconnecting, since the controller may have restarted.
         """
         self._group_initialized = False
         self._theta_group_initialized = False
 
     def sync_position_from_hardware(self) -> None:
-        """Refresh `_current_pos`/`_current_theta` from a live ACP read of every axis.
+        """Read the position of all four axes into `current_position`.
 
-        `_current_pos`/`_current_theta` default to (0, 0, 0)/0.0 at
-        construction — a fine placeholder only until this is called, never
-        a claim about where the gantry actually is. Nothing seeds them
-        from hardware afterward except this and each real move's own
-        post-move resync (_sync_position_from_hardware, the touched-axes-
-        only version) — so a controller that reconnects (or is freshly
-        constructed) while the gantry is parked away from wherever the
-        cache defaults to will otherwise plan every subsequent move
-        against a phantom starting position. Concretely: the gantry
-        physically at (100, 100, 200), a reconnect, then
-        `move_to([0, 0, 0, 0])` — target (0,0,0) matches the still-default
-        (0,0,0) cache, `_leg_kinds` sees nothing moved, and the call
-        no-ops instead of homing. Call this once connected, before any
-        move relies on `_current_pos` being true.
+        Call it whenever something else may have moved the gantry. Otherwise the next plan
+        starts from the wrong place, and its fence check is wrong as well.
+
+        Raises:
+            SnapMotionError: If an axis cannot be read.
         """
         x_axis, y_axis = self._axes
         self._current_pos = (
@@ -908,15 +889,14 @@ class GCodeExecutor:
         self._current_theta = self._cmd.get_actual_position(self._theta_axis)
 
     def _leg_kinds(self, move: GCodeMove) -> Tuple[bool, str]:
-        """Classify a LINEAR move into (touches_xy, responder_kind).
+        """Work out which controller nodes a move needs.
 
-        Relative to the executor's current position.
+        Args:
+            move: The move.
 
-        responder_kind is one of "none", "z", "theta", "z_theta" — which
-        responder-node command shape (no motion, single-axis Z,
-        single-axis Theta, or the Z/Theta group) this move's Z/Theta
-        portion needs. Combined with touches_xy, this drives every
-        dispatch decision in _execute_linear/_describe_linear.
+        Returns:
+            Whether X or Y moves, and which of the others do: `"z"`, `"theta"`,
+            `"z_theta"` or `"none"`.
         """
         tx, ty, tz = move.target
         px, py, pz = self._current_pos
@@ -934,41 +914,23 @@ class GCodeExecutor:
         return touches_xy, responder
 
     def _advance_position(self, move: GCodeMove) -> None:
-        """Update `_current_pos`/`_current_theta` to the commanded target (dry-run only).
+        """Take a move's target as the present position, in a dry run.
 
-        Assumes move.target/move.theta were reached exactly — fine for
-        dry-run, which never touches hardware. Real moves use
-        _sync_position_from_hardware() instead; see that method's
-        docstring for why trusting the commanded target isn't safe once
-        real motion is involved.
+        Args:
+            move: The move.
         """
         self._current_pos = move.target
         if move.theta is not None:
             self._current_theta = move.theta
 
     def _sync_position_from_hardware(self, touches_xy: bool, responder: str) -> None:
-        """Refresh `_current_pos`/`_current_theta` from a live ACP read, for whichever axes this move touched.
+        """Read the position of the axes that just moved.
 
-        Raw controller units don't divide evenly into real mm (see
-        MMCCommands._pos_to_mm/_pos_to_raw), so the position actually
-        reached after a move is almost never bit-for-bit equal to the
-        commanded float target — trusting the target (the old behaviour)
-        let that quantization residue silently diverge from hardware
-        truth. GantryController.move_to() backfills any axis it doesn't
-        explicitly target with a *live* get_actual_position() read (see
-        its docstring), so on the next move that live reading could
-        differ from this executor's stale cached target by more than
-        _POSITION_EPSILON_MM — _leg_kinds then sees a phantom "moved" on
-        an axis nobody asked to move, forcing an unwanted
-        _execute_concurrent_pair leg whose near-zero distance scales
-        ACL/DCL down to 0 raw units (ASCII escape 16/17, "0 Or
-        Negative"). Re-reading actual position for exactly the axes this
-        move commanded keeps the cache honest instead of drifting.
+        The target is not used instead, because the gantry ends up slightly beside it.
 
-        Only the axes this move actually commanded are re-read — axes it
-        didn't touch were already reconciled the last time they moved (or
-        are still at their initial/homed value), so re-reading them here
-        would just be wasted round-trips.
+        Args:
+            touches_xy: Whether X or Y moved.
+            responder: Which others moved, as returned by `_leg_kinds()`.
         """
         if touches_xy:
             x_axis, y_axis = self._axes
@@ -987,21 +949,13 @@ class GCodeExecutor:
             self._current_theta = self._cmd.get_actual_position(self._theta_axis)
 
     def _execute_linear(self, move: GCodeMove) -> None:
-        """Run one LINEAR move via whichever leg(s) it actually needs.
+        """Run one straight move, and wait for it to finish.
 
-        A move touching only X/Y, only Z, or only Theta runs as a single
-        leg exactly as before. A move touching X/Y together with Z and/or
-        Theta can't be sent as one group command (node-topology limit —
-        see module docstring), so it runs as two concurrent legs via
-        _execute_concurrent_pair. Updates `_current_pos`/`_current_theta`
-        regardless of dry-run — from the commanded target in dry-run (no
-        hardware to read), from a live ACP re-read for a real move (see
-        _sync_position_from_hardware).
+        Args:
+            move: The move.
 
         Raises:
-            GCodeExecutionAborted: If confirm_cb rejects this move.
-            SnapMotionError: If a leg doesn't finish within its poll
-                timeout.
+            GCodeExecutionAborted: If the callback declines it.
         """
         if not self._confirm(move):
             raise GCodeExecutionAborted(f"aborted by confirm_cb: {move.source_line!r}")
@@ -1050,24 +1004,18 @@ class GCodeExecutor:
         decel: float,
         leg: str,
     ) -> None:
-        """Apply a duration-matching-scaled (accel, decel) to one leg, tolerating rounding to zero.
+        """Set an acceleration and deceleration, or go on without if they round to 0.
 
-        _execute_concurrent_pair scales the shorter leg's ramp down so both
-        legs take the same time (see that method's docstring). When the
-        shorter leg's real distance is small relative to the longer leg's,
-        the scaled value can round to 0 raw units once converted through
-        mm_per_unit — the controller refuses that outright (SnapMotion
-        escape 16/17, "User Accel/Decel 0 Or Negative"), even though the
-        *unscaled* ramp already sitting on that axis/group is perfectly
-        valid. This was reproduced on real hardware: a small residual XY
-        drift (sub-mm quantization noise left over from the previous
-        move's live position resync — see _sync_position_from_hardware's
-        docstring) was enough to cross _moved()'s epsilon and force this
-        move through the concurrent-pair path, but was negligible next to
-        a 170mm Z leg — k came out small enough that k * ref_accel
-        vanished in raw units. Rather than abort the whole move over a
-        duration-matching nicety, fall back to leaving this leg's ramp
-        exactly as it already was.
+        Args:
+            set_accel: Sets the acceleration.
+            set_decel: Sets the deceleration.
+            accel: Acceleration, in mm/s².
+            decel: Deceleration, in mm/s².
+            leg: Name of the axes, for the log.
+
+        Raises:
+            SnapMotionError: If the controller reports another error than 16 or 17, which
+                mean "0 or negative".
         """
         try:
             set_accel(accel)
@@ -1084,6 +1032,13 @@ class GCodeExecutor:
     def _begin_z_leg(
         self, move: GCodeMove, speed: Optional[float] = None, ramp: Optional[Tuple[float, float]] = None
     ) -> None:
+        """Start moving Z.
+
+        Args:
+            move: The move.
+            speed: Speed in mm/s. None uses the move's own.
+            ramp: Acceleration and deceleration to set first, in mm/s².
+        """
         speed = move.feed_mm_s if speed is None else speed
         if ramp is not None:
             accel, decel = ramp
@@ -1103,6 +1058,14 @@ class GCodeExecutor:
         speed: Optional[float] = None,
         already_elapsed_s: float = 0.0,
     ) -> None:
+        """Wait for Z.
+
+        Args:
+            move: The move.
+            current_pos: Position before the move, in mm.
+            speed: Speed in mm/s. None uses the move's own, or asks the controller.
+            already_elapsed_s: Seconds since the move began.
+        """
         distance = abs(move.target[2] - current_pos[2])
         speed = move.feed_mm_s if speed is None else speed
         if speed is None:
@@ -1116,7 +1079,11 @@ class GCodeExecutor:
         self._poll_axis_move_finished(self._z_axis, predicted_s=predicted_s)
 
     def _execute_z_leg(self, move: GCodeMove) -> None:
-        """Move Z alone via a single-axis command."""
+        """Move only Z, and wait for it.
+
+        Args:
+            move: The move.
+        """
         current_pos = self._current_pos
         self._begin_z_leg(move)
         self._poll_z_leg(move, current_pos)
@@ -1124,6 +1091,13 @@ class GCodeExecutor:
     def _begin_theta_leg(
         self, move: GCodeMove, speed: Optional[float] = None, ramp: Optional[Tuple[float, float]] = None
     ) -> None:
+        """Start moving Theta.
+
+        Args:
+            move: The move.
+            speed: Speed. None uses the move's own.
+            ramp: Acceleration and deceleration to set first.
+        """
         speed = move.feed_mm_s if speed is None else speed
         if ramp is not None:
             accel, decel = ramp
@@ -1143,6 +1117,14 @@ class GCodeExecutor:
         speed: Optional[float] = None,
         already_elapsed_s: float = 0.0,
     ) -> None:
+        """Wait for Theta.
+
+        Args:
+            move: The move.
+            current_theta: Theta before the move.
+            speed: Speed. None uses the move's own, or asks the controller.
+            already_elapsed_s: Seconds since the move began.
+        """
         distance = abs(move.theta - current_theta)
         speed = move.feed_mm_s if speed is None else speed
         if speed is None:
@@ -1152,7 +1134,11 @@ class GCodeExecutor:
         self._poll_axis_move_finished(self._theta_axis, predicted_s=predicted_s)
 
     def _execute_theta_leg(self, move: GCodeMove) -> None:
-        """Move Theta alone via a single-axis command."""
+        """Move only Theta, and wait for it.
+
+        Args:
+            move: The move.
+        """
         current_theta = self._current_theta
         self._begin_theta_leg(move)
         self._poll_theta_leg(move, current_theta)
@@ -1160,6 +1146,13 @@ class GCodeExecutor:
     def _begin_zt_leg(
         self, move: GCodeMove, speed: Optional[float] = None, ramp: Optional[Tuple[float, float]] = None
     ) -> None:
+        """Start moving Z and Theta together.
+
+        Args:
+            move: The move.
+            speed: Speed in mm/s. None uses the move's own.
+            ramp: Acceleration and deceleration to set first, in mm/s².
+        """
         self._init_theta_group()
         speed = move.feed_mm_s if speed is None else speed
         if ramp is not None:
@@ -1181,6 +1174,15 @@ class GCodeExecutor:
         speed: Optional[float] = None,
         already_elapsed_s: float = 0.0,
     ) -> None:
+        """Wait for Z and Theta.
+
+        Args:
+            move: The move.
+            current_pos: Position before the move, in mm.
+            current_theta: Theta before the move.
+            speed: Speed in mm/s. None uses the move's own, or asks the controller.
+            already_elapsed_s: Seconds since the move began.
+        """
         distance = _zt_distance(move, current_pos, current_theta)
         speed = move.feed_mm_s if speed is None else speed
         if speed is None:
@@ -1190,11 +1192,10 @@ class GCodeExecutor:
         self._poll_theta_group_move_finished(predicted_s=predicted_s)
 
     def _execute_zt_leg(self, move: GCodeMove) -> None:
-        """Move Z and Theta together via coordinated group.
+        """Move Z and Theta together, and wait for them.
 
-        Via their own coordinated group (`C<theta_group_index>`) — both live
-        on the responder node, so this group doesn't cross the node boundary
-        the X/Y group can't cross. See the module docstring.
+        Args:
+            move: The move.
         """
         current_pos = self._current_pos
         current_theta = self._current_theta
@@ -1204,6 +1205,13 @@ class GCodeExecutor:
     def _begin_xy_leg(
         self, move: GCodeMove, speed: Optional[float] = None, ramp: Optional[Tuple[float, float]] = None
     ) -> None:
+        """Start moving X and Y together.
+
+        Args:
+            move: The move.
+            speed: Speed in mm/s. None uses the move's own.
+            ramp: Acceleration and deceleration to set first, in mm/s².
+        """
         self._init_group()
         speed = move.feed_mm_s if speed is None else speed
         if ramp is not None:
@@ -1224,6 +1232,14 @@ class GCodeExecutor:
         speed: Optional[float] = None,
         already_elapsed_s: float = 0.0,
     ) -> None:
+        """Wait for X and Y.
+
+        Args:
+            move: The move.
+            current_pos: Position before the move, in mm.
+            speed: Speed in mm/s. None uses the move's own, or asks the controller.
+            already_elapsed_s: Seconds since the move began.
+        """
         distance = math.hypot(move.target[0] - current_pos[0], move.target[1] - current_pos[1])
         speed = move.feed_mm_s if speed is None else speed
         if speed is None:
@@ -1233,25 +1249,25 @@ class GCodeExecutor:
         self._poll_group_move_finished(predicted_s=predicted_s)
 
     def _execute_xy_leg(self, move: GCodeMove) -> None:
-        """Move X/Y via the commander-node coordinated group."""
+        """Move X and Y together, and wait for them.
+
+        Args:
+            move: The move.
+        """
         current_pos = self._current_pos
         self._begin_xy_leg(move)
         self._poll_xy_leg(move, current_pos)
 
     def _read_xy_speed(self) -> float:
-        """Return the X/Y group's currently configured SPD.
-
-        For restoring after _execute_concurrent_pair scales it down — see
-        that method.
-        """
+        """Return the controller's speed setting for X and Y, in mm/s."""
         self._init_group()
         return self._cmd.group_get_speed()
 
     def _read_responder_speed(self, responder: str) -> float:
-        """Return the responder leg's currently configured SPD.
+        """Return the controller's speed setting for Z, Theta or both.
 
-        Mirrors _read_xy_speed for the other side of
-        _execute_concurrent_pair.
+        Args:
+            responder: `"z"`, `"theta"` or `"z_theta"`.
         """
         if responder == "z":
             return self._cmd.get_speed(self._z_axis)
@@ -1261,28 +1277,33 @@ class GCodeExecutor:
         return self._theta_cmd.group_get_speed()
 
     def _read_xy_ramp(self) -> Tuple[float, float]:
-        """Return the X/Y group's currently configured (accel, decel).
-
-        For scaling down the other leg's ramp to match — see
-        _execute_concurrent_pair. Initializes the group first (lazily, like
-        every other XY-group access) since querying ACL/DCL before INI is
-        untested.
-        """
+        """Return the controller's acceleration and deceleration for X and Y, in mm/s²."""
         self._init_group()
         return self._cmd.group_get_accel(), self._cmd.group_get_decel()
 
     def _set_xy_ramp(self, accel: float, decel: float) -> None:
+        """Set the acceleration and deceleration for X and Y.
+
+        Args:
+            accel: Acceleration, in mm/s².
+            decel: Deceleration, in mm/s².
+        """
         self._cmd.group_set_accel(accel)
         self._cmd.group_set_decel(decel)
 
     def _set_xy_speed(self, speed: float) -> None:
+        """Set the speed for X and Y.
+
+        Args:
+            speed: Speed, in mm/s.
+        """
         self._cmd.group_set_speed(speed)
 
     def _read_responder_ramp(self, responder: str) -> Tuple[float, float]:
-        """Return the responder leg's currently configured (accel, decel).
+        """Return the controller's acceleration and deceleration for Z, Theta or both.
 
-        For whichever command shape `responder` names — mirrors
-        _read_xy_ramp for the other side of _execute_concurrent_pair.
+        Args:
+            responder: `"z"`, `"theta"` or `"z_theta"`.
         """
         if responder == "z":
             return self._cmd.get_accel(self._z_axis), self._cmd.get_decel(self._z_axis)
@@ -1292,6 +1313,13 @@ class GCodeExecutor:
         return self._theta_cmd.group_get_accel(), self._theta_cmd.group_get_decel()
 
     def _set_responder_ramp(self, responder: str, accel: float, decel: float) -> None:
+        """Set the acceleration and deceleration for Z, Theta or both.
+
+        Args:
+            responder: `"z"`, `"theta"` or `"z_theta"`.
+            accel: Acceleration, in mm/s².
+            decel: Deceleration, in mm/s².
+        """
         if responder == "z":
             self._cmd.set_accel(self._z_axis, accel)
             self._cmd.set_decel(self._z_axis, decel)
@@ -1303,6 +1331,12 @@ class GCodeExecutor:
             self._theta_cmd.group_set_decel(decel)
 
     def _set_responder_speed(self, responder: str, speed: float) -> None:
+        """Set the speed for Z, Theta or both.
+
+        Args:
+            responder: `"z"`, `"theta"` or `"z_theta"`.
+            speed: Speed, in mm/s.
+        """
         if responder == "z":
             self._cmd.set_speed(self._z_axis, speed)
         elif responder == "theta":
@@ -1311,75 +1345,22 @@ class GCodeExecutor:
             self._theta_cmd.group_set_speed(speed)
 
     def _execute_concurrent_pair(self, move: GCodeMove, responder: str) -> None:
-        """Fire the responder and commander legs as independent non-blocking BMTs.
+        """Move X/Y and Z/Theta at the same time, and wait for both.
 
-        Fire the responder leg (Z, Theta, or Z+Theta) and the commander
-        XY leg back-to-back, then poll both to completion.
+        The two are on different controller nodes, which cannot keep step with each other.
+        To finish together, the part with the shorter distance gets a proportionally lower
+        speed, acceleration and deceleration. These are put back afterwards, even if the move
+        fails.
 
-        Whichever leg travels *less* distance is scaled down — speed,
-        accel, and decel all multiplied by the same ratio `k` (its
-        distance divided by the longer leg's) — so both legs' trapezoidal
-        velocity profiles take exactly the same time: scaling every rate
-        by the same factor scales every phase's distance by that factor
-        but leaves every phase's *duration* unchanged (t = v/a and
-        v²/(2a) both cancel the common factor identically). The longer leg
-        keeps the nominal commanded feed rate and whatever accel/decel it
-        already had; the shorter leg's ramp is read fresh from the
-        controller and scaled from that reference, so both legs start
-        accelerating together, reach cruise together, and decelerate
-        together — not just start together like a naive same-speed pair
-        would (see the module docstring's "concurrent responder/commander
-        legs" note for why even this still isn't a guaranteed diagonal).
+        If the longer part's acceleration does not read back as positive, or the scaled one
+        rounds to 0, the move runs without matching the two.
 
-        The shorter leg's *own* pre-scaling SPD and ramp are read and
-        restored once both legs finish — this driver otherwise never
-        touches ACL/DCL/SPD (every other move leaves them at whatever the
-        controller already has), so a scaled-down value must not outlive
-        this one move. Left stale, it would silently slow every later move
-        on that axis (including how fast pause()/stop() can decelerate it)
-        until some future concurrent-pair move happened to overwrite it
-        again.
+        Args:
+            move: The move.
+            responder: Which of the others move: `"z"`, `"theta"` or `"z_theta"`.
 
-        The "nominal" speed the longer leg keeps and the shorter leg
-        scales from is the move's F word if it has one — if not (no F at
-        all), it's read live from whatever SPD the longer leg's axis/group
-        is currently configured at, so the legs still get duration-matched
-        instead of each running at its own independently-stale SPD (the
-        original bug this whole scheme exists to prevent, just triggered
-        by two different axes never having matched to begin with rather
-        than one drifting after a prior scaled move). The longer leg's own
-        SPD is never rewritten in this case — it's already exactly the
-        value just read, so leaving it alone is correct, not an oversight.
-
-        Skipped entirely (both legs left untouched, running at whatever
-        SPD/ACL/DCL each already has) if the reference leg's currently-
-        configured ACL/DCL reads back as 0 or negative (e.g. right after
-        group INI, before this session has ever set a ramp on it —
-        querying ACL/DCL immediately after INI is untested): scaling a
-        0-or-negative reference produces a 0-or-negative ACL/DCL for the
-        other leg, which the controller rejects outright (ASCII escape
-        codes 16/17, "User Accels/Decels 0 Or Negative").
-
-        The same escape can also happen with a perfectly valid positive
-        reference: if the *other* leg's real distance is tiny relative to
-        the reference leg's (a small residual XY drift next to a large Z
-        move, say), k comes out small enough that k * ref_accel/ref_decel
-        rounds to 0 once converted to raw controller units — the
-        controller rejects that leg's scaled ramp specifically, even
-        though the reference leg's own ramp was fine. See
-        _apply_scaled_ramp's docstring: each leg falls back to its own
-        pre-scaling ramp (not a whole-move abort) when that happens, so
-        this method's own duration-matching intent can silently degrade
-        to "both legs run, just not duration-matched" rather than
-        failing the move outright.
-
-        Restore failures are never silent (see _finish_ramp_restore and
-        _require_ramps_restored): each restore is attempted independently, a
-        failure raises RampRestoreError if the move itself succeeded (or is
-        attached as a note to the move's own error), and further motion is
-        refused until a retry succeeds. That refuse-until-restored policy is
-        a deliberate, conservative design choice — revisit it if bench use
-        shows these writes fail transiently and harmlessly.
+        Raises:
+            RampRestoreError: If the move finished but a setting could not be put back.
         """
         current_pos = self._current_pos
         current_theta = self._current_theta
@@ -1514,23 +1495,17 @@ class GCodeExecutor:
         restores: List[Tuple[str, Callable[[], None]]],
         body_exc: Optional[BaseException],
     ) -> None:
-        """Run each restore independently; surface any that fail, never hide the move's own error.
+        """Put settings back, trying each one even if another fails.
 
-        Every restore is attempted even if an earlier one fails — they touch
-        different registers, and stopping at the first would leave later ones
-        scaled for no reason. Whatever still fails is kept in
-        ``_pending_restores`` so the next execute() retries it and, until it
-        succeeds, refuses to move.
+        Failed ones are kept, to be tried again before the next program.
 
         Args:
-            restores: ``(description, write)`` pairs, in restore order.
-            body_exc: The exception the move itself raised, or None if it
-                completed. It stays the primary error: restore failures are
-                logged and attached to it as a note, and not raised over it.
+            restores: What is being put back, in words, and a function that does it.
+            body_exc: The error that the move ended with, or None. A failure here is then
+                added to it as a note.
 
         Raises:
-            RampRestoreError: If the move completed but a restore failed.
-                (Never raised while `body_exc` is propagating.)
+            RampRestoreError: If one fails and the move itself succeeded.
         """
         failed: List[Tuple[str, Callable[[], None], Exception]] = []
         for description, write in restores:
@@ -1557,22 +1532,16 @@ class GCodeExecutor:
 
     @property
     def ramp_restore_pending(self) -> bool:
-        """True while a failed ramp/speed restore is still outstanding.
-
-        While True, execute() refuses to start motion (see
-        retry_ramp_restore()).
-        """
+        """True if a temporary speed or acceleration setting has not been undone."""
         return bool(self._pending_restores)
 
     def retry_ramp_restore(self) -> bool:
-        """Re-send every ramp/speed restore that previously failed.
+        """Try again to undo temporary speed and acceleration settings.
 
-        Writes controller registers only — it commands no motion, so it is safe
-        to call while halted or from a recovery script. execute() calls it
-        automatically before each run.
+        This changes settings only and moves nothing, so it is safe while halted.
 
         Returns:
-            True if nothing is pending afterwards, False if any write still fails.
+            True if nothing is left to undo.
         """
         still_pending: List[Tuple[str, Callable[[], None]]] = []
         for description, write in self._pending_restores:
@@ -1585,18 +1554,10 @@ class GCodeExecutor:
         return not still_pending
 
     def _require_ramps_restored(self) -> None:
-        """Refuse to start motion while a ramp/speed restore is unresolved.
-
-        Design choice worth revisiting after hardware use: this *refuses*
-        motion, rather than only warning. It is the conservative reading of
-        the safety hierarchy — a stuck-low ACL/DCL silently lengthens how
-        far pause()/stop() coast — but it also means one dropped write can
-        block a run until retry_ramp_restore() succeeds. If bench use shows
-        such writes are routinely transient and harmless, relaxing this to
-        log-and-retry is a one-line change here.
+        """Undo leftover settings, or refuse to go on.
 
         Raises:
-            RampRestoreError: If a retry of the outstanding restores fails.
+            RampRestoreError: If one still cannot be undone.
         """
         if self._dry_run or not self._pending_restores:
             return
@@ -1610,14 +1571,17 @@ class GCodeExecutor:
             )
 
     def _describe_linear(self, move: GCodeMove, touches_xy: bool, responder: str) -> str:
-        """Render the ASCII commands _execute_linear would send, for dry-run logging.
+        """Describe the commands that a move sends, for the log.
 
-        For a concurrent pair (touches_xy and responder != "none"), the
-        real execute() scales one leg's speed/ramp down using a value read
-        live from the controller (see _execute_concurrent_pair) — dry-run
-        never touches hardware, so it can't reproduce that read, and shows
-        the plain nominal feed rate on both legs with a note that the real
-        run will differ.
+        Values are in mm, and not in the controller units that are really sent.
+
+        Args:
+            move: The move.
+            touches_xy: Whether X or Y moves.
+            responder: Which others move, as returned by `_leg_kinds()`.
+
+        Returns:
+            The commands, separated by semicolons.
         """
         parts = []
         if responder == "z":
@@ -1647,23 +1611,15 @@ class GCodeExecutor:
     def _poll_group_move_finished(
         self, timeout_s: Optional[float] = None, predicted_s: float = 0.0
     ) -> None:
-        """Block until the X/Y group's move-finished flag is set, aborting the move on timeout.
-
-        Polls sparsely via commands.poll_until_move_finished — querying
-        C<n> MIF in a tight loop during group interpolation is what
-        destabilized this controller; see that function's module note.
+        """Wait for X and Y, and abort them if they take too long.
 
         Args:
-            timeout_s: Maximum seconds to wait before aborting. Defaults
-                to poll_until_move_finished's own predicted-duration-scaled
-                timeout when omitted — see that function's docstring.
-            predicted_s: Expected move duration, slept through before the
-                first query (see _predicted_move_s).
+            timeout_s: Seconds to wait. None derives it from `predicted_s`.
+            predicted_s: How long the move should take, in seconds.
 
         Raises:
-            SnapMotionError: If the move hasn't finished within
-                `timeout_s`. The in-progress group move is aborted
-                (`group_abort()`) before raising.
+            SnapMotionError: If they took too long.
+            MotionHalted: If the gantry is halted.
         """
         if not poll_until_move_finished(
             self._cmd.group_move_is_finished, predicted_s=predicted_s, timeout_s=timeout_s,
@@ -1678,16 +1634,15 @@ class GCodeExecutor:
     def _poll_theta_group_move_finished(
         self, timeout_s: Optional[float] = None, predicted_s: float = 0.0
     ) -> None:
-        """Block until the Z/Theta group's move-finished flag is set, aborting the move on timeout.
+        """Wait for Z and Theta, and abort them if they take too long.
 
-        Mirrors _poll_group_move_finished, against `theta_cmd` instead of
-        `cmd` — same sparse-polling discipline, same reason, same
-        `timeout_s` default.
+        Args:
+            timeout_s: Seconds to wait. None derives it from `predicted_s`.
+            predicted_s: How long the move should take, in seconds.
 
         Raises:
-            SnapMotionError: If the move hasn't finished within
-                `timeout_s`. The in-progress group move is aborted
-                (`group_abort()`) before raising.
+            SnapMotionError: If they took too long.
+            MotionHalted: If the gantry is halted.
         """
         if not poll_until_move_finished(
             self._theta_cmd.group_move_is_finished, predicted_s=predicted_s, timeout_s=timeout_s,
@@ -1702,18 +1657,16 @@ class GCodeExecutor:
     def _poll_axis_move_finished(
         self, axis: Axis, timeout_s: Optional[float] = None, predicted_s: float = 0.0
     ) -> None:
-        """Block until a single axis's move-finished flag is set, aborting the move on timeout.
+        """Wait for one axis, and abort it if it takes too long.
 
-        Used for the independent Z and Theta legs. Polls sparsely for the
-        same reason as the group pollers (see commands.py) — single-axis
-        polling was never shown to destabilize the controller the way
-        group polling was, but there's no reason to query harder than
-        needed. Same `timeout_s` default as the group pollers.
+        Args:
+            axis: The axis.
+            timeout_s: Seconds to wait. None derives it from `predicted_s`.
+            predicted_s: How long the move should take, in seconds.
 
         Raises:
-            SnapMotionError: If the move hasn't finished within
-                `timeout_s`. The in-progress move is aborted
-                (`abort(axis)`) before raising.
+            SnapMotionError: If it took too long.
+            MotionHalted: If the gantry is halted.
         """
         if not poll_until_move_finished(
             lambda: self._cmd.move_is_finished(axis), predicted_s=predicted_s, timeout_s=timeout_s,
@@ -1726,16 +1679,17 @@ class GCodeExecutor:
             )
 
     def _execute_home(self, move: GCodeMove) -> None:
-        """Run a G28 HOME move: confirm, then delegate to HomingProcedure.home_all().
+        """Home all axes.
 
-        This blocks the caller for as long as home_all() takes. On success,
-        `_current_pos` is set to the move's target (the conventional
-        origin from GCodeParser._g28), not read back from hardware.
+        Afterwards the position is taken to be 0, 0, 0, although each axis comes to rest a
+        little away from its switch.
+
+        Args:
+            move: The step.
 
         Raises:
-            GCodeExecutionAborted: If confirm_cb rejects this move.
-            GCodeError: If no HomingProcedure was configured, or if
-                home_all() reports failure.
+            GCodeExecutionAborted: If the callback declines it.
+            GCodeError: If homing is not configured or fails.
         """
         if not self._confirm(move):
             raise GCodeExecutionAborted(f"aborted by confirm_cb: {move.source_line!r}")
@@ -1751,10 +1705,13 @@ class GCodeExecutor:
         self._current_pos = move.target if move.target is not None else (0.0, 0.0, 0.0)
 
     def _execute_dwell(self, move: GCodeMove) -> None:
-        """Run a G4 DWELL move by sleeping for `move.dwell_s` seconds (0 if unset).
+        """Wait, without asking for confirmation.
 
-        This is not confirmed via confirm_cb — dwells are treated as
-        harmless and always proceed.
+        Args:
+            move: The step.
+
+        Raises:
+            MotionHalted: If the gantry is halted meanwhile.
         """
         if self._dry_run:
             logger.info("[dry-run] dwell %.3fs", move.dwell_s or 0.0)
@@ -1763,16 +1720,13 @@ class GCodeExecutor:
         _sleep_checking_halt(move.dwell_s or 0.0, self._check_halt if self._guard else None)
 
     def _execute_pause(self, move: GCodeMove) -> None:
-        """Run an M0/M1 PAUSE move: entirely delegated to confirm_cb.
+        """Ask for confirmation. Without a callback, this does nothing.
 
-        There is no hardware command for a "pause" — this move exists only
-        so confirm_cb gets a chance to block execution (e.g. to prompt an
-        operator) before continuing to the next move.
+        Args:
+            move: The step.
 
         Raises:
-            GCodeExecutionAborted: If confirm_cb is set and rejects this
-                pause. If no confirm_cb is configured, the pause is a
-                silent no-op and execution continues immediately.
+            GCodeExecutionAborted: If the callback declines.
         """
         if not self._confirm(move):
             raise GCodeExecutionAborted(f"paused/aborted by confirm_cb: {move.source_line!r}")

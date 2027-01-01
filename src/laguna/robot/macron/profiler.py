@@ -1,18 +1,12 @@
-"""Topographic profiler: thin coordinator over the gantry's own agent connection.
+"""Records a rangefinder profile while the gantry moves along one axis.
 
-Scans now run entirely inside gantry_agent.py (see pi_bridge.py /
-gantry_agent.py) — the same persistent Pi-side process that already handles
-interactive axis commands, on a background thread with a live STOP path.
-This class no longer deploys a separate script, opens a second SSH session
-for the scan itself, or disconnects/reconnects the gantry agent around a
-scan — it just calls start_scan()/wait_for_scan_result()/stop_scan() on the
-already-connected gantry.connection, and retrieves the resulting CSV (which
-still lives on the Pi's disk) via a small dedicated SFTP session.
+The pass runs on the Raspberry Pi beside the controller. It starts the move, reads the
+sensor as fast as it can (measured at about 380 Hz), and writes a CSV file, which is
+then copied here. The position of each sample is calculated from its time and the
+commanded speed. It is not measured.
 
-OD2000 data collection uses HTTP polling (pdin/getdata over a persistent
-connection), not MQTT — confirmed on hardware 2026-07-28 that polling
-achieves ~380 Hz vs. the ~2 Hz ceiling of the AL1342's MQTT timer-push
-mechanism. See docs/MQTT_AL1342_SETUP.md for the investigation.
+`FlumeLab.acquire_scan()` is the usual way to run one. `orient_profile()` turns the
+result into coordinates in the experiment frame.
 """
 
 from __future__ import annotations
@@ -51,7 +45,13 @@ _CALIBRATION_RAW_COLUMN = {
 
 @dataclass
 class ProfileResult:
-    """Result of a topographic scan pass."""
+    """A recorded profile.
+
+    Attributes:
+        path: The CSV file.
+        metadata: Facts about the pass, such as the axis, speed and sample count.
+        df: The samples as a pandas `DataFrame`, or None if the file could not be read.
+    """
 
     path: Path
     metadata: Dict[str, Any]
@@ -59,28 +59,7 @@ class ProfileResult:
 
 
 class TopographicProfiler:
-    """Orchestrates a topographic scan via the gantry's own agent connection.
-
-    Args:
-        gantry: GantryController whose connection is a PiGantryConnection
-            (or compatible — must expose start_scan/stop_scan/
-            wait_for_scan_result). Must already be connected.
-        pi_host: Hostname of the Pi (e.g., 'red.lab') — used only for the
-            SFTP session that retrieves the result CSV.
-        pi_user: SSH username on the Pi.
-        pi_key: Path to SSH private key (optional).
-        pdin_port: IO-Link port number the rangefinder (or, for
-            sensor="wtt12l_powerprox", the DP4200 bridge it's wired
-            through) is on (1–8).
-        al1342_host: AL1342 IP address (raw IP, not hostname — the AL1342
-            has no DNS resolution of its own; the Pi polls it directly).
-        output_dir: Local directory where retrieved CSVs are saved.
-        sensor: "od2000" (default) or "wtt12l_powerprox" — passed through
-            to gantry_agent.py via start_scan(); see its SENSOR_DECODERS
-            and docs/WTT12L_POWERPROX_SETUP.md. Fixed for this profiler's
-            lifetime, same as pdin_port — construct a second
-            TopographicProfiler if you need to scan with both sensors.
-    """
+    """Runs rangefinder passes on a gantry that is connected through the Pi."""
 
     def __init__(
         self,
@@ -93,17 +72,21 @@ class TopographicProfiler:
         output_dir: str = "/tmp",
         sensor: str = "od2000",
     ):
-        """Initialize the topographic profiler.
+        """Prepare without moving anything.
 
         Args:
-            gantry: GantryController whose connection is a PiGantryConnection.
-            pi_host: Hostname of the Pi (e.g., 'red.lab').
-            pi_user: SSH username on the Pi.
-            pi_key: Path to SSH private key (optional).
-            pdin_port: IO-Link port number (1–8).
-            al1342_host: AL1342 IP address.
-            output_dir: Local directory where retrieved CSVs are saved.
-            sensor: "od2000" (default) or "wtt12l_powerprox".
+            gantry: The gantry. Its connection must be a `PiGantryConnection`.
+            pi_host: Host name of the Pi, for copying the files.
+            pi_user: User name on the Pi.
+            pi_key: Path of the SSH key. None uses the SSH agent or default keys.
+            pdin_port: Port of the IO-Link master that the sensor is on, 1 to 8.
+            al1342_host: IP address of the AL1342 IO-Link master, as seen from the Pi.
+            output_dir: Directory on this computer for the files.
+            sensor: `"od2000"`, or `"wtt12l_powerprox"` for the WTT12L's analog output
+                read through a DP4200.
+
+        Raises:
+            ValueError: If `al1342_host` is empty.
         """
         if not al1342_host:
             raise ValueError("al1342_host must be specified")
@@ -122,35 +105,33 @@ class TopographicProfiler:
         end_mm: float,
         feed_rate_mm_s: float,
     ) -> ProfileResult:
-        """Run a topographic scan pass and return the profile.
+        """Record one pass from the present position. Blocks until it is done.
 
-        Blocks until the scan completes (or errors). Call stop() from
-        another thread to cancel it early — the agent still finishes
-        normally through the same completion path, just with fewer samples.
+        The path is checked against the fences first. If the pass is halted or fails, what
+        was recorded is kept, and the error message says where.
 
-        The pass is fence-checked (GantryController.plan_scan_move) and
-        refused under safe_mode or a halt before scan_start is sent. If a
-        pause/stop/estop cuts it short, or the agent fails mid-pass, the
-        samples collected so far are still retrieved to disk — then
-        MotionHalted/RuntimeError is raised, so the pass is not mistaken
-        for a complete one and gets re-run.
+        Warning:
+            This moves the gantry. It refuses in `safe_mode`.
+
+            The Pi uses a fixed 15 mm per controller unit and no coordinate offset. On an
+            axis with another scale, such as Z, or with an offset, the real path differs
+            from `end_mm` and from the path that was checked against the fences.
 
         Args:
-            axis: BLC axis prefix, e.g. 'A1' for axis 1.
-            end_mm: Target position in mm (absolute).
-            feed_rate_mm_s: Constant slew speed in mm/s.
+            axis: The axis as the controller names it, such as `"A1"`.
+            end_mm: End position, in mm.
+            feed_rate_mm_s: Speed, in mm/s.
 
         Returns:
-            ProfileResult with path, metadata, and loaded DataFrame.
+            The recorded profile.
 
         Raises:
-            RuntimeError: If the agent reports a scan error (any partial
-                CSV is retrieved first; its path is in the message).
-            MotionHalted: If the gantry is halted, or a halt cut the pass
-                short (the partial CSV is retrieved first).
-            FenceViolation: If the pass would enter an exclusion zone.
-            SnapMotionError: If scan_start is rejected (safe_mode, or a
-                scan is already in progress).
+            ImportError: If pandas is not installed.
+            MotionBusyError: If something else is using the gantry.
+            FenceViolation: If the path enters a fence.
+            SnapMotionError: If the gantry cannot move or the Pi does not answer.
+            MotionHalted: If the gantry is or was halted. Run the pass again.
+            RuntimeError: If the pass failed on the Pi.
         """
         try:
             import pandas as pd  # type: ignore[import]
@@ -241,11 +222,10 @@ class TopographicProfiler:
         return ProfileResult(path=local_csv, metadata=metadata, df=df)
 
     def stop(self) -> None:
-        """Cancel the currently running scan.
+        """End a running pass early. `scan()` then returns what was recorded so far.
 
-        Safe to call from another thread while scan() is blocked in
-        wait_for_scan_result() — the agent's BST-on-cancel path still ends
-        with a normal scan_done message.
+        Call it from another thread. The gantry's own `pause()` and `stop()` also end a pass,
+        but make `scan()` raise.
         """
         self._gantry.connection.stop_scan()
 
@@ -254,22 +234,18 @@ class TopographicProfiler:
     # ------------------------------------------------------------------
 
     def _sftp_retrieve(self, remote_csv: str, local_csv: Path, remote_meta: str, local_meta: Path) -> None:
-        """Retrieve the CSV and metadata files from the Pi via SFTP.
+        """Copy the files of a pass from the Pi.
 
-        Retrieves CSV from remote Pi disk to local path. Attempts best-effort
-        retrieval of metadata sidecar; its absence is not fatal. Uses a small,
-        dedicated SFTP session separate from the gantry's own persistent agent
-        connection, which is reserved for the JSON command/scan protocol.
+        A missing metadata file is ignored.
 
         Args:
-            remote_csv: Remote path to CSV file on Pi.
-            local_csv: Local path to save CSV file.
-            remote_meta: Remote path to metadata file on Pi.
-            local_meta: Local path to save metadata file.
+            remote_csv: The CSV file on the Pi.
+            local_csv: Where to put it.
+            remote_meta: The metadata file on the Pi.
+            local_meta: Where to put it.
 
         Raises:
             ImportError: If paramiko is not installed.
-            OSError: If SFTP retrieval fails.
         """
         try:
             import paramiko  # type: ignore[import]
@@ -300,31 +276,20 @@ class TopographicProfiler:
 def recompute_positions(
     csv_path: Union[str, Path], meta_path: Union[str, Path, None] = None
 ) -> "pd.DataFrame":
-    """Re-derive a saved scan's ``pos_mm`` from its raw timestamps and sidecar.
+    """Calculate the positions of a saved pass again, from its metadata.
 
-    Scans written before 2026-10-08 labelled every sample as if the axis had
-    moved in the positive direction, so any scan toward *lower* positions has a
-    ``pos_mm`` column mirrored about its start point (it increased from the
-    start instead of decreasing). The raw samples and their timestamps were
-    recorded correctly, and the ``_meta.json`` sidecar holds the start, end,
-    speed, acceleration and move-start time, so the positions can be rebuilt
-    exactly as the agent now computes them. Nothing is overwritten: the
-    corrected frame is returned and the file on disk is left alone.
-
-    Forward scans come back unchanged, apart from the sub-millimetre
-    acceleration-ramp offset the old formula also left out.
+    Use it for passes toward lower positions that were recorded before 2026-10-08. Their
+    `pos_mm` is mirrored about the starting point. The files are not changed.
 
     Args:
-        csv_path: A profile CSV written by the gantry agent.
-        meta_path: Its sidecar. Defaults to the CSV path with ``.csv`` replaced
-            by ``_meta.json``.
+        csv_path: The CSV file.
+        meta_path: The metadata file. None looks for `_meta.json` beside the CSV.
 
     Returns:
-        The CSV as a DataFrame with ``pos_mm`` recomputed.
+        The samples, with corrected `pos_mm`.
 
     Raises:
-        FileNotFoundError: If the CSV or its sidecar is missing.
-        ValueError: If the sidecar lacks a field the position needs.
+        ValueError: If the metadata lacks a needed value.
     """
     import json
 
@@ -361,66 +326,31 @@ def orient_profile(
     gantry_start: Optional[Sequence[float]] = None,
     output: Optional[Union[str, Path]] = None,
 ) -> Any:
-    """Place a rangefinder transect's raw samples in experiment coordinates.
+    """Place the samples of a pass in the experiment frame.
 
-    Explicit and separate from acquisition — the same raw CSV can be
-    re-oriented against a different calibration (or none) without
-    re-scanning, since fitting a calibration is often done well after the
-    fact. Raw columns are left untouched; ``experiment_x_mm``/``y_mm``/
-    ``z_mm`` (and, if a calibration applies, ``height_mm``) are appended.
-
-    Named distinctly from :func:`~laguna.frames.orient_scan`, its Gocator
-    counterpart — same purpose and call shape (raw object in, same type
-    out, optional file `output`), but importing both under the same name
-    in one script forced an ``as`` alias every time, which is exactly the
-    kind of friction a name should not create.
-
-    Both OD2000 and WTT12L are mounted with a pure translation offset (no
-    rotation — see ``frames.instruments.<name>``) and aren't carried on the
-    Z arm, so only X/Y actually move with the gantry; Z is a constant
-    mount offset plus whatever calibration resolves. Each sample's local
-    point is therefore ``(0, 0, height_mm)`` — the sensor has no lateral
-    extent of its own — run through the same ``FrameRegistry.to_experiment()``
-    machinery ``orient_scan()`` uses for the Gocator, just per-scalar-sample
-    instead of per-grid-cell.
+    Adds the columns `experiment_x_mm`, `experiment_y_mm` and `experiment_z_mm`, and with a
+    calibration also `height_mm`. Without a calibration, `experiment_z_mm` is only the
+    instrument's mounting height and says nothing about the surface.
 
     Args:
-        result: A ProfileResult. ``FlumeLab.acquire_scan()`` writes
-            ``gantry_axis``/``gantry_start`` into both the returned
-            in-memory metadata and the CSV's ``_meta.json`` sidecar, so a
-            ProfileResult reconstructed from disk in a later session
-            (``ProfileResult(path=csv_path, metadata=json.loads(...))``,
-            reading the *parsed* sidecar, not its path) still carries them.
-            Scans made before this fix won't have them in the sidecar —
-            pass `axis`/`gantry_start` explicitly for those.
-        instrument: Instrument key ("od2000" or "wtt12l") — selects both the
-            frame offset and which raw column a calibration fits against.
-        frames: The lab's FrameRegistry.
-        calibration: Fitted LinearCalibration to use. Takes precedence over
-            `config`'s calibration_file if both are given.
-        config: The instrument's own config section (e.g.
-            ``lab.config.get("od2000")``) — if `calibration` is omitted,
-            its ``calibration_file`` key is loaded automatically, same as
-            ``RangefinderSubsystem`` does for the live-reading path. Omit
-            both `calibration` and `config` to place samples at the
-            gantry/mount position with no height correction — Z then
-            reflects only the constant mount offset, not a real height.
-        axis: Overrides ``result.metadata["gantry_axis"]``.
-        gantry_start: Overrides ``result.metadata["gantry_start"]``.
-        output: Optional CSV path to write the augmented DataFrame to. If
-            omitted, nothing is written — the original CSV is never modified
-            in place, so a different calibration can always be tried again
-            from the same raw data.
+        result: The pass.
+        instrument: Name of the rangefinder in the `frames` section.
+        frames: The rig's coordinate frames, such as `lab.frames`.
+        calibration: Converts the sensor's reading to a height.
+        config: The instrument's configuration section. Its `calibration_file` is used
+            if `calibration` is not given.
+        axis: The axis of the pass, `"X"`, `"Y"` or `"Z"`. None takes it from the
+            metadata.
+        gantry_start: Gantry position at the start of the pass, in mm. None takes it from
+            the metadata.
+        output: CSV file to write the result to.
 
     Returns:
-        The DataFrame with orientation (and, if calibrated, height) columns
-        appended.
+        A new `DataFrame`. `result` is not changed.
 
     Raises:
-        ValueError: If gantry_axis/gantry_start aren't available (from
-            metadata or the axis/gantry_start args), the axis isn't X/Y/Z,
-            the CSV lacks the columns needed (pos_mm, or calibration's raw
-            column), or no DataFrame can be loaded.
+        ValueError: If the axis or starting position is not known, or a needed column is
+            missing.
     """
     import numpy as np
     import pandas as pd

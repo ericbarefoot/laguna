@@ -1,33 +1,15 @@
-"""Homing procedure for the Macron gantry, by software-polling the home/limit switch.
+"""Finds the gantry's home and limit switches by driving into them slowly.
 
-Originally designed around the Snap2Motion hardware capture-latch
-(SCS/SCT/AIC/CAT/CAP) for sub-millisecond, interrupt-timestamped zeroing.
-Abandoned 2026-08-25: the vendor's own ASCII reference (SCS's parameter
-table) shows the capture source can only be a front-encoder channel (A/B/
-Index) or an "Option N Index" pulse from an expansion card — never an
-arbitrary native INB digital input, which is how every home/limit switch
-on this machine is wired (see IOMap in commands.py). Confirmed on
-hardware: axis A2 (Y) rejects SCS with every parameter value, including
-ones the vendor's own table lists as valid, with an escape code (14) that
-isn't in the vendor's documented escape table at all — almost certainly
-custom to this machine's compiled DSM program, not something we can
-reason about from outside it. Pending word from the vendor. Until then,
-homing here just jogs and polls read_home_switch()/read_limit_switch() in
-software — the zeroing position is only as accurate as poll_interval_s
-allows, not hardware-latched.
+Homing moves an axis toward its home switch, asks the controller over and over
+whether the switch has triggered, and makes that position 0. Because this is done
+in software, the zero is only as exact as the time between two readings. At the
+default 10 mm/s that is around 1 mm. The switches are not wired to inputs that the
+controller's own position capture can use.
 
-Sequence per axis:
-  1. Disengage brake (Y and Z only)
-  2. If the switch is already tripped, jog away first
-  3. Begin slow jog toward the switch
-  4. Poll the switch (INB) until it trips
-  5. Controlled stop (BST), wait for move finished
-  6. Zero relative to the position read at the moment of detection
-  7. Move to standoff distance
-  8. Leave brakes disengaged (caller decides when to re-engage)
-
-Z homes first — it moves up before XY search, preventing the instrument
-from crashing into the bed during lateral homing moves.
+Warning:
+    Homing ignores fences, because positions mean nothing before it. Clear the
+    path by eye. Start it from `GantryController.home()`, which respects
+    `safe_mode` and halts. Brakes stay released afterwards.
 """
 
 from __future__ import annotations
@@ -54,7 +36,17 @@ BRAKE_RELEASE_SETTLE_S = 0.5
 
 @dataclass
 class AxisHomingConfig:
-    """Per-axis homing parameters."""
+    """Home switch of one axis.
+
+    Attributes:
+        input_index: Digital input that the switch is wired to.
+        trip_on_high: True if the input reads high when the switch is triggered. The
+            switches on this machine read low, and `GantryController.from_config()`
+            defaults to False accordingly.
+        homing_direction: -1 if the switch is at the negative end, or 1 if it is at
+            the positive end.
+        max_travel_mm: Full travel of the axis, in mm. Decides how long to search.
+    """
     input_index: int                    # INB index of this axis's home/limit switch
     trip_on_high: bool = True           # True = switch reads HIGH when triggered; False = LOW
     homing_direction: float = -1.0      # -1 = jog toward negative limit (usual); +1 if inverted
@@ -67,7 +59,22 @@ class AxisHomingConfig:
 
 @dataclass
 class HomingConfig:
-    """Full homing configuration for all axes."""
+    """Settings for homing.
+
+    Attributes:
+        homing_speed: Speed of the search, in mm/s. Faster is less exact.
+        standoff_distance: How far from the switch to come to rest, in mm.
+        poll_interval_s: Seconds between readings of the switch.
+        switch_read_timeout_s: Seconds to wait for one reading. The axis moves
+            unwatched while waiting, so this is short.
+        timeout_margin: Factor on the time needed to cover the axis's full travel.
+        timeout_slack_s: Seconds added to that.
+        default_timeout_s: Seconds to search if the axis's travel is not known.
+        backoff_timeout_s: Seconds allowed for stopping and for short moves.
+        home_order: The axes to home, in order. Z goes first, to get the instruments
+            out of the way before X and Y move.
+        axis_configs: Home switch of each axis. Needed for every axis being homed.
+    """
     homing_speed: float = 10.0          # mm/s — slow enough to stop cleanly
     standoff_distance: float = 5.0      # mm to back off after zeroing
     poll_interval_s: float = 0.05       # 50 ms between switch polls
@@ -95,18 +102,26 @@ class HomingConfig:
     axis_configs: dict[Axis, AxisHomingConfig] = field(default_factory=dict)
 
     def axis_config(self, axis: Axis) -> Optional[AxisHomingConfig]:
-        """Get the homing config for a specific axis.
+        """Look up an axis's home switch.
 
         Args:
-            axis: The axis to look up.
+            axis: The axis.
 
         Returns:
-            The AxisHomingConfig for this axis, or None if not configured.
+            Its configuration, or None.
         """
         return self.axis_configs.get(axis)
 
     def search_timeout_s(self, axis_config: AxisHomingConfig) -> float:
-        """How long a switch search on this axis may take before it's declared a failure."""
+        """Decide how long to search for an axis's switch.
+
+        Args:
+            axis_config: The axis's home switch.
+
+        Returns:
+            Seconds, from the axis's full travel and the homing speed. If the travel is
+            unknown, `default_timeout_s`.
+        """
         if axis_config.max_travel_mm is None or self.homing_speed <= 0:
             return self.default_timeout_s
         return (
@@ -116,12 +131,18 @@ class HomingConfig:
 
 
 class HomingFailed(RuntimeError):
-    """Homing did not complete; the message names the axis and the cause."""
+    """Raised when `GantryController.home()` did not home every axis."""
 
 
 @dataclass
 class HomingResult:
-    """Result of a homing sequence execution."""
+    """Outcome of `HomingProcedure.home_all()`.
+
+    Attributes:
+        success: Whether every axis was homed.
+        axis_results: Final position of each homed axis, in mm, by axis name.
+        error: What went wrong, or None.
+    """
 
     success: bool
     axis_results: dict[str, float]  # axis name → final standoff position
@@ -129,12 +150,12 @@ class HomingResult:
 
 
 class HomingProcedure:
-    """Executes the homing sequence against the controller.
+    """Homes axes and locates limit switches.
 
-    Args:
-        cmd:      Active MMCCommands instance (connection must already be open).
-        config:   HomingConfig with per-axis switches and motion parameters.
-        io_map:   IOMap for brake control. Defaults to standard pin mapping.
+    If anything goes wrong while an axis is moving, the axis is aborted.
+
+    Call these through `GantryController`. Used directly, they ignore `safe_mode`,
+    halts and anything else that is using the gantry.
     """
 
     def __init__(
@@ -143,12 +164,13 @@ class HomingProcedure:
         config: HomingConfig,
         io_map: Optional[IOMap] = None,
     ):
-        """Initialize the homing procedure.
+        """Prepare without moving anything.
 
         Args:
-            cmd: Active MMCCommands instance (connection must already be open).
-            config: HomingConfig with per-axis switches and motion parameters.
-            io_map: IOMap for brake control. Defaults to standard pin mapping.
+            cmd: Command interface to the controller.
+            config: Homing settings.
+            io_map: Wiring of the brakes and limit switches. None uses the default
+                `IOMap`.
         """
         self._cmd = cmd
         self._config = config
@@ -162,12 +184,21 @@ class HomingProcedure:
     # ------------------------------------------------------------------
 
     def home_axis(self, axis: Axis) -> float:
-        """Home a single axis. Returns the standoff position after homing.
+        """Home one axis, which makes its switch the new zero.
+
+        Releases the brake if there is one, backs away if the switch is already triggered,
+        searches for it, and comes to rest `standoff_distance` from it. Blocks until done.
+
+        Args:
+            axis: The axis to home.
+
+        Returns:
+            The axis's final position, in mm.
 
         Raises:
-            ValueError: If no AxisHomingConfig is set for this axis — there
-                is no other way to know which INB bit to poll.
-            SnapMotionError: On timeout or connection failure.
+            ValueError: If the axis has no home switch configured.
+            SnapMotionError: If the switch is not found in time or the link fails.
+            MotionHalted: If the gantry is halted meanwhile.
         """
         cfg = self._config
         ax_cfg = cfg.axis_config(axis)
@@ -187,7 +218,16 @@ class HomingProcedure:
             return self._home_axis_moving(axis, ax_cfg, is_tripped)
 
     def _home_axis_moving(self, axis: Axis, ax_cfg: AxisHomingConfig, is_tripped) -> float:
-        """The motion part of home_axis(); any failure in here stops the axis."""
+        """Do the part of `home_axis()` in which the axis moves.
+
+        Args:
+            axis: The axis to home.
+            ax_cfg: Its home switch.
+            is_tripped: Returns True if the switch is triggered.
+
+        Returns:
+            The axis's final position, in mm.
+        """
         cfg = self._config
         self._backoff_if_already_tripped(axis, is_tripped, ax_cfg.homing_direction)
 
@@ -233,23 +273,29 @@ class HomingProcedure:
         return final_pos
 
     def locate_limit_switch(self, axis: Axis) -> float:
-        """Jog toward and record this axis's limit switch position.
+        """Find the limit switch at the far end of an axis, to measure its travel.
 
-        Unlike home_axis(), this does not re-zero the axis — it reports
-        the limit switch's position in the current (already-homed)
-        coordinate frame, then backs off by standoff_distance so the axis
-        isn't left resting against the hard stop. The returned value is
-        the trip position itself, not the post-backoff resting position.
+        Home the axis first, so that the result is relative to the home switch. The zero is
+        not changed. Blocks until done, and leaves the axis `standoff_distance` from the
+        switch.
 
-        Reuses this axis's AxisHomingConfig: jogs in the opposite
-        direction from homing_direction (the limit switch is assumed to
-        sit at the far travel extreme from the home switch) and assumes
-        the same trip polarity (trip_on_high) as the home switch — both
-        unconfirmed assumptions until verified on hardware.
+        Warning:
+            This assumes that the limit switch is at the opposite end from the home switch
+            and triggers on the same level. If either is wrong, the axis runs until it
+            hits something or the search times out. Watch it, with a hand on the
+            emergency stop.
+
+        Args:
+            axis: The axis to search along.
+
+        Returns:
+            Position of the switch, in mm.
 
         Raises:
-            ValueError: If no AxisHomingConfig is set for this axis.
-            SnapMotionError: On timeout or connection failure.
+            ValueError: If the axis has no home switch configured, or `IOMap` has no limit
+                switch for it.
+            SnapMotionError: If the switch is not found in time or the link fails.
+            MotionHalted: If the gantry is halted meanwhile.
         """
         cfg = self._config
         ax_cfg = cfg.axis_config(axis)
@@ -273,7 +319,17 @@ class HomingProcedure:
     def _locate_limit_switch_moving(
         self, axis: Axis, direction: float, is_tripped, ax_cfg: AxisHomingConfig
     ) -> float:
-        """The motion part of locate_limit_switch(); any failure in here stops the axis."""
+        """Do the part of `locate_limit_switch()` in which the axis moves.
+
+        Args:
+            axis: The axis to search along.
+            direction: Direction to search in, -1 or 1.
+            is_tripped: Returns True if the switch is triggered.
+            ax_cfg: The axis's home switch, used for its travel.
+
+        Returns:
+            Position of the switch, in mm.
+        """
         cfg = self._config
         self._backoff_if_already_tripped(axis, is_tripped, direction)
 
@@ -298,10 +354,13 @@ class HomingProcedure:
         return trip_pos
 
     def home_all(self) -> HomingResult:
-        """Home all axes in the configured order (default: Z, X, Y).
+        """Home every axis in `HomingConfig.home_order`, stopping at the first failure.
 
-        Stops and returns a failure result on the first axis that fails rather
-        than leaving the gantry in a partially homed state.
+        Returns:
+            The outcome. A failure is reported in it and not raised.
+
+        Raises:
+            MotionHalted: If the gantry is halted meanwhile.
         """
         results: dict[str, float] = {}
         for axis in self._config.home_order:
@@ -322,22 +381,25 @@ class HomingProcedure:
     # ------------------------------------------------------------------
 
     def _check_halt(self) -> None:
+        """Raise if the gantry has been halted since homing began.
+
+        Raises:
+            MotionHalted: If it has.
+        """
         if self._guard is not None:
             self._guard.check()
 
     @contextmanager
     def _stop_on_failure(self, axis: Axis) -> Iterator[None]:
-        """Abort `axis` if anything goes wrong while it may be moving, then re-raise.
+        """Abort an axis if the block raises, so that it does not keep moving.
 
-        Found on hardware 2026-10-05: one ``INB 3`` read timed out mid-search
-        (the controller went quiet for 5 s), the SnapMotionError escaped the
-        polling loop, home_all() recorded a failure and returned — and the
-        jog kept running, because nothing had told the axis to stop. A jog
-        is not bounded by the soft limits, so only a person stopped it.
+        A halt is passed on as it is, because it stops the axis itself.
 
-        A halt (MotionHalted) is left alone: the halt verb already sent its
-        own stop. Anything else gets ABT, retried, because the most likely
-        cause is the very link that has to carry it.
+        Args:
+            axis: The axis that is moving.
+
+        Yields:
+            None.
         """
         try:
             yield
@@ -348,6 +410,14 @@ class HomingProcedure:
             raise
 
     def _abort_until_acknowledged(self, axis: Axis, attempts: int = 3) -> None:
+        """Abort an axis, and try again if the controller does not confirm.
+
+        If it never does, the log warns that the axis may still be moving.
+
+        Args:
+            axis: The axis to abort.
+            attempts: How many times to try.
+        """
         for attempt in range(1, attempts + 1):
             try:
                 self._cmd.abort(axis)
@@ -365,7 +435,14 @@ class HomingProcedure:
         )
 
     def _issue(self, send) -> None:
-        """Send one motion-starting command under the halt guard, if one is set."""
+        """Send one motion command, unless the gantry has been halted.
+
+        Args:
+            send: Sends the command.
+
+        Raises:
+            MotionHalted: If the gantry has been halted since homing began.
+        """
         if self._guard is None:
             send()
             return
@@ -373,18 +450,13 @@ class HomingProcedure:
             send()
 
     def _disengage_brake_if_needed(self, axis: Axis) -> None:
-        """Release Y/Z's brake before homing motion, then give it time to open.
+        """Release the axis's brake, if it has one, and give it time to open.
 
-        Trusts the SOB output command — there is no status readback. Y's
-        status input (INB 8) proved unreliable on hardware (2026-10-05: six
-        reads of 0 after SOB 4 1 while Y moved freely), and Z's is
-        unreachable over ASCII entirely, so neither is read any more. The
-        fixed settle keeps the jog from starting against a brake that's
-        still opening — a stall against an engaged brake is what corrupted
-        Y's encoder on 2026-07-30.
+        The brake's status cannot be read reliably, so this waits a fixed time. Moving
+        against a closed brake stalls the motor and can upset the encoder.
 
         Args:
-            axis: Target axis (no-op for axes without brakes).
+            axis: The axis.
         """
         if axis not in (Y_AXIS, Z_AXIS):
             return
@@ -392,31 +464,42 @@ class HomingProcedure:
         time.sleep(BRAKE_RELEASE_SETTLE_S)
 
     def _switch_is_tripped(self, axis: Axis, ax_cfg: AxisHomingConfig) -> bool:
-        """Read this axis's configured (home or limit) switch and check its trip polarity."""
+        """Read an axis's home switch.
+
+        Args:
+            axis: The axis.
+            ax_cfg: Its home switch.
+
+        Returns:
+            True if the switch is triggered.
+        """
         state = self._cmd.read_input_bit(
             ax_cfg.input_index, timeout=self._config.switch_read_timeout_s
         )
         return state if ax_cfg.trip_on_high else not state
 
     def _limit_switch_is_tripped(self, axis: Axis, trip_on_high: bool) -> bool:
-        """Read this axis's limit switch (IOMap, not AxisHomingConfig) and check trip polarity."""
+        """Read an axis's limit switch.
+
+        Args:
+            axis: The axis.
+            trip_on_high: True if the input reads high when the switch is triggered.
+
+        Returns:
+            True if the switch is triggered.
+        """
         state = self._cmd.read_limit_switch(
             axis, self._io_map, timeout=self._config.switch_read_timeout_s
         )
         return state if trip_on_high else not state
 
     def _backoff_if_already_tripped(self, axis: Axis, is_tripped, direction: float) -> None:
-        """If the switch is already tripped, jog away before starting the search.
-
-        Backs off 2× standoff distance, opposite the direction about to be
-        searched, to ensure the switch is fully cleared.
+        """Move away from the switch by twice the standoff if it is already triggered.
 
         Args:
-            axis: Target axis.
-            is_tripped: Callable returning whether the target switch is
-                currently tripped.
-            direction: The direction the caller is about to jog in
-                (search direction) — backoff moves the opposite way.
+            axis: The axis.
+            is_tripped: Returns True if the switch is triggered.
+            direction: Direction toward the switch, -1 or 1.
         """
         if not is_tripped():
             return
@@ -433,23 +516,19 @@ class HomingProcedure:
         )
 
     def _wait_for_switch_trip(self, axis: Axis, is_tripped, timeout_s: float) -> float:
-        """Poll `is_tripped` until it trips. Returns the axis position at detection.
-
-        Aborts axis motion if timeout elapses before the switch trips. The
-        returned position is only as accurate as poll_interval_s plus one
-        wire round trip — see this module's docstring for why there's no
-        hardware timestamp here.
+        """Wait for the switch while the axis moves toward it.
 
         Args:
-            axis: Target axis.
-            is_tripped: Callable returning whether the target switch is
-                currently tripped.
-            timeout_s: Give up (and abort the jog) after this long — see
-                HomingConfig.search_timeout_s.
+            axis: The axis that is moving.
+            is_tripped: Returns True if the switch is triggered.
+            timeout_s: Seconds to search before the axis is aborted.
+
+        Returns:
+            The axis's position just after the switch triggered, in mm.
 
         Raises:
-            SnapMotionError: If the switch does not trip within `timeout_s`.
-            MotionHalted: If a pause/stop/estop fires during the search.
+            SnapMotionError: If the switch did not trigger in time.
+            MotionHalted: If the gantry is halted meanwhile.
         """
         cfg = self._config
         deadline = time.monotonic() + timeout_s
@@ -467,14 +546,15 @@ class HomingProcedure:
         return self._cmd.get_actual_position(axis)
 
     def _wait_for_move_finished(self, axis: Axis, timeout_s: float, predicted_s: float = 0.0) -> None:
-        """Wait for a single-axis move to finish, warning (not raising) on timeout.
+        """Wait for a short move to end. On a timeout, abort it and only log a warning.
 
-        polls
-        sparsely via commands.poll_until_move_finished rather than at
-        config.poll_interval_s — see that function's module note. Callers
-        that know the move's distance/speed pass `predicted_s` so most of
-        the wait costs no wire traffic at all; the homing-jog decel wait
-        (after BST) leaves it at 0.0 since decel time isn't known here.
+        Args:
+            axis: The axis that is moving.
+            timeout_s: Seconds to wait.
+            predicted_s: How long the move should take, in seconds. 0 if unknown.
+
+        Raises:
+            MotionHalted: If the gantry is halted meanwhile.
         """
         if not poll_until_move_finished(
             lambda: self._cmd.move_is_finished(axis), predicted_s=predicted_s, timeout_s=timeout_s,
