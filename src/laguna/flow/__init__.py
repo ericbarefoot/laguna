@@ -1,4 +1,4 @@
-"""Pump flow control subsystem."""
+"""Flow control: the pump drive and the two inflow valves."""
 
 from .controller import FlowController, SaflFlowController
 

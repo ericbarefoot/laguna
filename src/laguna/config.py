@@ -1,8 +1,4 @@
-"""Configuration management for the Laguna system.
-
-This module handles loading and managing configuration for all subsystems.
-Configuration can be loaded from YAML files or passed as dictionaries.
-"""
+"""Loading the YAML configuration over the built-in defaults."""
 
 import yaml
 from pathlib import Path
@@ -10,18 +6,26 @@ from typing import Any, Dict, Optional, cast
 
 
 class Config:
-    """Central configuration manager for all subsystems.
-    
+    """Settings for the whole rig, as nested dicts with one section per subsystem.
+
     Attributes:
-        config_dict: Dictionary containing all configuration parameters
+        config_dict: All settings, with the file's values merged over the defaults.
+        config_file: Full path of the loaded file, or None.
+        explicit_sections: Names of the sections that are written in the file. The
+            defaults fill in sections that are not, and `FlumeLab.add_all()` uses
+            this set to tell them apart.
     """
     
     def __init__(self, config_file: Optional[str] = None, defaults: Optional[Dict[str, Any]] = None):
-        """Initialize configuration.
+        """Start from the defaults and load a file over them.
 
         Args:
-            config_file: Path to YAML configuration file.
-            defaults: Default configuration dictionary.
+            config_file: YAML file to load. None uses only the defaults.
+            defaults: Settings to start from instead of the built-in ones. Loading a
+                file changes this dict.
+
+        Raises:
+            FileNotFoundError: If `config_file` does not exist.
         """
         self.config_dict = defaults or self._get_defaults()
 
@@ -44,10 +48,9 @@ class Config:
     
     @staticmethod
     def _get_defaults() -> Dict[str, Any]:
-        """Get default configuration values.
+        """Return a new dict with the built-in settings.
 
-        Returns:
-            Dictionary with default subsystem configuration.
+        The gantry defaults to `safe_mode: True`, which prevents all motion.
         """
         return {
             "robot": {
@@ -217,13 +220,16 @@ class Config:
         }
     
     def load_from_file(self, config_file: str) -> None:
-        """Load configuration from a YAML file.
+        """Merge a YAML file over the current settings.
+
+        Nested sections are merged key by key. Lists are replaced whole, so a file that
+        sets `gantry.axes` must list every axis.
 
         Args:
-            config_file: Path to the YAML configuration file.
+            config_file: YAML file to load.
 
         Raises:
-            FileNotFoundError: If configuration file does not exist.
+            FileNotFoundError: If the file does not exist.
         """
         path = Path(config_file)
         if not path.exists():
@@ -240,11 +246,11 @@ class Config:
     
     @staticmethod
     def _merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> None:
-        """Merge override configuration into base configuration.
+        """Merge one nested dict into another, in place.
 
         Args:
-            base: Base configuration dictionary (modified in place).
-            override: Override configuration dictionary.
+            base: Dict to change.
+            override: Values that win over those in `base`.
         """
         for key, value in override.items():
             if key in base and isinstance(base[key], dict) and isinstance(value, dict):
@@ -253,30 +259,32 @@ class Config:
                 base[key] = value
     
     def get(self, subsystem: str) -> Dict[str, Any]:
-        """Get configuration for a specific subsystem.
+        """Return one subsystem's section.
+
+        This is the live dict, not a copy.
 
         Args:
-            subsystem: Name of the subsystem (e.g., 'robot', 'camera').
+            subsystem: Section name, such as `"gantry"`.
 
         Returns:
-            Configuration dictionary for the subsystem.
+            The section.
 
         Raises:
-            KeyError: If subsystem configuration not found.
+            KeyError: If there is no such section.
         """
         if subsystem not in self.config_dict:
             raise KeyError(f"Configuration for subsystem '{subsystem}' not found")
         return cast(Dict[str, Any], self.config_dict[subsystem])
     
     def get_value(self, path: str, default: Any = None) -> Any:
-        """Get a specific configuration value using dot notation.
+        """Look up one setting by its dotted path.
 
         Args:
-            path: Dot-separated path (e.g., 'robot.port').
-            default: Default value if path not found.
+            path: Path such as `"timing.event_log"`.
+            default: What to return if the path does not exist.
 
         Returns:
-            Configuration value or default if not found.
+            The setting, which can be None if the file sets it to null, or `default`.
         """
         keys = path.split(".")
         value = self.config_dict

@@ -1,4 +1,9 @@
-"""Pump flow control subsystem."""
+"""Flow control: pump discharge and the `qin` and `qaux` inflow valves.
+
+`FlowController` defines the interface. `SaflFlowController` implements it for a
+Fuji Frenic variable-frequency drive (VFD) and two on/off valves, both commanded
+over MQTT through the confluence node.
+"""
 
 from __future__ import annotations
 
@@ -19,10 +24,13 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_hz(raw: Optional[str]) -> float:
-    """Parse confluence's "42.00 Hz"-style display string into a bare float.
+    """Read the number from a frequency string such as `"42.00 Hz"`.
 
-    Returns NaN if raw is None or not in the expected format, rather than
-    raising — a malformed/missing status field shouldn't crash get_status().
+    Args:
+        raw: Text from the drive's status message, or None.
+
+    Returns:
+        The frequency in Hz, or NaN if there is no number to read.
     """
     if raw is None:
         return float("nan")
@@ -33,50 +41,54 @@ def _parse_hz(raw: Optional[str]) -> float:
 
 
 class FlowController(ABC):
-    """Abstract interface for pump flow rate and inlet/aux valve control.
+    """Interface for a pump with two inflow valves.
 
-    Concrete implementations drive whatever VFD/pump hardware and solenoid
-    valves are physically deployed, exposing flow rate in L/min regardless
-    of the underlying protocol.
+    Discharge is always in L/min. The safety verbs follow `laguna.safety`: they
+    return a note for the operator instead of raising.
+
+    Attributes:
+        subsystem_name: `"flow"`, the name `FlumeLab` registers this under.
     """
 
     subsystem_name = "flow"
 
     @abstractmethod
     def connect(self) -> bool:
-        """Open the hardware connection(s).
+        """Open the link to the hardware, without starting the pump.
 
         Returns:
-            True if all required connections were established, False
-            otherwise.
+            True if connected.
         """
         ...
 
     @abstractmethod
     def disconnect(self) -> None:
-        """Close the hardware connection(s) and release any held resources."""
+        """Close the link to the hardware. This does not stop the pump."""
         ...
 
     @abstractmethod
     def set_flowrate(self, lpm: float) -> bool:
-        """Set pump flow rate in L/min."""
-        ...
+        """Set the target discharge, without starting the pump.
 
-    @abstractmethod
-    def get_flowrate(self) -> float:
-        """Return the most recently commanded flow rate in L/min.
+        Args:
+            lpm: Target discharge, in L/min.
 
-        This is the setpoint last sent via set_flowrate(), not a live
-        measurement from a flow sensor.
+        Returns:
+            True if the hardware accepted the setpoint.
         """
         ...
 
     @abstractmethod
+    def get_flowrate(self) -> float:
+        """Return the last discharge setpoint in L/min. It is not a measurement."""
+        ...
+
+    @abstractmethod
     def start(self) -> bool:
-        """Start the pump at its current flow rate setpoint.
+        """Start the pump at the current setpoint.
 
         Returns:
-            True if the start command was sent successfully.
+            True if the hardware accepted the command.
         """
         ...
 
@@ -91,54 +103,76 @@ class FlowController(ABC):
 
     @abstractmethod
     def pause(self) -> Optional[str]:
-        """Quiesce the pump, remembering its setpoint and whether it was running."""
+        """Stop the pump and remember whether and how fast to run it again.
+
+        Returns:
+            A note for the operator, or None.
+        """
         ...
 
     @abstractmethod
     def resume(self) -> Optional[str]:
-        """Restart the pump at its paused setpoint, only if it was running."""
+        """Put the pump back as it was before `pause()`.
+
+        Returns:
+            None on success, or a note saying why the pump did not restart.
+        """
         ...
 
     @abstractmethod
     def applying_row(self) -> ContextManager[None]:
-        """Held while a schedule row is being sent, so resume() waits for it."""
+        """Return a context manager to hold while applying one flow schedule row.
+
+        It keeps `resume()` from running halfway through the row.
+        """
         ...
 
     @abstractmethod
     def hold_for_resume(
         self, lpm: float, qin: bool, qaux: bool, still_valid: Callable[[], bool]
     ) -> None:
-        """Keep a schedule row that a pause interrupted, for resume() to apply."""
+        """Remember a schedule row that a pause interrupted, for `resume()` to apply.
+
+        Args:
+            lpm: Discharge of the row, in L/min.
+            qin: Whether the row opens the `qin` valve.
+            qaux: Whether the row opens the `qaux` valve.
+            still_valid: Called by `resume()`. If it returns False, the row is
+                dropped instead of applied.
+        """
         ...
 
     @abstractmethod
     def stop(self) -> Optional[str]:
-        """End cleanly: stop the pump, then close both valves.
+        """Stop the pump and close both valves, with no resume.
 
-        Closed is the off state for qin and qaux. The valves are left alone
-        if the VFD did not acknowledge the stop, since closing the inlet
-        on a running pump would dead-head it.
+        Returns:
+            A note about anything that did not stop or close, or None.
         """
         ...
 
     @abstractmethod
     def estop(self) -> Optional[str]:
-        """Pump off and both valves closed, each step attempted independently."""
+        """Stop the pump and close both valves, attempting each one regardless.
+
+        Returns:
+            A note about anything that did not stop or close, or None.
+        """
         ...
 
     @abstractmethod
     def clear_faults(self) -> bool:
-        """Clear any latched VFD fault/alarm state.
+        """Clear faults on the pump drive.
 
         Returns:
-            True if faults were cleared successfully.
+            True if the drive accepted the command.
         """
         ...
 
     @property
     @abstractmethod
     def qin(self) -> bool:
-        """Whether the inlet solenoid valve is currently commanded open."""
+        """Whether the `qin` valve was last commanded open. Assign to move it."""
         ...
 
     @qin.setter
@@ -148,7 +182,7 @@ class FlowController(ABC):
     @property
     @abstractmethod
     def qaux(self) -> bool:
-        """Whether the auxiliary solenoid valve is currently commanded open."""
+        """Whether the `qaux` valve was last commanded open. Assign to move it."""
         ...
 
     @qaux.setter
@@ -157,67 +191,61 @@ class FlowController(ABC):
 
     @abstractmethod
     def get_status(self) -> Dict[str, Any]:
-        """Return a snapshot of pump/VFD status and valve states.
-
-        Returns:
-            Dictionary of status fields. Contents are backend-specific, but
-            always include at least `is_connected` and `flowrate_lpm`.
-        """
+        """Return the connection state, setpoint and valve states as a dict."""
         ...
 
 
 class SaflFlowController(FlowController, SubsystemLogging):
-    """Flow controller backed by a Fuji VFD pump and a shared ClearCore valve axis, via MQTT.
+    """Pump and valve control through the confluence node's MQTT interface.
 
-    Both the VFD and the ClearCore that drives the qin/qaux solenoid
-    digital outputs are wired to the confluence node on red.lab, which
-    exposes each over its own MQTT interface — this class no longer talks
-    to serial itself. The valve axis is the same physical ClearCore
-    controller the weir gate axis lives on (one controller, two axes), but
-    published/commanded as its own confluence interface/topic set
-    ("flow_valve"). A single MqttSubscriber is shared across both channels
-    to avoid the duplicate-client-ID reconnect fight documented in
-    laguna.mqtt.subscriber.MqttSubscriber.
+    Each command waits for a reply, up to `command_timeout_s`. A discharge in L/min
+    becomes a drive frequency in one of two ways:
+
+    - With a `calibration_file`, by inverting that `PumpCalibration`.
+    - Without one, by the polynomial `C2 * lpm**2 + C1 * lpm + C0`.
+
+    Either way the frequency is then limited to 0-60 Hz.
+
+    Warning:
+        Calibrate the pump before relying on a discharge. The default polynomial
+        gives 63 Hz for 1 L/min, so without a calibration or your own
+        coefficients nearly any setpoint runs the pump at its 60 Hz limit.
+
+    `get_flowrate()`, `qin` and `qaux` report what was last commanded from this
+    object and acknowledged. They are not read back from the hardware, so after a
+    restart they say 0 L/min and closed whatever the rig is really doing.
+
+    Example:
+        >>> lab.add("flow")
+        >>> lab.connect_all()
+        >>> lab.flow.qin = True
+        >>> lab.flow.set_flowrate(120.0)
+        >>> lab.flow.start()
+
+    Attributes:
+        C0: Constant term of the fallback polynomial, in Hz.
+        C1: Linear coefficient of the fallback polynomial.
+        C2: Quadratic coefficient of the fallback polynomial.
+        log_level: Lowest level this module prints.
+        event_log_verbosity: Lowest level written to the event log.
     """
 
     def __init__(self, config: Dict[str, Any], mqtt_subscriber: MqttSubscriber):
-        """Build the controller from a config dict; does not open a connection.
+        """Create a controller without connecting to anything.
 
         Args:
-            config: Subsystem configuration dictionary (see
-                Config._get_defaults()'s 'flow' section for the expected
-                shape). Recognized keys:
-                - vfd_topic_status / vfd_topic_commands / vfd_topic_replies:
-                  MQTT topics for the confluence Fuji_Frenic_VFD interface.
-                - valve_topic_status / valve_topic_commands /
-                  valve_topic_replies: MQTT topics for the confluence
-                  Teknic_ClearCore interface's flow-valve axis.
-                - command_timeout_s: Seconds to wait for a command reply
-                  before treating it as failed (default 5.0).
-                - calibration_file: Path to a CSV written by
-                  PumpCalibration.to_csv() (see laguna.flow.calibration and
-                  docs/reference/pump_calibration.md) mapping VFD frequency
-                  to measured discharge for this specific pump/plumbing
-                  configuration. When set, set_flowrate() uses this fitted
-                  curve instead of the C0/C1/C2 formula below. Preferred
-                  over C0/C1/C2 for anything beyond a first rough pass —
-                  see that doc for why the hardcoded default coefficients
-                  were found to be wrong on first live hardware test.
-                - C0, C1, C2: Coefficients of the legacy quadratic pump
-                  calibration curve `freq_hz = C2*Q^2 + C1*Q + C0` (Q in
-                  L/min), used by set_flowrate() only when calibration_file
-                  isn't set. These are empirically fit per pump/plumbing
-                  configuration — not physical constants — and this
-                  inline-coefficient form can't represent a
-                  non-monotonic/oddly-shaped curve the way a real
-                  calibration fit can. The resulting frequency is clamped
-                  to [0, 60] Hz here before sending either way.
-                - log_level / event_log_verbosity: see laguna.subsystem_logging
-                  (both default 'INFO').
-                - simulated: skip MQTT entirely — every command "succeeds"
-                  immediately (default False).
-            mqtt_subscriber: MqttSubscriber shared across the VFD and valve
-                channels.
+            config: Settings from the `flow` section. All are optional:
+                `calibration_file`, `C0`, `C1`, `C2`, `command_timeout_s` (default
+                5 s), `log_level`, `event_log_verbosity`, `simulated`, and the topic
+                names `vfd_topic_status`, `vfd_topic_commands`, `vfd_topic_replies`,
+                `valve_topic_status`, `valve_topic_commands` and
+                `valve_topic_replies`. With `simulated` set, nothing is sent and
+                every command counts as accepted.
+            mqtt_subscriber: MQTT client to use. `disconnect()` closes it.
+
+        Raises:
+            FileNotFoundError: If `calibration_file` does not exist.
+            ValueError: If `calibration_file` is not a calibration.
         """
         self._vfd_status_topic = config.get(
             "vfd_topic_status", "SAFL Confluence Node 1/Fuji_Frenic_VFD"
@@ -266,10 +294,14 @@ class SaflFlowController(FlowController, SubsystemLogging):
 
     @classmethod
     def from_config(cls, config: "Config") -> "SaflFlowController":
-        """Build from the lab's Config (its 'flow:' section and shared 'mqtt:' section).
+        """Build a controller with its own MQTT client from a loaded configuration.
 
-        Derives default topics from mqtt.node_name — the flow section
-        itself only needs topic_* keys to override those defaults.
+        Args:
+            config: Configuration with `flow` and `mqtt` sections. Topics that the
+                `flow` section does not name are derived from `mqtt.node_name`.
+
+        Returns:
+            The controller, not yet connected.
         """
         mqtt_config = config.get("mqtt")
         node_name = mqtt_config.get("node_name", "SAFL Confluence Node 1")
@@ -284,18 +316,13 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return cls(section, mqtt_subscriber)
 
     def connect(self) -> bool:
-        """Connect the underlying MQTT subscriber and subscribe to VFD + valve topics.
+        """Connect to the MQTT broker and subscribe to the drive and valve topics.
 
-        Blocks (up to a few seconds) for the broker handshake to actually
-        complete before returning — connect() alone only starts it
-        asynchronously (see MqttSubscriber.wait_until_connected()). Without
-        this, a command issued immediately after connect() (e.g. setting
-        qin/qaux) can race the handshake and fail with "MqttSubscriber is
-        not connected" even though this method already returned True.
+        This does not check that the confluence node is answering, and it changes
+        nothing on the rig.
 
         Returns:
-            True if connected successfully (or if simulated); False if the
-            broker handshake didn't complete in time.
+            True if the broker accepted the connection.
         """
         if self._simulated:
             self._is_connected = True
@@ -312,7 +339,12 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return True
 
     def disconnect(self) -> None:
-        """Disconnect the underlying MQTT subscriber. Safe to call when already disconnected."""
+        """Close the MQTT connection.
+
+        Warning:
+            The pump keeps running and the valves stay as they are. Call `stop()`
+            first to shut off the flow.
+        """
         if self._simulated:
             self._is_connected = False
             return
@@ -320,12 +352,27 @@ class SaflFlowController(FlowController, SubsystemLogging):
         self._is_connected = False
 
     def _require_connected(self) -> None:
-        """Raise RuntimeError if connect() hasn't succeeded yet."""
+        """Raise if not connected.
+
+        Raises:
+            RuntimeError: If `connect()` has not succeeded.
+        """
         if not self._is_connected:
             raise RuntimeError(f"{self.__class__.__name__} is not connected")
 
     def _command_vfd(self, command: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Send a command to the confluence Fuji_Frenic_VFD interface and block for its reply."""
+        """Send a command to the pump drive and wait for its reply.
+
+        Args:
+            command: Command name, such as `"start_motor"`.
+            args: Arguments for the command.
+
+        Returns:
+            The reply. In simulation this is always `{"ok": True}`.
+
+        Raises:
+            RequestTimeout: If no reply arrives in time.
+        """
         if self._simulated:
             return {"ok": True}
         return request(
@@ -338,7 +385,18 @@ class SaflFlowController(FlowController, SubsystemLogging):
         )
 
     def _command_valve(self, command: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Send a command to the confluence Teknic_ClearCore valve axis and block for its reply."""
+        """Send a command to the valve controller and wait for its reply.
+
+        Args:
+            command: Command name, such as `"set_io"`.
+            args: Arguments for the command.
+
+        Returns:
+            The reply. In simulation this is always `{"ok": True}`.
+
+        Raises:
+            RequestTimeout: If no reply arrives in time.
+        """
         if self._simulated:
             return {"ok": True}
         return request(
@@ -351,24 +409,26 @@ class SaflFlowController(FlowController, SubsystemLogging):
         )
 
     def set_flowrate(self, lpm: float) -> bool:
-        """Set the pump's target flow rate.
+        """Set the target discharge, without starting the pump.
 
-        Converts `lpm` to a VFD drive frequency using this instance's
-        PumpCalibration (loaded from `calibration_file`, see __init__) if
-        one is configured, falling back to the legacy `C2*Q^2 + C1*Q + C0`
-        formula otherwise. Clamps to the VFD's [0, 60] Hz range and sends
-        it as the new setpoint. This does not itself start the pump — call
-        start() to begin running at the new setpoint.
+        If the pump is already running, it changes speed. The frequency is limited to
+        0-60 Hz without a warning, so a large target can be accepted and never reached.
+
+        Warning:
+            A target of 0 does not stop the pump. With the fallback polynomial it asks
+            for `C0` Hz, and with a calibration it can raise `ValueError`. Use `stop()`
+            or `pause()`.
+
+        Args:
+            lpm: Target discharge, in L/min.
 
         Returns:
-            True if the confluence node acknowledged the new setpoint;
-            False on timeout (the cached setpoint is left unchanged).
+            True if the drive accepted the setpoint, or False if it refused or did not
+            reply.
 
         Raises:
             RuntimeError: If not connected.
-            ValueError: If a PumpCalibration is configured and `lpm` isn't
-                achievable within its calibrated frequency range (see
-                PumpCalibration.hz_for_lpm()).
+            ValueError: If the calibration has no frequency for this discharge.
         """
         self._require_connected()
         if self._calibration is not None:
@@ -388,27 +448,17 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return ok
 
     def set_frequency_hz(self, freq_hz: float) -> bool:
-        """Set the VFD drive frequency directly, bypassing the L/min calibration curve.
+        """Set the drive frequency directly, bypassing the discharge conversion.
 
-        set_flowrate() converts L/min to Hz via the C0/C1/C2 quadratic
-        curve, which is only as good as that calibration — useful for
-        commanding a known frequency directly while that curve is being
-        verified/re-derived on real hardware (e.g. example_13's live
-        pump check), or for anything that doesn't want the L/min
-        abstraction at all. Clamps to the VFD's [0, 60] Hz range, same as
-        set_flowrate(). Does not itself start the pump — call start() to
-        begin running at the new setpoint.
+        This is meant for calibrating the pump. Afterwards `get_flowrate()` returns
+        NaN, because the discharge is unknown.
 
-        Since this bypasses the L/min curve entirely, it invalidates
-        get_flowrate()'s cached setpoint rather than leaving a stale
-        number that no longer corresponds to what's actually commanded —
-        get_flowrate() returns NaN after this until set_flowrate() is
-        called again.
+        Args:
+            freq_hz: Drive frequency, in Hz. Limited to 0-60.
 
         Returns:
-            True if the confluence node acknowledged the new setpoint;
-            False on timeout (the cached L/min setpoint is left as NaN
-            regardless).
+            True if the drive accepted the setpoint, or False if it refused or did not
+            reply.
 
         Raises:
             RuntimeError: If not connected.
@@ -427,16 +477,25 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return ok
 
     def get_flowrate(self) -> float:
-        """Return the most recently commanded flow rate in L/min.
+        """Return the last acknowledged discharge setpoint, in L/min.
 
-        This is a locally cached setpoint, not a live sensor measurement —
-        it is available even when disconnected, reflecting whatever was
-        last successfully passed to set_flowrate().
+        It is not a measurement and does not say whether the pump is running. It is 0
+        before any setpoint, and NaN after `set_frequency_hz()`.
+
+        Returns:
+            The setpoint, in L/min.
         """
         return self._current_flowrate
 
     def start(self) -> bool:
-        """Start the pump at its current VFD frequency setpoint.
+        """Start the pump at the current setpoint.
+
+        Even if this fails, the pump counts as wanted, so `pause()` followed by
+        `resume()` tries to start it again.
+
+        Returns:
+            True if the drive accepted the command, or False if it refused or did not
+            reply.
 
         Raises:
             RuntimeError: If not connected.
@@ -455,20 +514,11 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return bool(reply.get("ok", True))
 
     def _vfd_stop(self) -> None:
-        """Stop the pump drive itself. See stop() for the safety verb.
-
-        Raises rather than returning a bool that a caller could ignore —
-        pause()/stop()/estop() all call this expecting a failure to stop
-        the pump to surface as an exception they catch and turn into their
-        required "note about anything a human needs to know" (see the
-        module-level safety-verb contract above FlowController.pause());
-        this used to swallow both a timeout and an `ok: False` rejection
-        into a return value none of those three callers checked, so they
-        could report success while the pump kept running.
+        """Tell the drive to stop the pump.
 
         Raises:
-            RuntimeError: If not connected, if the confluence node doesn't
-                reply in time, or if it replies with `ok: False`.
+            RuntimeError: If not connected, if the drive does not reply, or if it
+                refuses. The pump may then still be running.
         """
         self._require_connected()
         try:
@@ -483,15 +533,15 @@ class SaflFlowController(FlowController, SubsystemLogging):
     # ------------------------------------------------------------------
 
     def pause(self) -> Optional[str]:
-        """Stop the pump, remembering what resume() should restore.
+        """Stop the pump and remember the setpoint for `resume()`.
 
-        The stop command is always sent, whether or not the pump is thought to
-        be running. If this object doesn't know (nothing commanded since it was
-        built), the VFD's last published state decides: a pump started from
-        elsewhere is restarted by resume(), and one with no status is left off.
+        The valves are left as they are. If nothing was commanded from this object yet,
+        the drive's own status decides whether the pump was running. If that status is
+        not available either, `resume()` leaves the pump off.
 
         Returns:
-            Note about any issues encountered, or None if successful.
+            A note saying what `resume()` will do, or that the pump may still be
+            running because the stop was not confirmed.
         """
         self._paused_flowrate = self._current_flowrate
         reported = None
@@ -513,9 +563,14 @@ class SaflFlowController(FlowController, SubsystemLogging):
 
     @contextmanager
     def applying_row(self) -> Iterator[None]:
-        """Hold while sending a schedule row; resume() waits until it is done.
+        """Hold this while applying one flow schedule row.
 
-        Entering drops any row held from earlier, which the new one replaces.
+        `resume()` waits until the row is finished. `pause()`, `stop()` and `estop()` do
+        not wait. Entering also forgets any row kept by `hold_for_resume()`, because the
+        new row replaces it.
+
+        Yields:
+            None.
         """
         with self._row_lock:
             self._held_row = None
@@ -524,48 +579,40 @@ class SaflFlowController(FlowController, SubsystemLogging):
     def hold_for_resume(
         self, lpm: float, qin: bool, qaux: bool, still_valid: Callable[[], bool]
     ) -> None:
-        """Keep a schedule row that a pause interrupted, for resume() to apply.
+        """Remember a schedule row that a pause interrupted, for `resume()` to apply.
 
-        Sends nothing. resume() sets the valves and then, if `lpm` is above
-        zero, the pump, in place of whatever was in effect at pause().
+        `stop()` and `estop()` forget it.
 
         Args:
-            lpm: The row's flow rate; 0 means the pump should be off.
-            qin: The row's inlet valve state.
-            qaux: The row's auxiliary valve state.
-            still_valid: Asked by resume(); False once the run has been
-                stopped or estopped, which discards the row.
+            lpm: Discharge of the row, in L/min. With 0, `resume()` leaves the pump
+                off.
+            qin: Whether the row opens the `qin` valve.
+            qaux: Whether the row opens the `qaux` valve.
+            still_valid: Called by `resume()`. If it returns False, the row is
+                dropped and the pump stays off.
         """
         self._held_row = (lpm, qin, qaux, still_valid)
 
     def resume(self) -> Optional[str]:
-        """Restart the pump at its paused setpoint, only if it was running.
+        """Put the pump back as it was before `pause()`.
 
-        Waits for a schedule row that is still being sent.
+        The pump starts only if it was meant to be running. If a schedule row was
+        interrupted and still applies, its valves and discharge are set instead of the
+        earlier ones. Waits for a schedule row that is being applied.
 
-        A schedule row held by hold_for_resume() takes precedence, with its
-        valves set before the pump starts.
-
-        A pump that was idle, stopped or estopped is left alone and nothing is
-        sent: restarting it could run it against closed valves.
-
-        set_flowrate()/start() return a bool rather than raising on
-        failure, so their result is checked explicitly here — silently
-        ignoring a False (as this used to) would report resume() as
-        successful even when the confluence node never acknowledged the
-        setpoint or the start command.
-
-        If the pump was running via set_frequency_hz() rather than
-        set_flowrate() when paused, there is no L/min setpoint to
-        restore (get_flowrate() reads NaN in that case) — resume() just
-        restarts at the VFD's already-set frequency rather than treating
-        NaN as a real target (NaN is truthy in Python, so a naive `if
-        target:` would call set_flowrate(nan) and send NaN to the drive).
+        Returns:
+            None if the pump is running again or was meant to stay off. Otherwise a
+            note saying why it did not restart.
         """
         with self._row_lock:
             return self._resume_locked()
 
     def _resume_locked(self) -> Optional[str]:
+        """Do the work of `resume()`. The caller holds the row lock.
+
+        Returns:
+            None on success, or a note saying why the pump did not restart.
+        """
         target = getattr(self, "_paused_flowrate", None)
         try:
             self._require_connected()
@@ -592,17 +639,13 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return None
 
     def stop(self) -> Optional[str]:
-        """Stop the pump, then close both valves.
+        """Stop the pump, then close both valves. `resume()` will not undo this.
 
-        Closed is the off state for qin and qaux. The close is always sent,
-        not skipped on the cached valve state. If the VFD does not acknowledge
-        the stop the valves are left as they are, since closing the inlet on
-        a running pump would dead-head it. That check is the node's ack of
-        the stop command, not a readback of the drive: a coasting pump may
-        briefly face a closed inlet. Each valve is attempted independently.
+        If the pump does not confirm the stop, the valves are left alone. Closing is
+        always commanded, even if the valves are believed to be closed.
 
         Returns:
-            Note about any issues encountered, or None if successful.
+            None if everything stopped and closed, or a note about what did not.
         """
         self._run_wanted = False  # not resumable, even if the drive doesn't answer
         self._held_row = None
@@ -626,11 +669,12 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return f"pump stopped but could not close: {', '.join(problems)}" if problems else None
 
     def estop(self) -> Optional[str]:
-        """Pump off and both valves closed, each attempted independently.
+        """Stop the pump and close both valves, whatever fails along the way.
 
-        Every step is guarded separately: a failure closing qin must not
-        prevent qaux from being closed, and neither must prevent the pump
-        being stopped. Never raises.
+        Unlike `stop()`, this closes the valves even if the pump does not confirm.
+
+        Returns:
+            None if everything stopped and closed, or a note about what did not.
         """
         self._run_wanted = False
         self._held_row = None
@@ -648,7 +692,11 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return f"could not: {', '.join(problems)}" if problems else None
 
     def clear_faults(self) -> bool:
-        """Clear any latched VFD alarm state.
+        """Clear faults on the pump drive.
+
+        Returns:
+            True if the drive accepted the command, or False if it refused or did not
+            reply.
 
         Raises:
             RuntimeError: If not connected.
@@ -663,26 +711,20 @@ class SaflFlowController(FlowController, SubsystemLogging):
 
     @property
     def qin(self) -> bool:
-        """Whether the inlet solenoid valve is currently commanded open.
+        """Whether the `qin` valve was last commanded open.
 
-        This reflects the last value successfully written via the setter,
-        not a live hardware readback.
+        Assigning True opens the valve and False closes it. The assignment waits for
+        the valve controller, and raises `RuntimeError` if it is not connected, does not
+        reply, or refuses.
         """
         return self._qin_state
 
     @qin.setter
     def qin(self, state: bool) -> None:
-        """Open (True) or close (False) the inlet solenoid valve.
-
-        Sends a set_io command to the shared ClearCore's valve axis
-        (channel 0) and blocks for acknowledgement.
+        """Open or close the `qin` valve (I/O channel 0).
 
         Raises:
-            RuntimeError: If not connected, if the confluence node doesn't
-                acknowledge the command in time, or if it replies with
-                `ok: False` (the cached state is only updated on a
-                confirmed `ok`, so a rejected command can't leave qin
-                looking open/closed when it wasn't).
+            RuntimeError: If not connected, or if the command is not confirmed.
         """
         self._require_connected()
         try:
@@ -696,26 +738,20 @@ class SaflFlowController(FlowController, SubsystemLogging):
 
     @property
     def qaux(self) -> bool:
-        """Whether the auxiliary solenoid valve is currently commanded open.
+        """Whether the `qaux` valve was last commanded open.
 
-        This reflects the last value successfully written via the setter,
-        not a live hardware readback.
+        Assigning True opens the valve and False closes it. The assignment waits for
+        the valve controller, and raises `RuntimeError` if it is not connected, does not
+        reply, or refuses.
         """
         return self._qaux_state
 
     @qaux.setter
     def qaux(self, state: bool) -> None:
-        """Open (True) or close (False) the auxiliary solenoid valve.
-
-        Sends a set_io command to the shared ClearCore's valve axis
-        (channel 1) and blocks for acknowledgement.
+        """Open or close the `qaux` valve (I/O channel 1).
 
         Raises:
-            RuntimeError: If not connected, if the confluence node doesn't
-                acknowledge the command in time, or if it replies with
-                `ok: False` (the cached state is only updated on a
-                confirmed `ok`, so a rejected command can't leave qaux
-                looking open/closed when it wasn't).
+            RuntimeError: If not connected, or if the command is not confirmed.
         """
         self._require_connected()
         try:
@@ -728,7 +764,11 @@ class SaflFlowController(FlowController, SubsystemLogging):
         self.log_event("qaux", state=state)
 
     def _reported_state(self) -> Optional[str]:
-        """The VFD's last published "state" string, or None if there is none."""
+        """Read the drive's own state text from its latest status message.
+
+        Returns:
+            The text, such as one starting with "motor on", or None if there is none.
+        """
         if self._simulated or not self._is_connected:
             return None
         # A non-JSON payload arrives as a str; pause() must still reach the stop.
@@ -737,15 +777,14 @@ class SaflFlowController(FlowController, SubsystemLogging):
         return state if isinstance(state, str) else None
 
     def get_status(self) -> Dict[str, Any]:
-        """Return connection state, flow setpoint, valve states, and raw VFD/valve status.
-
-        Reads the latest cached messages on the VFD and valve status
-        topics (non-blocking) rather than polling hardware synchronously.
+        """Return the commanded state and the drive's latest status message.
 
         Returns:
-            Dict with `is_connected`, `flowrate_lpm`, `qin_open`, and
-            `qaux_open`; when connected, also includes `vfd_state` and
-            `vfd_setpoint_hz`. `vfd_estop` is always None — see below.
+            A dict with `is_connected`, `flowrate_lpm` (the setpoint), `qin_open` and
+            `qaux_open` (both as commanded). While connected it also has `vfd_state`
+            (the drive's own text), `vfd_setpoint_hz`, and `vfd_estop`. The last is
+            always None, because the confluence node does not publish the drive's
+            emergency-stop state.
         """
         status: Dict[str, Any] = {
             "is_connected": self._is_connected,
