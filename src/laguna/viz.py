@@ -1,49 +1,10 @@
-"""Quick-look plots for scans, profiles, and planned trajectories.
+"""Plot scans, survey plans and calibration results.
 
-Three entry points, all experiment-frame only, both returning ``(fig, axes)``:
+Plots are in experiment coordinates, in mm. They need matplotlib, which comes
+with the `laguna[viz]` extra.
 
-:func:`plot_acquisition` — dispatches on input type (a Gocator
-:class:`~laguna.scanner.pointcloud.SurfaceScan`, a rangefinder
-:class:`~laguna.robot.macron.profiler.ProfileResult`, or the DataFrame
-:func:`~laguna.robot.macron.profiler.orient_profile` returns) and produces a
-four-panel figure: XY/XZ/YZ projections of the data, plus a panel of the
-data itself (a Z heatmap for a scan, height vs. travel distance for a
-profile). Every panel downsamples independently (deterministic stride, not
-random) to a shared budget — ``max_points`` (a count) or ``sample_fraction``
-(a proportion, and the one to reach for on a huge scan you just want a quick
-look at) — so a multi-million-point ``Tile.stitch()`` merge plots as fast
-as a single small pass.
-
-:func:`plot_survey_plan` — one top-down panel for a planned
-:class:`~laguna.survey.Tile`/:class:`~laguna.survey.Survey`: experiment and
-gantry origins, the gantry's soft-limit envelope, each pass's sensor path
-and swath, and (given a connected lab) where the gantry carriage itself
-goes and the swath footprint the live mounting and active area will really
-image. For checking a plan against the frames before anything moves.
-
-:func:`plot_trajectory` — the same XY/XZ/YZ layout, but for a **planned**
-:class:`~laguna.survey.Survey`/list of :class:`~laguna.survey.Pass` instead
-of acquired data — a start/end line per pass, for previewing motion before
-running it.
-
-**Landmarks, not fences.** Both accept :class:`Landmark` boxes for visual
-reference (flume walls, a known obstacle) — plain experiment-coordinate
-boxes with no relation to
-:class:`~laguna.robot.macron.fences.BoxFence`/``TrajectoryChecker``. Fence
-geometry is defined relative to the gantry's *commanded* point, not the
-physical extent of the arm/carriage that could actually strike something —
-transforming it correctly would need the machine's physical geometry (arm
-length, carriage envelope), which nothing in this codebase models yet. See
-``docs/guides/gantry-geometry-visualization-plan.md`` for that. Give a
-Landmark's bounds directly in experiment coordinates instead — e.g.
-measured/eyeballed flume walls, a physical obstacle's footprint.
-
-**Experiment frame only.** `SurfaceScan`/profile data needs to already be
-oriented (:func:`~laguna.frames.orient_scan` /
-:func:`~laguna.robot.macron.profiler.orient_profile`); `Survey`/`Pass` data
-already is, by construction (see ``laguna.survey``'s module docstring).
-
-Optional dependency — install with ``pip install 'laguna[viz]'``.
+Exclusion fences are not drawn. They limit the gantry's commanded point and do
+not show the space that the machine itself takes up.
 """
 
 from __future__ import annotations
@@ -80,11 +41,18 @@ _DEFAULT_MAX_POINTS = 400 * 1200
 def _resolve_target_points(
     total: int, max_points: int, sample_fraction: Optional[float]
 ) -> int:
-    """How many of `total` points/cells a panel should aim to plot.
+    """Decide how many points a panel may draw.
+
+    Args:
+        total: Points available.
+        max_points: Limit to use when there is no fraction.
+        sample_fraction: Share of the points to draw, above 0 and up to 1.
+
+    Returns:
+        Number of points.
 
     Raises:
-        ValueError: If `sample_fraction` is given outside (0, 1], or
-            `max_points` is not positive.
+        ValueError: If the value used is out of range.
     """
     if sample_fraction is not None:
         if not 0 < sample_fraction <= 1:
@@ -98,27 +66,32 @@ def _resolve_target_points(
 
 
 def _stride_for(total: int, target: int) -> int:
-    """Uniform stride that brings `total` items down to roughly `target`.
+    """Work out how many points to skip to reach about a target number.
 
-    Deterministic (not random sampling) — same method scripts/visualize_scan.py
-    uses, and cheap/fast, which matters since this runs on data that can be
-    in the millions of points.
+    Args:
+        total: Points available.
+        target: Points wanted.
+
+    Returns:
+        Step between points to draw, at least 1.
     """
     return max(1, total // target) if target > 0 else 1
 
 
 @dataclass
 class Landmark:
-    """A labeled box, in experiment coordinates, for visual reference only.
+    """Named box to draw for reference, such as a flume wall or an obstacle.
 
-    Not a safety fence and not checked against anything — see this module's
-    docstring for why fence geometry (gantry-frame, relative to the
-    commanded point) can't be dropped in directly. Give a Landmark's bounds
-    as you'd actually measure or eyeball them in the flume.
+    Landmarks are only drawn. They do not keep the gantry away from anything.
 
     Attributes:
-        name: Label, for a future legend — not currently rendered.
-        x_min, x_max, y_min, y_max, z_min, z_max: Box bounds, experiment mm.
+        name: Name of the landmark.
+        x_min: Lowest experiment X, in mm.
+        x_max: Highest experiment X, in mm.
+        y_min: Lowest experiment Y, in mm.
+        y_max: Highest experiment Y, in mm.
+        z_min: Lowest experiment Z, in mm.
+        z_max: Highest experiment Z, in mm.
     """
 
     name: str
@@ -141,48 +114,31 @@ def plot_acquisition(
     figsize: Tuple[float, float] = (11, 9),
     cmap: str = "viridis",
 ) -> Tuple["Figure", Any]:
-    """Plot a scan or profile's XY/XZ/YZ footprint against landmarks, plus its data.
+    """Plot where a scan or profile lies, and what it measured.
+
+    Draws the XY, XZ and YZ views, and a fourth panel with a height map or a
+    height profile.
 
     Args:
-        data: A SurfaceScan (from ``frames.orient_scan()`` — a raw,
-            un-oriented one plots but logs a warning, since its coordinates
-            aren't experiment-frame and the landmark overlay would be
-            meaningless), a ProfileResult, or a DataFrame — the latter two
-            need ``experiment_x_mm``/``y_mm``/``z_mm`` columns, i.e. already
-            run through ``orient_profile()``.
-        landmarks: Optional boxes to draw on each projection — see
-            :class:`Landmark`.
-        fig: Existing Figure to plot into (its own ``subplots(2, 2)`` — any
-            existing content is replaced). Omit to create a new one.
-        title: Figure title. Defaults to a summary of `data`.
-        max_points: Cap on how many points each panel draws — the
-            footprint (XY/XZ/YZ) panels and the data panel (Z heatmap or
-            point-cloud scatter) each independently downsample (uniform
-            stride, not random — deterministic and fast even on a
-            multi-million-point scan) to roughly this many. Lower it to
-            speed up plotting a huge scan (e.g. a ``Tile.stitch()`` merge);
-            ignored if `sample_fraction` is given. Defaults to 480,000
-            (400x1200), the historical heatmap-panel figure.
-        sample_fraction: Plot roughly this fraction (0, 1] of each panel's
-            points instead of a fixed count — e.g. ``0.1`` for a quick 10%
-            look at a huge scan regardless of its actual size. Takes
-            precedence over `max_points` when given.
-        figsize: Size for a newly created figure. Ignored if `fig` is
-            given — its own size is used instead.
-        cmap: Colormap for the data panel's Z heatmap/point-cloud scatter.
+        data: Surface scan from `orient_scan()`, or a profile or DataFrame from
+            `orient_profile()`. A scan that is not oriented is plotted with a
+            warning.
+        landmarks: Boxes to draw for reference.
+        fig: Empty figure to draw on. A new one is made if omitted.
+        title: Figure title.
+        max_points: Most points to draw in each panel, approximately.
+        sample_fraction: Share of the points to draw, in place of `max_points`.
+        figsize: Size of a new figure, in inches.
+        cmap: Matplotlib colour map for the height map.
 
     Returns:
-        ``(fig, axes)`` — `fig` is `fig` if given, otherwise newly created;
-        `axes` is the 2x2 array of Axes (``[[xy, xz], [yz, data]]``) for
-        adjusting limits, titles, or anything else after the fact.
+        Tuple of the figure and its 2x2 array of axes.
 
     Raises:
-        ImportError: If matplotlib isn't installed.
-        TypeError: If `data` isn't a recognized type.
-        ValueError: If a DataFrame/ProfileResult lacks the experiment_x_mm/
-            y_mm/z_mm columns ``orient_profile()`` produces, if
-            `sample_fraction` is given outside (0, 1], or if `max_points`
-            is not positive.
+        ImportError: If matplotlib is not installed.
+        TypeError: If `data` is of another type.
+        ValueError: If a profile has no experiment coordinates, or if a sampling
+            value is out of range.
     """
     try:
         import matplotlib.pyplot as plt
@@ -226,52 +182,32 @@ def plot_survey_plan(
     ax: Optional[Any] = None,
     title: Optional[str] = None,
 ) -> Tuple["Figure", Any]:
-    """Top-down view of a planned survey, in the experiment frame.
+    """Draw a survey from above before running it.
 
-    Draws, in experiment coordinates (X right, Y up):
+    Shows numbered passes, swaths, ramps and the gantry's soft limits. With a lab,
+    it also shows the path of the gantry and the footprint from the scanner's real
+    mounting and active area. Nothing moves.
 
-    - the **experiment origin** and the **gantry origin** (gantry 0, 0 mapped
-      into the experiment frame — with a rotated experiment frame these sit
-      in different places and X/Y may run opposite ways);
-    - the gantry's **soft-limit envelope**, if limits are known;
-    - each pass's **sensor path** (solid, arrowed, numbered) and its
-      acceleration **lead-in** and **lead-out** (dotted) when the plan has them;
-    - each pass's planned **swath** (filled band).
-
-    Given a connected `lab` it also draws what the plan will really do, from
-    the live instrument frame, mounting and active area — the same numbers
-    ``SurveyRunner`` commands with:
-
-    - the **gantry carriage path** (dashed): where the gantry itself travels
-      to put the sensor on each pass, from the lead-in start to the lead-out
-      stop, offset from the sensor path by the instrument translation and
-      any edge reference;
-    - the **actual swath footprint** (outline): the active area's two X edges
-      carried through the mounting and the frames. It should coincide with
-      the planned band; if it lands on the wrong side of the sensor path, a
-      mounting or frame sign is wrong. Nothing moves and nothing is
-      commanded.
+    Passes must travel along X or Y.
 
     Args:
-        survey: A Survey (e.g. a Tile), or any iterable of Pass.
-        frames: A FrameRegistry. Taken from `lab.frames` when omitted.
-        lab: Optional connected FlumeLab, for the carriage path, the actual
-            footprint and the gantry soft limits. Only read from.
-        swath_mm: Swath width for passes that don't carry one (a Tile's
-            passes use its own `swath_mm`; a Traverse has none).
-        gantry_limits: ``{"X": (lo, hi), "Y": (lo, hi)}`` soft limits in
-            gantry mm. Read from `lab`'s gantry config when omitted.
-        landmarks: Optional boxes, see :class:`Landmark`.
-        ax: Existing Axes to draw into. Omit to create a new figure.
-        title: Axes title. Defaults to a pass-count summary.
+        survey: Survey or passes to draw.
+        frames: Registry with the experiment frame. Defaults to the lab's.
+        lab: Lab to take the frames, limits and scanner state from.
+        swath_mm: Swath width in mm, for surveys that do not set one.
+        gantry_limits: `(low, high)` in mm for `"X"` and `"Y"`. Defaults to the
+            soft limits in the lab's config.
+        landmarks: Boxes to draw for reference.
+        ax: Axes to draw on. New ones are made if omitted.
+        title: Plot title.
 
     Returns:
-        ``(fig, ax)``.
+        Tuple of the figure and the axes.
 
     Raises:
-        ImportError: If matplotlib isn't installed.
-        ValueError: If `survey` has no passes, or neither `frames` nor `lab`
-            was given.
+        ImportError: If matplotlib is not installed.
+        ValueError: If there are no passes, or if there are neither frames nor a
+            lab.
     """
     try:
         import matplotlib.pyplot as plt
@@ -402,32 +338,24 @@ def plot_trigger_delay(
     tol_mm: float = 2.0,
     title: Optional[str] = None,
 ) -> Tuple["Figure", Any]:
-    """Plot forward/reverse seam offsets against speed, and the delay they imply.
+    """Plot a trigger-delay calibration.
 
-    Takes the raw measurements of a trigger-delay calibration (one
-    reverse-minus-forward block offset per forward/reverse pair, at any mix of
-    speeds, with repeats) and shows:
-
-    - **left:** every offset against scan speed, the fitted trend
-      (``-2 * v * delay + constant``) and the pure-delay line through the
-      origin at the mean delay, with the seam tolerance band;
-    - **right:** the delay each measurement implies (ms) at each speed, its
-      mean and one standard deviation, so the scatter is visible and the
-      value to configure is the mean at the speed you will scan at. The 1-sigma
-      seam left by that mean is written under each speed.
+    The left panel shows the shift between forward and reverse scans against
+    speed, with the fit. The right panel shows the delay that each pair implies.
 
     Args:
-        speeds_mm_s: Scan speed of each measurement, mm/s.
-        offsets_mm: Reverse-minus-forward block offset of each, mm.
-        tol_mm: Seam tolerance to shade, mm.
+        speeds_mm_s: Scan speed of each forward and reverse pair, in mm/s.
+        offsets_mm: Reverse position minus forward position of the block, in mm.
+            NaN values are left out.
+        tol_mm: Half-width of the shaded tolerance band, in mm.
         title: Figure title.
 
     Returns:
-        ``(fig, (ax_offsets, ax_delays))``.
+        Tuple of the figure and its two axes.
 
     Raises:
-        ImportError: If matplotlib isn't installed.
-        ValueError: If the inputs are empty or of different length.
+        ImportError: If matplotlib is not installed.
+        ValueError: If the inputs are empty or differ in length.
     """
     try:
         import matplotlib.pyplot as plt
@@ -489,29 +417,24 @@ def plot_trajectory(
     fig: Optional["Figure"] = None,
     title: Optional[str] = None,
 ) -> Tuple["Figure", Any]:
-    """Preview a planned Survey/Pass list's XY/XZ/YZ motion, against landmarks.
+    """Plot the paths of a survey in the XY, XZ and YZ views.
 
-    Skeleton: draws each pass as a start->end line, colored by order, plus
-    a text summary panel (index, instrument, axis, length). Doesn't yet draw
-    the machine's own physical geometry (carriage/arm swept volume) — see
-    ``docs/guides/gantry-geometry-visualization-plan.md`` — nor accept raw
-    G-code text (gantry-frame, not experiment-frame; out of scope for the
-    same reason fences are, see this module's docstring).
+    Each line runs from `Pass.start` to `Pass.end`. The path covers the
+    instrument's measuring point and not the machine's moving parts. A fourth
+    panel lists the passes.
 
     Args:
-        data: A Survey, or any iterable of Pass (both already
-            experiment-frame — see ``laguna.survey``'s module docstring).
-        landmarks: Optional boxes to draw on each projection — see
-            :class:`Landmark`.
-        fig: Existing Figure to plot into. Omit to create a new one.
-        title: Figure title. Defaults to a pass-count summary.
+        data: Survey or passes to draw.
+        landmarks: Boxes to draw for reference.
+        fig: Empty figure to draw on. A new one is made if omitted.
+        title: Figure title.
 
     Returns:
-        ``(fig, axes)`` — see :func:`plot_acquisition`.
+        Tuple of the figure and its 2x2 array of axes.
 
     Raises:
-        ImportError: If matplotlib isn't installed.
-        ValueError: If `data` has no passes.
+        ImportError: If matplotlib is not installed.
+        ValueError: If there are no passes.
     """
     try:
         import matplotlib.pyplot as plt
@@ -551,7 +474,20 @@ def plot_trajectory(
 def _extract(
     data: Any, max_points: int, sample_fraction: Optional[float], cmap: str
 ):
-    """Return ((N, 3) experiment-frame points, panel(ax) -> None)."""
+    """Get the points and the data-panel function for an input.
+
+    Args:
+        data: Surface scan, profile or DataFrame.
+        max_points: Most points to draw in the data panel.
+        sample_fraction: Share of the points to draw instead.
+        cmap: Colour map for a height map.
+
+    Returns:
+        Tuple of an (N, 3) array in mm and a function that draws on an axes.
+
+    Raises:
+        TypeError: If `data` is of another type.
+    """
     from .robot.macron.profiler import ProfileResult
     from .scanner.pointcloud import SurfaceScan
 
@@ -677,15 +613,18 @@ def _plot_surface_panel(
     sample_fraction: Optional[float] = None,
     cmap: str = "viridis",
 ) -> None:
-    """Z heatmap, downsampled — same method as scripts/visualize_scan.py.
+    """Draw a surface scan as a height map.
 
-    ``x_mm``/``y_mm`` 1D (uniform surface) renders via ``imshow`` with a
-    flat extent; 2D (point cloud — including any scan run through
-    ``orient_scan()``, which always downgrades to per-cell storage, and
-    ``Tile.stitch()``'s merged output, a flat ``(1, N)`` grid) renders as a
-    real scatter of each cell's own (x, y), since imshow's extent assumes
-    uniform column spacing that a point cloud doesn't have — see that
-    script's ``plot_scan()`` docstring for the full rationale.
+    A scan with even spacing is drawn as an image. One with a position for every
+    cell is drawn as coloured points. Colours cover the 1st to the 99th percentile
+    of height.
+
+    Args:
+        ax: Axes to draw on.
+        scan: The scan.
+        max_points: Most cells to draw, approximately.
+        sample_fraction: Share of the cells to draw instead.
+        cmap: Matplotlib colour map.
     """
     z, x, y = scan.z_mm, scan.x_mm, scan.y_mm
     non_uniform_xy = x.ndim == 2
@@ -763,7 +702,12 @@ def _plot_profile_panel(
 
 
 def _plot_trajectory_panel(ax: Any, passes: Sequence["Pass"]) -> None:
-    """Text summary table — index, instrument, axis, length, scan speed."""
+    """List the passes in a table.
+
+    Args:
+        ax: Axes to draw on.
+        passes: Passes to list.
+    """
     ax.axis("off")
     rows = [
         [str(p.index), p.instrument, p.axis, f"{p.length_mm:.0f}", f"{p.scan_speed or '-'}"]

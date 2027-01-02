@@ -123,7 +123,7 @@ class TestDecodePdin:
 # WTT12L PowerProx (via DP4200 bridge) decode — mirrors
 # laguna.rangefinder.decode_dp4200_wtt12l_analog_pdin(), duplicated here
 # per this file's standalone-deployment constraint (see module docstring).
-# Hardware-confirmed readings from docs/WTT12L_POWERPROX_SETUP.md.
+# Hardware-confirmed readings from archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md.
 # ---------------------------------------------------------------------------
 
 

@@ -6,13 +6,13 @@ distance, as opposed to the continuous polling loop TopographicProfiler
 uses during a scan (gantry_agent.py's _poll_pdin_loop, ~380 Hz over a
 persistent connection). For a one-off read like this, plain urllib is
 fine — the tight-loop-choking issue documented in
-docs/MQTT_AL1342_SETUP.md only shows up under rapid repeated polling with
+archive/docs-pre-rework:docs/MQTT_AL1342_SETUP.md only shows up under rapid repeated polling with
 a fresh TCP connection per request, not a single occasional read.
 
 --- Background you need before running this ---
 
 1. The AL1342 has no MQTT push mechanism worth using for this (only a
-   500ms/2Hz-floor timer subscribe — see docs/MQTT_AL1342_SETUP.md). All
+   500ms/2Hz-floor timer subscribe — see archive/docs-pre-rework:docs/MQTT_AL1342_SETUP.md). All
    reads here go over plain HTTP POST to the device directly.
 
 2. The AL1342 has no DNS of its own — always address it by raw IP.
@@ -20,7 +20,7 @@ a fresh TCP connection per request, not a single occasional read.
 3. Addressing: /iolinkmaster/port[N]/iolinkdevice/pdin/getdata, where N is
    the IO-Link port the OD2000 is physically connected to. On the
    2026-07-28 session's hardware this was port 2 — confirm on your own
-   setup (see docs/MQTT_AL1342_SETUP.md Step 6 for how the port was found:
+   setup (see archive/docs-pre-rework:docs/MQTT_AL1342_SETUP.md Step 6 for how the port was found:
    walk ports 1-8, read vendorid/productname on each).
 
 4. The response value is a hex string; decode_od2000_pdin() (this repo's

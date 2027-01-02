@@ -1,9 +1,12 @@
-"""Offline post-processing of saved scans: ROI, exclusion zones, denoise, ground filter, DEM.
+"""Turn saved scans into clean elevation maps (DEMs).
 
-Uses LAStools for the point-cloud work. Install the Python side with
-``pip install 'laguna[postprocess]'``. See ``docs/guides/postprocess-scans.md``.
-The interactive editor (:class:`laguna.postprocess.editor.ShapeEditor`) is
-not imported here, because it needs a Jupyter kernel.
+Each scan is clipped to a region, cleared of noise, reduced to ground points
+and gridded. This uses LAStools, which must be installed separately. The
+`laguna-postprocess` command does the same from a terminal.
+
+Example:
+    >>> cfg = load_postprocess_config("postprocess.yaml")
+    >>> results = run(["scans/"], cfg)
 """
 
 from .config import (

@@ -1,10 +1,9 @@
 site_name: laguna docs
-site_description: Hydraulic flume lab control framework — subsystem guides and architecture reference
+site_description: Flume lab control framework — manual, guides, tutorials and API reference
 docs_dir: docs
 repo_url: https://github.com/ericbarefoot/laguna
 
 theme:
-  name: material
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -66,74 +65,71 @@ plugins:
             members_order: source
             filters: ["!^_"]
 
+# `make docs-build` fails on a page with no entry here (see scripts/build_docs.py).
 nav:
   - Home: index.md
-  - Getting Started:
-      - Architecture: ARCHITECTURE.md
-      - Quick reference: QUICKREF.md
-      - FlumeLab setup & logging guide: FLUMELAB_SETUP_GUIDE.md
-  - Workflow Guides:
-      - Overview: guides/index.md
-      - Getting started: guides/getting-started.md
-      - Rehearsing with simulate=True: guides/simulate.md
-      - Scheduling a multi-subsystem experiment: guides/scheduled-experiment.md
-      - Driving the gantry safely: guides/gantry-motion.md
-      - Setting up CI on GitHub: guides/continuous-integration.md
-      - Plotting saved scans and profiles: guides/plot-saved-acquisitions.md
-      - Post-processing scans into DEMs: guides/postprocess-scans.md
-      - "Plan: gantry geometry visualization": guides/gantry-geometry-visualization-plan.md
-  - Gantry:
-      - Usage guide: GANTRY_GUIDE.md
-      - Technical reference: MACRON_GANTRY.md
-      - Config parameter reference: GANTRY_CONFIG_REFERENCE.md
-      - Motion layers & guards: MOTION_CONTROL_LAYERS.md
-      - Wireless pendant: JOYSTICK_PENDANT.md
-      - Pendant on-rig checklist: JOYSTICK_RIG_CHECKLIST.md
-      - Rangefinder profiling: RANGEFINDER_PROFILING.md
-      - MQTT & AL1342 setup: MQTT_AL1342_SETUP.md
-      - WTT12L PowerProx setup: WTT12L_POWERPROX_SETUP.md
-  - Subsystems:
-      - Camera: subsystems/camera.md
-      - Weir: subsystems/weir.md
-      - Gauge: subsystems/gauge.md
-      - Rangefinder: subsystems/rangefinder.md
-      - Scanner: subsystems/scanner.md
-      - Scanner setup & tuning: subsystems/scanner-setup.md
-      - Reference frames: subsystems/frames.md
-      - Flow: subsystems/flow.md
-      - Schedule: subsystems/schedule.md
-      - Timing: subsystems/timing.md
-      - Experiment runner: subsystems/experiment.md
-      - Data & storage: subsystems/data_storage.md
-  - Camera USB setup: CAMERA_USB_SETUP.md
-  - Adding a new subsystem: ADDING_A_SUBSYSTEM.md
-  - Contributing: CONTRIBUTING.md
+  - Getting started:
+      - getting-started/index.md
+      - Installation: getting-started/installation.md
+      - Quick start: getting-started/quickstart.md
+  - Tutorials:
+      - tutorials/index.md
+      - 1. Follow a schedule: tutorials/01-follow-a-schedule.md
+      - 2. Pause, stop and recover: tutorials/02-pause-stop-and-recover.md
+      - 3. Move the gantry: tutorials/03-move-the-gantry.md
+      - 4. Scan a surface: tutorials/04-scan-a-surface.md
+      - 5. Schedule your own action: tutorials/05-schedule-your-own-action.md
+      - 6. From rehearsal to the rig: tutorials/06-from-rehearsal-to-rig.md
+  - Guides:
+      - guides/index.md
+      - Configure the rig: guides/configure-the-rig.md
+      - Rehearse an experiment: guides/rehearse-an-experiment.md
+      - Bench-test the instruments: guides/bench-test.md
+      - Position the gantry: guides/position-the-gantry.md
+      - Schedule a run: guides/schedule-a-run.md
+      - Pause and recover: guides/pause-and-recover.md
+      - Scan the bed: guides/scan-the-bed.md
+      - Process scans: guides/process-scans.md
+      - Add a subsystem: guides/add-a-subsystem.md
+  - Manual:
+      - manual/index.md
+      - Safety: manual/safety.md
+      - Operations: manual/operations.md
+      - Recovery: manual/recovery.md
+      - Gantry: manual/gantry.md
+      - Flow, weir and gauge: manual/flow-and-level.md
+      - Scanning: manual/scanning.md
+      - Cameras: manual/cameras.md
+      - Configuration: manual/configuration.md
+      - Schedules: manual/schedules.md
+      - Data and logs: manual/data.md
+      - Rig checks: manual/rig-checks.md
+  - Cheatsheets:
+      - cheatsheets/index.md
+      - Safety and operations: cheatsheets/safety-and-operations.md
+      - Gantry: cheatsheets/gantry.md
+      - Config and schedule: cheatsheets/config-and-schedule.md
+      - Scanning: cheatsheets/scanning.md
   - API reference:
-      - Overview: reference/index.md
-      - Core & config: reference/core.md
+      - reference/index.md
+      - Lab and config: reference/core.md
       - Safety: reference/safety.md
-      - Macron gantry driver: reference/macron.md
-      - Camera: reference/camera.md
-      - Weir: reference/weir.md
-      - Gauge: reference/gauge.md
-      - Rangefinder: reference/rangefinder.md
-      - Scanner: reference/scanner.md
-      - Flow: reference/flow.md
-      - Reference frames: reference/frames.md
-      - Survey: reference/survey.md
-      - Visualization: reference/viz.md
-      - Post-processing: reference/postprocess.md
-      - Schedule: reference/schedule.md
-      - Timing: reference/timing.md
       - Experiment runner: reference/experiment.md
       - Simulation: reference/simulation.md
-      - Data & storage: reference/data_storage.md
+      - Timing: reference/timing.md
+      - Schedule: reference/schedule.md
+      - Gantry: reference/gantry.md
+      - Wireless pendant: reference/joystick.md
+      - Surveys: reference/survey.md
+      - Laser scanner: reference/scanner.md
+      - Rangefinders: reference/rangefinder.md
+      - Cameras: reference/camera.md
+      - Weir: reference/weir.md
+      - Gauge: reference/gauge.md
+      - Flow: reference/flow.md
+      - MQTT: reference/mqtt.md
+      - Frames and alignment: reference/frames.md
+      - Post-processing: reference/postprocess.md
+      - Plotting: reference/viz.md
+      - Data and storage: reference/data.md
   - Changelog: CHANGELOG.md
-  - Archive:
-      - Overview: archive/index.md
-      - Docs history: archive/DOCS_OVERHAUL_HISTORY.md
-      - Co-scripting roadmap: archive/COSCRIPTING_ROADMAP.md
-      - Gantry unit calibration finding: archive/GANTRY_UNIT_CALIBRATION.md
-      - Sensor noise characterization: archive/SENSOR_NOISE_CHARACTERIZATION.md
-      - Gocator SDK notes: archive/gocator/GOCATOR_SDK_NOTES.md
-      - Gocator concepts: archive/gocator/GOCATOR_CONCEPTS.md

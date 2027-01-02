@@ -1,30 +1,8 @@
-"""Measure and calibrate the trigger delay of a gantry-coordinated scan.
+"""Measure the delay between commanding a move and capturing the scan.
 
-``GocatorScanner.scan_with_gantry()`` starts the move, waits for the axis to
-come off its acceleration ramp, then fires the software trigger. That wait is
-computed from the axis kinematics and assumes the axis starts moving the
-instant the move is commanded. It doesn't: there is a latency between the
-command and the motion (serial link, controller, jerk-limited ramp). The
-trigger therefore fires that much early, the surface is anchored to a position
-the axis hasn't reached, and each scan is displaced along its own travel
-direction by ``speed * latency``.
-
-A forward and a reverse pass over the same block are displaced in *opposite*
-directions, so the block appears shifted between them by
-``reverse - forward = -2 * speed * latency``. That difference is the thing to
-measure; this module turns it into a delay to add before the trigger
-(``gocator.trigger_delay_s``). A latency is a time, so the shift grows with
-speed; fitting several speeds separates it from any constant offset in mm
-(a ramp-distance error, say), which a delay cannot fix.
-
-**Calibrate at the speed you will scan at.** On this rig the implied delay
-fell from about 74 ms at 50 mm/s to 59 ms at 150 mm/s, and a single
-measurement scatters by 1-2 mm (several ms of delay). The robust procedure is
-therefore a handful of repeats at the planned speed
-(:func:`summarize_trigger_delay`): the mean is the delay to configure and the
-scatter says how well a single delay can do. Several speeds
-(:func:`fit_trigger_delay`) are for checking the model, not for choosing a
-delay to use at one speed.
+If capture and motion are out of step by a fixed time, a scan is shifted along
+travel by speed times delay. A forward and a reverse scan shift in opposite
+directions, so the distance between them is twice that.
 """
 
 from __future__ import annotations
@@ -43,21 +21,19 @@ def block_travel_offset(
     expected_size_mm: Optional[Sequence[float]] = None,
     **find_kwargs: Any,
 ) -> Optional[float]:
-    """Where the block sits along travel in the reverse pass minus the forward pass.
+    """Measure how far a block moves between a forward and a reverse scan.
 
     Args:
-        forward_points: Oriented ``(N, 3)`` points of the pass that travelled
-            toward increasing coordinate along `travel_axis`.
-        reverse_points: The pass over the same block travelling the other way.
-        travel_axis: Column (0 = X, 1 = Y) the passes travel along, in the
-            frame the points are in.
-        expected_size_mm: Block footprint, see
-            :func:`~laguna.scanner.block_finder.find_block`.
-        **find_kwargs: Passed to ``find_block``.
+        forward_points: Forward scan in experiment coordinates, (N, 3), in mm.
+        reverse_points: Reverse scan over the same block.
+        travel_axis: Column of the travel axis: 0, 1 or 2. Only 0 and 1 work,
+            because the block is located in X and Y.
+        expected_size_mm: Block size in X and Y, in mm.
+        **find_kwargs: Other options for `find_block()`.
 
     Returns:
-        ``centre_reverse - centre_forward`` along the travel axis, mm, or None
-        if the block isn't found in both.
+        Reverse position minus forward position, in mm. None if the block was not
+        found in both scans.
     """
     fwd = find_block(forward_points, expected_size_mm=expected_size_mm, **find_kwargs)
     rev = find_block(reverse_points, expected_size_mm=expected_size_mm, **find_kwargs)
@@ -70,29 +46,22 @@ def fit_trigger_delay(
     speeds_mm_s: Sequence[float],
     offsets_mm: Sequence[float],
 ) -> Dict[str, Any]:
-    """Solve the trigger delay from reverse-minus-forward block offsets.
+    """Fit a delay to shifts measured at one or more speeds.
 
-    Each measurement is the offset ``d`` (see :func:`block_travel_offset`) at a
-    scan speed ``v``. The model is ``d = -2 * v * delay + constant``.
-
-    - One speed: the constant is assumed zero and ``delay = -d / (2 v)``.
-    - Two or more: a least-squares line through ``(v, d)``; the slope gives
-      the delay and the intercept is reported separately, as the part a delay
-      cannot remove.
+    The model is `offset = -2 * delay * speed + constant`. With only one speed the
+    constant is taken as 0.
 
     Args:
-        speeds_mm_s: Scan speeds, mm/s, all positive.
-        offsets_mm: The reverse-minus-forward offset measured at each, mm.
+        speeds_mm_s: Scan speed of each pair, in mm/s.
+        offsets_mm: Reverse position minus forward position, in mm.
 
     Returns:
-        Dict with ``delay_s`` (signed; positive means the trigger fires early
-        and should be delayed, negative means it fires late), ``constant_mm``
-        (the fitted intercept, 0.0 for a single speed), ``rms_residual_mm``,
-        ``n`` and ``per_speed_delay_s`` (each measurement's own estimate).
+        Dict with `delay_s` (s), `constant_mm` (mm), `rms_residual_mm` (mm), `n`
+        and `per_speed_delay_s`, the delay that each pair implies on its own (s).
 
     Raises:
-        ValueError: If the inputs differ in length, are empty, or contain a
-            non-positive speed.
+        ValueError: If the inputs are empty, differ in length, or contain a speed
+            that is not positive.
     """
     v = np.asarray(speeds_mm_s, dtype=float)
     d = np.asarray(offsets_mm, dtype=float)
@@ -117,24 +86,21 @@ def fit_trigger_delay(
 
 
 def summarize_trigger_delay(speed_mm_s: float, offsets_mm: Sequence[float]) -> Dict[str, Any]:
-    """Mean and scatter of the trigger delay from repeated measurements at one speed.
+    """Summarise repeated measurements at one speed.
 
     Args:
-        speed_mm_s: The scan speed every measurement was made at, mm/s.
-        offsets_mm: Reverse-minus-forward block offsets from repeated
-            forward/reverse pairs at that speed, mm.
+        speed_mm_s: Scan speed in mm/s.
+        offsets_mm: Reverse position minus forward position, in mm. NaN values are
+            left out.
 
     Returns:
-        Dict with ``delay_s`` (the mean implied delay, the value to configure),
-        ``std_s`` (sample standard deviation, NaN for a single measurement),
-        ``sem_s`` (standard error of the mean), ``ci95_s`` (half-width of the
-        95% confidence interval of the mean, Student's t), ``n``,
-        ``samples_s`` (each measurement's own delay), ``seam_sigma_mm`` (the
-        1-sigma seam one pair would still show with the mean delay applied,
-        ``2 * speed * std``) and ``mean_offset_mm`` (the raw mean offset).
+        Dict with the mean `delay_s`, `std_s`, `sem_s`, the half-width of the 95%
+        confidence interval `ci95_s`, `n`, `samples_s`, `seam_sigma_mm` (expected
+        spread of the shift between passes, mm) and `mean_offset_mm`. Spreads are
+        NaN for a single measurement.
 
     Raises:
-        ValueError: If the speed isn't positive or there are no measurements.
+        ValueError: If the speed is not positive, or if no value is usable.
     """
     v = float(speed_mm_s)
     d = np.asarray(offsets_mm, dtype=float)

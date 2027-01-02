@@ -1,80 +1,49 @@
 #!/usr/bin/env python3
-"""Persistent serial bridge agent for the Snap2Motion OEM-2T controller.
+"""Program on the Raspberry Pi that talks to the gantry controller.
 
-Runs on the Raspberry Pi next to the controller. Deployed and launched over
-SSH by PiGantryConnection (see pi_bridge.py on the PC side) — this file is
-intentionally standalone, depending only on pyserial (not the laguna
-package), so it can be SFTP'd to the Pi and run with a bare
-`python3 gantry_agent.py --port <device> --baud <rate>` without installing
-anything else there.
+`PiGantryConnection` copies this file to the Pi and starts it over SSH. It is the only
+program that uses the serial port. It needs nothing but Python and pyserial, and it
+must not import `laguna`. That is why some functions exist both here and elsewhere in
+the package. Keep them identical.
 
-This agent is the SOLE owner of the BLC serial port for its whole lifetime.
-Both interactive axis commands AND full topographic scans (with live OD2000
-distance data) go through this one process — there is no longer a separate
-scan_runner.py that takes turns owning the serial port. All serial access
-goes through SerialBridge.send(), which holds a lock for the full write+read
-round trip, so the main stdin-reading thread and the background scan-worker
-thread (below) can never interleave bytes on the wire even though they run
-concurrently. This directly guards against a documented failure mode:
-pipelined/interleaved commands previously hung the BLC controller, requiring
-a physical power-cycle to recover.
+It reads one JSON message per line from standard input and answers on standard output.
+Standard error carries log messages for people.
 
-Protocol (newline-delimited JSON on stdin/stdout, matching pi_bridge.py):
-  stdin  -> {"id": N, "cmd": "A1 ACP", "timeout": 5.0}
-            {"op": "ping"}
-            {"op": "close"}
-            {"id": N, "op": "scan_start", "axis": "A1", "end_mm": 500.0,
-             "feed_rate_mm_s": 5.0, "al1342_host": "192.168.1.251",
-             "pdin_port": 2, "output": "/tmp/profile_....csv",
-             "sensor": "od2000"}                    ("sensor" optional, defaults to
-                                                       "od2000"; the other supported
-                                                       value is "wtt12l_powerprox" —
-                                                       see _decode_dp4200_wtt12l_pdin)
-            {"op": "scan_stop"}
-            {"op": "scan_status"}
-  stdout <- {"ready": true}                      (once, at startup)
-            {"id": N, "raw": "0 12.000 >"}
-            {"id": N, "error": "...", "code": 600}
-            {"id": N, "scan_started": true, "start_pos_mm": ..., "accel_mm_s2": ...,
-             "decel_mm_s2": ...}                  (immediate ack — the scan itself
-                                                     then runs on a background thread)
-            {"id": N, "error": "..."}              (scan_start rejected: safe_mode,
-                                                     already running, bad axis state)
-            {"scan_stop_ack": true}
-            {"scan_running": true|false}           (reply to scan_status)
-            {"scan_done": true, "id": N, "csv_path": ..., "meta_path": ...,
-             "actual_start_mm": ..., "actual_end_mm": ..., "samples": N,
-             "achieved_rate_hz": ...}               (ASYNC — pushed whenever the
-                                                      background scan finishes, not
-                                                      in response to any one request)
-            {"scan_error": "...", "id": N}          (ASYNC, same as above)
-  stderr <- human-readable progress/diagnostic lines only, never JSON —
-            streamed back and logged by the coordinator (same discipline as
-            laguna.camera.agent)
+Messages it accepts::
 
-Safe-mode gate: this agent keeps its OWN copy of the query-only allowlist
-below, deliberately duplicated from pi_bridge.py's SAFE_COMMANDS rather than
-imported from it, because this script must run standalone on a host that
-does not have the laguna package installed. It is enforced independently of
-the PC-side gate — defense in depth, so a bug in the PC-side driver can't
-reach the wire even if it somehow bypasses the client-side check. Pass
---allow-motion to disable this; only ever intended for Stage 3 testing,
-after the user has explicitly lifted the no-motion restriction. scan_start
-is gated the same way (checked against "BMT", which is not on the allowlist
-at all) — a scan cannot move the gantry unless the agent was launched with
---allow-motion, exactly like any other motion command.
+    {"id": 1, "cmd": "A1 ACP", "timeout": 5.0}
+    {"id": 2, "op": "scan_start", "axis": "A1", "end_mm": 500.0,
+     "feed_rate_mm_s": 5.0, "al1342_host": "192.168.1.251", "pdin_port": 2,
+     "output": "/tmp/profile.csv", "sensor": "od2000"}
+    {"op": "scan_stop"}
+    {"op": "scan_status"}
+    {"op": "ping"}
+    {"op": "close"}
 
-Every command sent and its response (or error) is appended to an audit log
-file next to this script for after-the-fact review.
+Messages it sends::
 
-OD2000/AL1342 data collection (ported from the retired scan_runner.py,
-2026-07-28): the AL1342 has no push mechanism faster than 2 Hz for
-continuous process data (only timer[n]-based subscribe, with a documented
-and measured 500ms floor) — so scans poll pdin/getdata directly over a
-persistent HTTP connection instead, which measured ~380 Hz with zero errors
-on hardware. The OD2000 laser is switched on/off around each scan via IODD
-index 97/0 ("Sender configuration"): "00" = on, "01" = off — note these are
-inverted from what "0/1" might suggest.
+    {"ready": true}
+    {"id": 1, "raw": "0 12.000 >"}
+    {"id": 1, "error": "...", "code": 600}
+    {"id": 2, "scan_started": true, "start_pos_mm": 0.0, "accel_mm_s2": 50.0,
+     "decel_mm_s2": 50.0}
+    {"id": 2, "scan_done": true, "csv_path": "...", "meta_path": "...",
+     "actual_start_mm": 0.0, "actual_end_mm": 500.0, "samples": 38000,
+     "achieved_rate_hz": 380.0}
+    {"id": 2, "scan_error": "..."}
+    {"scan_stop_ack": true}
+    {"scan_running": false}
+    {"pong": true}
+
+`scan_done` and `scan_error` arrive whenever the pass ends, between other answers.
+
+Without `--allow-motion`, only reads and stops reach the controller. `ENA` never does.
+Commands are sent one at a time, because overlapping commands have made the controller
+hang until it was power-cycled.
+
+Warning:
+    Passes convert with a fixed 15 mm per controller unit (`MM_PER_ACP_UNIT`) and
+    ignore the configured scale and offset of the axis.
 """
 
 import argparse
@@ -97,7 +66,7 @@ except ImportError:
 
 
 # Real mm per raw controller (ACP) unit on the linear (X/Y/Z) axes —
-# confirmed on hardware 2026-07-28, see docs/archive/GANTRY_UNIT_CALIBRATION.md.
+# confirmed on hardware 2026-07-28, see archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md.
 # This is the ONE place scan math converts between the two: incoming
 # end_mm/feed_rate_mm_s (real mm, from the scan_start request) are divided
 # by this to get the raw ACP values the BMT/SPD hardware commands need;
@@ -140,22 +109,32 @@ _stdout_lock = threading.Lock()
 
 
 def _log(msg: str) -> None:
-    """Write a timestamped progress line to stderr so the coordinator can stream it."""
+    """Write a message with the time to standard error.
+
+    Args:
+        msg: The message.
+    """
     ts = time.strftime("%H:%M:%S", time.localtime()) + f".{int(time.time() % 1 * 1000):03d}"
     print(f"[agent {ts}] {msg}", file=sys.stderr, flush=True)
 
 
 def _emit(obj: dict) -> None:
-    """Write one JSON line to stdout.
+    """Send one message to the computer. Safe to call from any thread.
 
-    Guarded so the main thread and the scan worker thread never interleave
-    partial writes.
+    Args:
+        obj: The message.
     """
     with _stdout_lock:
         print(json.dumps(obj), flush=True)
 
 
 def _audit(log_path: Path, entry: dict) -> None:
+    """Append an entry with the time to the log file. A failure is only logged.
+
+    Args:
+        log_path: The file.
+        entry: The entry.
+    """
     entry = dict(entry, ts=time.time())
     try:
         with open(log_path, "a") as f:
@@ -165,7 +144,17 @@ def _audit(log_path: Path, entry: dict) -> None:
 
 
 def parse_command(cmd: str):
-    """Split a formatted ASCII command into (mnemonic, arg_count). See pi_bridge.py."""
+    """Split a command into its name and number of arguments.
+
+    Args:
+        cmd: The command, such as `"A1 SPD 20"`.
+
+    Returns:
+        parts (tuple): The name in upper case, and the number of arguments.
+
+    Raises:
+        ValueError: If the command is empty or consists only of an axis.
+    """
     tokens = cmd.split()
     if not tokens:
         raise ValueError("empty command")
@@ -176,11 +165,13 @@ def parse_command(cmd: str):
 
 
 def check_ena_banned(cmd: str) -> None:
-    """Raise if cmd addresses ENA. Enforced regardless of safe_mode.
+    """Refuse the `ENA` command, which crashes the controller. Applies in every mode.
 
-    See _ENA_RE. This is the last line of defense before the wire: even a
-    raw command that bypassed both PC-side layers must not reach the
-    controller, because the responder does not survive it.
+    Args:
+        cmd: The command.
+
+    Raises:
+        PermissionError: If the command contains `ENA`.
     """
     if _ENA_RE.search(cmd):
         raise PermissionError(
@@ -197,7 +188,11 @@ STOP_MNEMONICS = frozenset({"BST", "ABT", "STP"})
 
 
 def is_stop_command(cmd: str) -> bool:
-    """True if `cmd` can only stop motion or engage a brake."""
+    """Return True if a command can only stop motion or apply a brake.
+
+    Args:
+        cmd: The command.
+    """
     try:
         mnemonic, arg_count = parse_command(cmd)
     except ValueError:
@@ -210,13 +205,14 @@ def is_stop_command(cmd: str) -> bool:
 
 
 def check_safe_mode(cmd: str) -> None:
-    """Check if a command is allowed by safe_mode restrictions.
+    """Refuse a command that is not allowed in `safe_mode`.
 
     Args:
-        cmd: Command string to check.
+        cmd: The command.
 
     Raises:
-        PermissionError: If the command is blocked by safe_mode.
+        PermissionError: If it is neither a listed read nor a stop.
+        ValueError: If the command is empty or consists only of an axis.
     """
     if is_stop_command(cmd):
         return
@@ -230,17 +226,16 @@ def check_safe_mode(cmd: str) -> None:
 
 
 def _parse_blc_response(raw: str) -> str:
-    """Parse a raw '>'-terminated BLC response into its success value token.
+    """Extract the value from the controller's answer.
 
-    Duplicated from laguna.robot.macron.connection._parse_response — this
-    agent must remain standalone (no laguna install on the Pi), same reason
-    SAFE_COMMANDS is duplicated rather than imported. Keep in sync by hand.
+    Args:
+        raw: The text received.
 
-    Response envelope: success is "0 <value> >", error is "<escape_code> >".
-    Used only by the scan worker thread, which (unlike the interactive
-    command path) needs actual parsed values on the Pi side to do dead-
-    reckoning math and check MIF — interactive commands still forward their
-    raw text to the PC, which parses it itself via the same logic.
+    Returns:
+        The first value after the status, or `"0"` if there is none.
+
+    Raises:
+        ValueError: If the controller reports an error or the answer makes no sense.
     """
     payload = raw.split(">", 1)[0]
     lines = [line for line in re.split(r"[\r\n]+", payload) if line.strip()]
@@ -260,19 +255,24 @@ def _parse_blc_response(raw: str) -> str:
 # retired scan_runner.py (OD2000 decode), plus the WTT12L PowerProx
 # analog-via-DP4200 decode added once the WTT12L's own native IO-Link
 # process data was found not to validate on this AL1342 — see
-# docs/WTT12L_POWERPROX_SETUP.md and laguna.rangefinder's
+# archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md and laguna.rangefinder's
 # decode_dp4200_wtt12l_analog_pdin(), which this mirrors (duplicated here,
 # not imported, per this file's standalone-deployment constraint above).
 # ---------------------------------------------------------------------------
 
 
 def _decode_pdin(hex_str: str, pdin_port: int) -> dict:
-    """Decode OD2000 7002T15 6-byte PDIN hex string.
+    """Decode a reading of the OD2000.
 
-    Confirmed on hardware 2026-07-28: big-endian int32 nm (bytes 0-3) decoded
-    to 808.28 mm against a physically measured 808.4 mm +/- 0.1 mm reference.
-    Byte 4 ("scale") was observed as 247, not 0 as originally assumed —
-    unexplained, but unused in this decode (no scale multiplication applied).
+    Bytes 0 to 3 are the distance in nm, signed and with the highest byte first. Byte 4 is
+    a scale that is not applied. Bits 0 and 1 of byte 5 are the switching outputs.
+
+    Args:
+        hex_str: The reading, as hexadecimal text.
+        pdin_port: Not used.
+
+    Returns:
+        A dict with `distance_nm`, `distance_mm`, `scale`, `q1` and `q2`.
     """
     raw = bytes.fromhex(hex_str)
     distance_nm = int.from_bytes(raw[0:4], "big", signed=True)
@@ -286,25 +286,18 @@ def _decode_pdin(hex_str: str, pdin_port: int) -> dict:
 
 
 def _decode_dp4200_wtt12l_pdin(hex_str: str, pdin_port: int) -> dict:
-    """Decode a WTT12L-A2523 PowerProx reading from an analog output.
+    """Decode a reading of the WTT12L's analog output, taken by a DP4200.
 
-    Digitized by an ifm DP4200 IO-Link analog-input bridge plugged into
-    pdin_port in place of the WTT12L's own IO-Link connection (the WTT12L's
-    native process data never validated on this AL1342 — see
-    docs/WTT12L_POWERPROX_SETUP.md).
+    Bytes 0 and 1 are the current in µA. The distance assumes that 4 to 20 mA stands for
+    100 to 1400 mm, which is the sensor's factory setting. Calibrate against `current_ma` for
+    real measurements.
 
-    4 bytes (8 hex chars), big-endian, two 16-bit channel fields — channel 1
-    (bytes 0-1) confirmed on hardware to be current in uA from the WTT12L's
-    Qa analog output; channel 2 (bytes 2-3) confirmed constant regardless of
-    target distance (unconnected DP4200 input) and not decoded here.
+    Args:
+        hex_str: The reading, as hexadecimal text.
+        pdin_port: Not used.
 
-    Distance conversion assumes the sensor's un-taught default 4-20mA span
-    (100mm..1400mm) — unconfirmed against the sensor's actual teach
-    parameters, expect more slop than the OD2000's decode. pdin_port is
-    accepted only for call-signature symmetry with _decode_pdin (used
-    identically as a dict-dispatch target in _poll_pdin_loop/_run_scan) —
-    the WTT12L has no per-port-dependent decode step, unlike a real
-    multi-port-aware decoder might.
+    Returns:
+        A dict with `current_ma` and `distance_mm`.
     """
     raw = bytes.fromhex(hex_str)
     channel1_raw = int.from_bytes(raw[0:2], "big", signed=False)
@@ -328,21 +321,24 @@ SENSOR_DECODERS = {
 
 
 def _extract_pdin_hex_from_getdata(resp: dict) -> str:
-    """Extract the pdin hex string from an AL1342 getdata HTTP response.
+    """Return the reading from the IO-Link master's answer.
 
-    Response shape: {"cid": -1, "data": {"value": "<hex>"}, "code": 200}
+    Args:
+        resp: The answer.
     """
     return resp["data"]["value"]
 
 
 def _set_laser(al1342_host: str, pdin_port: int, on: bool) -> bool:
-    """Turn the OD2000 laser on or off via IO-Link acyclic write.
+    """Switch the OD2000's laser on or off. Failures are only logged.
 
-    OD2000 IODD parameter "Sender configuration": index 97 (0x61), subindex 0,
-    UInt8. 0 = Sender active (laser on), 1 = Sender not active (laser off).
-    Confirmed on hardware 2026-07-28 via the AL1342's iolwriteacyclic service.
-    Returns True if the write succeeded (code 200), False otherwise — a
-    failure here should not abort the scan, just get logged.
+    Args:
+        al1342_host: IP address of the IO-Link master.
+        pdin_port: Port that the sensor is on.
+        on: True to switch it on. The sensor's own setting is inverted: 0 is on.
+
+    Returns:
+        True if the sensor confirmed.
     """
     conn = http.client.HTTPConnection(al1342_host, 80, timeout=5)
     payload = json.dumps({
@@ -372,17 +368,18 @@ def _set_laser(al1342_host: str, pdin_port: int, on: bool) -> bool:
 def _poll_pdin_loop(al1342_host: str, pdin_path: str, out_queue: "queue.Queue[dict]",
                      stop_event: threading.Event, pdin_port: int,
                      decode_fn=_decode_pdin) -> None:
-    """Continuously poll pdin/getdata over a persistent HTTP connection.
+    """Read the sensor as fast as possible until told to stop.
 
-    Confirmed on hardware: a fresh TCP connection per request (e.g. via
-    urllib) chokes the AL1342's embedded HTTP server within a couple seconds
-    of tight-loop polling. Reusing one http.client.HTTPConnection avoids
-    this entirely and sustained ~380 Hz with zero errors over 5s.
+    One HTTP connection is kept open, because opening one per reading is much slower. After
+    an error this waits a moment, connects again and goes on.
 
-    decode_fn: which sensor's pdin decode to apply — _decode_pdin (OD2000,
-    default, matches every caller before the WTT12L PowerProx was added) or
-    _decode_dp4200_wtt12l_pdin. Both take (hex_str, pdin_port) and return a
-    dict; only the dict's key set differs downstream (see SENSOR_DECODERS).
+    Args:
+        al1342_host: IP address of the IO-Link master.
+        pdin_path: Address of the reading within the master.
+        out_queue: Receives each decoded reading, with its `wall_time`.
+        stop_event: Set to stop.
+        pdin_port: Port that the sensor is on.
+        decode_fn: Decodes a reading.
     """
     payload = json.dumps({"code": "request", "cid": -1, "adr": pdin_path})
     headers = {"Content-Type": "application/json"}
@@ -429,26 +426,15 @@ def _poll_pdin_loop(al1342_host: str, pdin_path: str, out_queue: "queue.Queue[di
 
 
 def _disable_hangup_on_close(ser) -> bool:
-    """Clear HUPCL on an open serial port so closing it does not drop DTR.
+    """Keep the serial port's DTR line from dropping when the port is closed.
 
-    With HUPCL set (the default), the kernel lowers the modem control lines
-    when the last process closes the tty — a hangup. Devices that treat a
-    DTR drop as a reset therefore reset every time a program disconnects.
-    This is the same mechanism that reboots an Arduino when you close its
-    port, and it fires regardless of what bytes were sent, which makes it a
-    candidate for a fault that appears "only when the Python interface
-    connects, never from a bare serial terminal" — a terminal holds the
-    port open for the whole session, while our tooling opens and closes it
-    once per run.
+    A change on that line can reset the device at the other end. Never raises.
 
-    Safe to call on a port that is already configured: pyserial's
-    _reconfigure_port() starts from tcgetattr() and never touches HUPCL
-    (verified against pyserial 3.5), so this survives the per-command
-    `timeout` writes in SerialBridge.send().
+    Args:
+        ser: The open port.
 
-    Returns True if HUPCL was cleared, False if that was not possible on
-    this platform. Never raises — a failure here must not stop the agent
-    from starting.
+    Returns:
+        True if it worked.
     """
     try:
         import termios
@@ -467,23 +453,26 @@ def _disable_hangup_on_close(ser) -> bool:
 
 
 class SerialBridge:
-    """Owns the serial port for the lifetime of the agent process.
+    """The serial port to the controller, used by one command at a time.
 
-    send() holds self._lock for the entire write+read-until('>') round trip.
-    This is what makes it safe for the main stdin-reader thread and a scan
-    worker thread to share one SerialBridge without ever interleaving bytes
-    on the wire — see module docstring.
+    The port is locked against other programs that lock it too, which includes another
+    agent but not every terminal program.
     """
 
     def __init__(self, port: str, baud: int, timeout: float = 5.0,
                  assert_modem_lines: bool = False):
-        """Initialize the serial bridge.
+        """Open the port.
+
+        DTR and RTS are kept low by default, in case a change on them disturbs the controller.
 
         Args:
-            port: Serial port device path.
-            baud: Baud rate for the connection.
-            timeout: Read timeout in seconds.
-            assert_modem_lines: Whether to assert modem control lines.
+            port: Serial device.
+            baud: Speed.
+            timeout: Seconds to wait for a byte.
+            assert_modem_lines: Raise DTR and RTS, and let them drop on closing.
+
+        Raises:
+            serial.SerialException: If the port cannot be opened or is in use.
         """
         # --- exclusive access -------------------------------------------
         # exclusive=True is load-bearing, not hygiene. Linux does not lock tty
@@ -500,7 +489,7 @@ class SerialBridge:
         # gantry_agent.py, but NOT against a process that opens the device
         # without taking a lock (the retired serial_bridge.py did exactly
         # that, which is why retiring it was the actual fix — see
-        # docs/MACRON_GANTRY.md, "Retired: serial_bridge.py").
+        # archive/docs-pre-rework:docs/MACRON_GANTRY.md, "Retired: serial_bridge.py").
         #
         # --- modem control lines (DTR/RTS) ------------------------------
         # Configure the port BEFORE opening rather than using
@@ -546,12 +535,23 @@ class SerialBridge:
         self._lock = threading.Lock()
 
     def close(self) -> None:
-        """Close the serial port connection."""
+        """Close the port."""
         if self._ser.is_open:
             self._ser.close()
 
     def send(self, cmd: str, timeout: float) -> str:
-        """Write cmd (CR-terminated) and read raw bytes up to and including '>'."""
+        """Send a command and wait for the whole answer.
+
+        Args:
+            cmd: The command, without a line ending.
+            timeout: Seconds to wait.
+
+        Returns:
+            The answer as received, up to and including `>`.
+
+        Raises:
+            TimeoutError: If the answer does not end in time.
+        """
         with self._lock:
             self._ser.timeout = timeout
             self._ser.reset_input_buffer()
@@ -574,31 +574,30 @@ class SerialBridge:
 
 
 class ScanState:
-    """Tracks the currently running scan thread, if any."""
+    """Keeps track of the running pass, of which there can be only one."""
 
     def __init__(self):
-        """Initialize the scan state tracker."""
+        """Start with no pass running."""
         self._lock = threading.Lock()
         self._thread: "threading.Thread | None" = None
         self._stop_event: "threading.Event | None" = None
 
     def is_running(self) -> bool:
-        """Check if a scan thread is currently running.
-
-        Returns:
-            True if a scan thread is running.
-        """
+        """Return True if a pass is running."""
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
 
     def start(self, target, args, kwargs=None) -> bool:
-        """Start a new scan thread. Returns False if one is already running.
+        """Run a pass in a thread, unless one is running.
 
-        stop_event is always appended as the last positional arg (existing
-        behavior, unchanged) — kwargs is for anything that needs to be
-        keyword-only in target's signature instead (e.g. _run_scan's
-        `sensor`, which sits after stop_event and therefore can't be
-        positional without giving stop_event a default too).
+        Args:
+            target (Callable): Function that carries out the pass. Its last positional
+                argument is an event that is set when it should stop.
+            args (tuple): Its other positional arguments.
+            kwargs (dict): Its keyword arguments.
+
+        Returns:
+            True if the pass was started.
         """
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
@@ -611,7 +610,7 @@ class ScanState:
             return True
 
     def request_stop(self) -> None:
-        """Signal the running scan thread to stop."""
+        """Ask the running pass to end, without waiting. Does nothing if there is none."""
         with self._lock:
             if self._stop_event is not None:
                 self._stop_event.set()
@@ -621,27 +620,27 @@ def _run_scan(bridge: SerialBridge, request_id, axis: str, end_mm: float, feed_r
               al1342_host: str, pdin_port: int, output: str,
               start_pos_mm: float, accel_mm_s2: float, decel_mm_s2: float,
               log_path: Path, stop_event: threading.Event, *, sensor: str = "od2000") -> None:
-    """Background scan worker: runs the move, polls the rangefinder over HTTP, fuses, writes CSV.
+    """Record one pass: laser on, move, read, laser off, write the files.
 
-    All bridge.send() calls here go through the same lock as interactive
-    commands (see SerialBridge), so this thread and the main stdin loop
-    never interleave bytes on the wire even though they run concurrently.
+    The laser is switched only for the OD2000. If anything fails after the move has begun,
+    the axis is stopped and the samples so far are still written. The result is sent as a
+    `scan_done` or `scan_error` message.
 
-    sensor: "od2000" (default) or "wtt12l_powerprox" — selects both the
-    pdin decode (SENSOR_DECODERS) and whether laser on/off is attempted.
-    "wtt12l_powerprox" skips _set_laser() entirely: what's actually on
-    pdin_port in that configuration is a DP4200 analog-input bridge, not
-    the WTT12L itself, so an ISDU write there would target the DP4200's
-    own (irrelevant) parameter space rather than the sensor's laser — see
-    docs/WTT12L_POWERPROX_SETUP.md, "Consequence: no programmatic laser
-    control on this path".
-
-    If anything fails once the move has started (a MIF timeout, a dropped
-    serial read), the axis is sent BST first — otherwise it carries on to
-    end_mm with nobody watching — the PDIN poller is stopped, and whatever
-    samples were already collected are still written out, flagged
-    "partial" in the sidecar, so a failed pass doesn't throw away data it
-    already has.
+    Args:
+        bridge: The serial port.
+        request_id: ID of the request, repeated in the result.
+        axis: The axis as the controller names it, such as `"A1"`.
+        end_mm: End position, in mm.
+        feed_rate_mm_s: Speed, in mm/s.
+        al1342_host: IP address of the IO-Link master.
+        pdin_port: Port that the sensor is on.
+        output: CSV file to write.
+        start_pos_mm: Position at the start, in mm.
+        accel_mm_s2: The axis's acceleration, in mm/s².
+        decel_mm_s2: The axis's deceleration, in mm/s².
+        log_path: The log file.
+        stop_event: Set to end the pass early.
+        sensor: Key of `SENSOR_DECODERS`.
     """
     ax = axis
     laser_was_turned_on = False
@@ -763,27 +762,22 @@ def _run_scan(bridge: SerialBridge, request_id, axis: str, end_mm: float, feed_r
 
 
 def _dead_reckoned_pos_mm(t, start_pos_mm, end_mm, feed_rate_mm_s, accel_mm_s2, t_move_start):
-    """Estimate the axis position at wall time `t` during a straight scan move.
+    """Calculate where the axis was at a given time.
 
-    Trapezoidal motion from `t_move_start`: constant acceleration up to
-    `feed_rate_mm_s`, then constant speed. Only the acceleration and slew
-    phases are modelled; a deceleration tail is extrapolated linearly (those
-    samples are flagged ``in_ramp`` by the caller).
-
-    The direction of travel is the sign of ``end_mm - start_pos_mm``. A scan
-    toward lower positions must *decrease* position with time; assuming
-    positive travel mirrored every reverse scan about its start point.
+    Assumes constant acceleration up to the commanded speed, then constant speed. Slowing
+    down at the end is not included, so positions there are too far along. Those samples are
+    marked `in_ramp`.
 
     Args:
-        t: Wall time of the sample, seconds.
-        start_pos_mm: Axis position when the move was commanded.
-        end_mm: Commanded end position (sets the direction only).
-        feed_rate_mm_s: Slew speed.
-        accel_mm_s2: Acceleration; 0 or less means "no ramp".
-        t_move_start: Wall time the move was commanded.
+        t: The time, as a Unix time.
+        start_pos_mm: Position at the start, in mm.
+        end_mm: Target, in mm. Only gives the direction.
+        feed_rate_mm_s: Speed, in mm/s.
+        accel_mm_s2: Acceleration, in mm/s². 0 means immediate full speed.
+        t_move_start: Unix time at which the move was commanded.
 
     Returns:
-        Estimated position, mm.
+        The position, in mm.
     """
     sign = 1.0 if end_mm >= start_pos_mm else -1.0
     ramp_t = feed_rate_mm_s / accel_mm_s2 if accel_mm_s2 > 0 else 0.0
@@ -797,10 +791,29 @@ def _dead_reckoned_pos_mm(t, start_pos_mm, end_mm, feed_rate_mm_s, accel_mm_s2, 
 def _write_scan_output(output, records, ax, end_mm, feed_rate_mm_s, start_pos_mm, actual_end_mm,
                        accel_mm_s2, decel_mm_s2, t_move_start, t_move_done, al1342_host,
                        pdin_port, sensor, error):
-    """Fuse samples with dead-reckoned position; write the CSV and its metadata sidecar.
+    """Write the samples to a CSV file, and the facts about the pass to a JSON file.
 
-    Returns (sidecar_path, achieved_rate_hz). Raises if the CSV can't be
-    written; a sidecar failure is only logged.
+    Columns that the sensor does not provide are left empty.
+
+    Args:
+        output: The CSV file. The JSON file has the same name, ending in `_meta.json`.
+        records: The readings.
+        ax: The axis as the controller names it.
+        end_mm: Commanded end position, in mm.
+        feed_rate_mm_s: Speed, in mm/s.
+        start_pos_mm: Position at the start, in mm.
+        actual_end_mm: Position read at the end, in mm, or None.
+        accel_mm_s2: Acceleration, in mm/s².
+        decel_mm_s2: Deceleration, in mm/s².
+        t_move_start: Unix time at which the move began.
+        t_move_done: Unix time at which the move ended.
+        al1342_host: IP address of the IO-Link master.
+        pdin_port: Port that the sensor is on.
+        sensor: Name of the sensor.
+        error: What went wrong, or None. Marks the data as partial.
+
+    Returns:
+        The name of the JSON file, and the number of samples per second.
     """
     ramp_t_accel = feed_rate_mm_s / accel_mm_s2 if accel_mm_s2 > 0 else 0.0
     ramp_t_decel = feed_rate_mm_s / decel_mm_s2 if decel_mm_s2 > 0 else 0.0
@@ -879,11 +892,7 @@ def _write_scan_output(output, records, ax, end_mm, feed_rate_mm_s, start_pos_mm
 
 
 def main() -> None:
-    """Run the gantry_agent as a standalone service.
-
-    Manages serial communication with the Snap2Motion controller and handles
-    topographic scan requests via a JSON-based protocol on stdin/stdout.
-    """
+    """Open the serial port and answer messages until told to close."""
     parser = argparse.ArgumentParser(description="Persistent Snap2Motion serial bridge agent")
     parser.add_argument("--port", required=True, help="Serial device path")
     parser.add_argument("--baud", type=int, default=9600)

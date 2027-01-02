@@ -1,49 +1,31 @@
-"""One safety vocabulary, used identically by every subsystem.
+"""Shared safety vocabulary: pause, stop and estop, and the triggers that demand them.
 
-Before this, ``stop()`` meant four different severities depending on which
-subsystem you called it on — a zero-decel abort with brakes engaged on the
-gantry, a halted move on the weir, **the pump switched off** on the flow
-controller, and merely closing an SDK data channel on the Gocator. Gauge,
-rangefinders and the Pi cameras had no ``stop()`` at all.
+Every subsystem answers the same four verbs, described by `Quiescible`:
 
-Every subsystem now implements the same four verbs with the same meanings, so
-there is nothing to remember about which one you happen to be holding:
+- `pause()`: hold in a resumable state. A scan in progress is discarded and a
+  move in progress is cancelled. `resume()` repeats neither.
+- `resume()`: undo a `pause()`. It does not undo a `stop()` or an `estop()`.
+- `stop()`: end the activity in an orderly way. It is not resumable.
+- `estop()`: make safe now, whatever the cost to the data being collected.
 
-**pause()** — cease activity, hold state, stay connected, be resumable. The
-gantry decelerates on its own ramp, the pump stops with its setpoint
-remembered, acquisition aborts. Recoverable with ``resume()``.
+Each verb returns None when it did everything asked of it, and otherwise a
+short note for the operator, such as data that was discarded or a pump that
+may still be running. `FlumeLab` writes the notes to the event log. Verbs
+report problems this way instead of raising, so that one failing subsystem
+cannot keep the others from being made safe.
 
-**resume()** — undo ``pause()``, restoring whatever setpoint it captured.
+At rig level, `FlumeLab.pause()`, `FlumeLab.end_run()` and
+`FlumeLab.estop()` call these verbs on every subsystem and record the outcome
+as a `SafetyState`. `FlumeLab.stop()` is another name for the rig-level
+*pause*, not for the subsystem-level `stop()`.
 
-**stop()** — end the run cleanly. Quiesce into a state that is safe to
-disconnect from. Not resumable; start a new run instead.
+`SafetyMonitor` watches for outside demands for one of the tiers: a file
+created by another process (`SentinelFileTrigger`) or any Python condition
+(`CallableTrigger`). It can only halt the rig. Nothing in this module
+restarts anything.
 
-**estop()** — the hardest halt the hardware can reach. Gantry zero-decel abort
-with brakes engaged and motors disabled, pump off, both valves closed.
-Requires an explicit re-arm.
-
-This deliberately **changes what some existing methods do**, most notably
-``GantryController.stop()``, which used to be the hard abort and is now the
-clean stop — the hard abort moved to ``estop()``, where the vocabulary says it
-belongs. A unified API was judged more valuable than a stable one.
-
-Verbs may return a short note describing anything a human needs to know —
-above all, **data that was discarded**. ``FlumeLab`` writes those notes to the
-experiment event log, because silently missing scan data can invalidate an
-experiment just as thoroughly as bad data can.
-
-Triggers
---------
-All three tiers can be demanded from outside the process, not just estop. A
-health check that notices the scanner has stopped returning surfaces, or a
-camera has stopped producing frames, can write a ``PAUSE`` file and bring the
-whole experiment to a graceful halt before more perishable data is lost — no
-code changes and no new infrastructure.
-
-Polling on a background thread rather than handling signals is deliberate:
-Python delivers signals only in the main thread between bytecodes, so a signal
-cannot interrupt a blocking serial read or SDK call — the halt would be
-deferred exactly when it matters most.
+This is a software stop. It depends on a running Python process and on working
+links to the hardware, so it does not replace a physical emergency stop.
 """
 
 from __future__ import annotations
@@ -68,7 +50,15 @@ DEFAULT_SENTINELS = {
 
 
 class SafetyTier(enum.Enum):
-    """What a trigger is demanding, gentlest first."""
+    """How strong a demanded halt is.
+
+    The values name the keys accepted by `FlumeLab.watch_for_safety()`.
+
+    Attributes:
+        PAUSE: Hold in a resumable state.
+        STOP: End the run in an orderly way.
+        ESTOP: Make everything safe immediately.
+    """
 
     PAUSE = "pause"
     STOP = "stop"
@@ -76,12 +66,21 @@ class SafetyTier(enum.Enum):
 
     @property
     def severity(self) -> int:
-        """Ordinal severity, PAUSE < STOP < ESTOP, for escalation comparisons."""
+        """Rank of the tier, from 0 for `PAUSE` to 2 for `ESTOP`."""
         return {"pause": 0, "stop": 1, "estop": 2}[self.value]
 
 
 class SafetyState(enum.Enum):
-    """Where the rig is in the pause/stop/estop lifecycle."""
+    """What state the whole rig is in.
+
+    Scheduled actions fire only while the rig is `RUNNING`.
+
+    Attributes:
+        RUNNING: Normal operation. This is also the state before a run starts.
+        PAUSED: Held, and can continue with `FlumeLab.resume()`.
+        STOPPED: The run was ended by `FlumeLab.end_run()` and cannot be resumed.
+        ESTOPPED: Emergency stopped. `FlumeLab.rearm()` is needed before anything else.
+    """
 
     RUNNING = "running"
     PAUSED = "paused"
@@ -90,33 +89,54 @@ class SafetyState(enum.Enum):
 
     @property
     def severity(self) -> int:
-        """Ordinal severity, RUNNING < PAUSED < STOPPED < ESTOPPED."""
+        """Rank of the state, from 0 for `RUNNING` to 3 for `ESTOPPED`.
+
+        A halt can raise the state but never lower it.
+        """
         return {"running": 0, "paused": 1, "stopped": 2, "estopped": 3}[self.value]
 
 
 @runtime_checkable
 class Quiescible(Protocol):
-    """The safety verbs every subsystem implements.
+    """The safety verbs that every subsystem implements.
 
-    Each may return a short note — typically about discarded data — which
-    ``FlumeLab`` writes to the event log. ``None`` means "nothing a human
-    needs to know".
+    A subsystem does not need to inherit from this class. Having the four methods
+    is enough, and `isinstance(obj, Quiescible)` checks for them. `FlumeLab` logs
+    a warning for a subsystem that lacks the verb being called, because that
+    subsystem was not made safe.
 
-    ``estop()`` **must not raise and must not require being connected**: an
-    emergency stop that throws part-way leaves the rest of the rig running.
+    Implementations should not raise. They should return a note instead.
     """
 
     def pause(self) -> Optional[str]:
-        """Cease activity, hold state, stay connected. Must be resumable."""
+        """Hold in a state that `resume()` can continue from.
+
+        Returns:
+            A note for the operator, or None if there is nothing to report.
+        """
 
     def resume(self) -> Optional[str]:
-        """Undo pause(), restoring whatever setpoint it captured."""
+        """Continue after a `pause()`.
+
+        Returns:
+            None if the subsystem is running again, or a note saying why it is not.
+        """
 
     def stop(self) -> Optional[str]:
-        """End cleanly — quiesce into a state safe to disconnect from."""
+        """End the current activity in an orderly way, with no resume.
+
+        Returns:
+            A note for the operator, or None if there is nothing to report.
+        """
 
     def estop(self) -> Optional[str]:
-        """Reach the safest state the hardware can, as fast as possible."""
+        """Make the subsystem safe as quickly as possible.
+
+        This must work, without raising, even if the subsystem is not connected.
+
+        Returns:
+            A note about anything that could not be made safe, or None.
+        """
 
 
 # ----------------------------------------------------------------------
@@ -125,15 +145,16 @@ class Quiescible(Protocol):
 
 
 class SentinelFileTrigger:
-    """Demands a tier while a sentinel file exists.
+    """Trips while a file exists.
 
-    Works no matter which thread is blocked, needs no ports or dependencies,
-    and fires from any terminal with ``touch PAUSE``. A physical button wired
-    to create the file needs no further software support — and neither does a
-    health check, which just writes the file.
+    This lets another terminal, an SSH session or a script halt the rig with a
+    plain `touch ESTOP`, even if the Python prompt is busy. The contents of the
+    file do not matter. The trigger stays tripped until the file is removed.
 
-    The file must be **removed** before the rig will resume or re-arm, so it
-    cannot be brought back up into the condition that tripped it.
+    Attributes:
+        path: The file being watched, as a `Path`.
+        tier: The halt demanded when the file exists.
+        name: Label used in log messages and in the event log.
     """
 
     def __init__(
@@ -142,13 +163,13 @@ class SentinelFileTrigger:
         tier: SafetyTier = SafetyTier.ESTOP,
         name: Optional[str] = None,
     ) -> None:
-        """Watch ``path`` for existence as the trip condition.
+        """Watch for a file.
 
         Args:
-            path: Sentinel file path. Existence means tripped.
-            tier: Severity to demand while the file exists.
-            name: Identifier used in logs/refusal messages. Defaults to
-                ``"{tier}_file:{filename}"``.
+            path: File to watch. A relative path is resolved against the working
+                directory of the Python process.
+            tier: Halt to demand while the file exists.
+            name: Label for logs. Defaults to `"<tier>_file:<filename>"`.
         """
         self.path = Path(path)
         self.tier = tier
@@ -156,15 +177,19 @@ class SentinelFileTrigger:
 
     @property
     def hint(self) -> str:
-        """How to clear this trigger, for use in refusal messages."""
+        """Instruction to the operator for clearing this trigger."""
         return f"remove {self.path}"
 
     def is_tripped(self) -> bool:
-        """True while the sentinel file exists."""
+        """Return True if the file exists."""
         return self.path.exists()
 
     def clear(self) -> bool:
-        """Remove the sentinel. True if a file was actually removed."""
+        """Delete the file.
+
+        Returns:
+            True if the file was deleted, or False if there was none.
+        """
         try:
             self.path.unlink()
             return True
@@ -172,23 +197,24 @@ class SentinelFileTrigger:
             return False
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        """Debug repr showing path and tier."""
+        """Return the path and tier, for debugging."""
         return f"SentinelFileTrigger({str(self.path)!r}, {self.tier.name})"
 
 
 class CallableTrigger:
-    """Adapts any zero-arg predicate into a trigger.
+    """Trips while a function returns something truthy.
 
-    The extension point for health checks and hardware flags — a scanner that
-    has stopped returning surfaces, a camera whose frame count has stalled,
-    the VFD's own e-stop circuit::
+    Use this for conditions that are not files, such as a sensor reading above a
+    limit.
 
-        CallableTrigger(lambda: lab.flow.get_status().get("vfd_estop", False),
-                        tier=SafetyTier.ESTOP, name="vfd_hardware_estop")
+    Warning:
+        If the function raises, the trigger counts as *not* tripped and the error
+        is logged only at DEBUG level. A broken check therefore looks the same as
+        a safe one.
 
-    A predicate that raises is treated as **not** tripped and logged at debug
-    level: a monitoring source that has itself failed must not be able to halt
-    an experiment on its own malfunction.
+    Attributes:
+        tier: The halt demanded when the function returns something truthy.
+        name: Label used in log messages and in the event log.
     """
 
     def __init__(
@@ -198,15 +224,16 @@ class CallableTrigger:
         name: str = "callable",
         hint: Optional[str] = None,
     ) -> None:
-        """Wrap a zero-arg predicate as a trigger.
+        """Watch a condition.
 
         Args:
-            predicate: Called with no arguments; truthy means tripped. An
-                exception is treated as not-tripped (see class docstring).
-            tier: Severity to demand while the predicate is true.
-            name: Identifier used in logs/refusal messages.
-            hint: Remediation text for refusal messages. Defaults to a
-                generic message referencing ``name`` if not given.
+            predicate: Function of no arguments that returns True to demand a halt.
+                The monitor's polling thread calls it about every `TRIGGER_POLL_S`
+                seconds, so it must be quick and safe to call from another thread.
+                While it blocks, no other trigger is checked.
+            tier: Halt to demand.
+            name: Label for logs.
+            hint: Instruction to the operator for clearing the condition.
         """
         self._predicate = predicate
         self.tier = tier
@@ -215,16 +242,11 @@ class CallableTrigger:
 
     @property
     def hint(self) -> str:
-        """How to clear this trigger.
-
-        Generic unless the caller supplied one — a health-check predicate's
-        remediation is caller-specific (e.g. a VFD e-stop needs the physical
-        button released, not a file removed).
-        """
+        """Instruction to the operator for clearing this trigger."""
         return self._hint or f"resolve whatever '{self.name}' is checking"
 
     def is_tripped(self) -> bool:
-        """Evaluate the predicate. False (not an exception) if it raises."""
+        """Return True if the function returned something truthy, False if it raised."""
         try:
             return bool(self._predicate())
         except Exception as exc:
@@ -233,20 +255,20 @@ class CallableTrigger:
 
 
 class SafetyMonitor:
-    """Polls triggers on a background thread and fires the matching verb.
+    """Polls a set of triggers from a background thread and reports new trips.
 
-    Watches all three tiers, not just estop. The motivating case is a health
-    check: if the scanner stops returning surfaces, or a camera stops producing
-    frames, something writes ``PAUSE`` and the whole experiment halts
-    gracefully before more perishable data is lost.
+    Each tier fires at most once. After a trigger fires, only a *more severe* one
+    fires again, until `rearm()` is called. A leftover PAUSE file therefore cannot
+    fire repeatedly, and cannot interfere with an ESTOP.
 
-    Args:
-        triggers: Sources to poll.
-        on_trip: Called with ``(tier, trigger_name)``. Fires **once** per armed
-            period per severity — a sentinel that stays on disk must not
-            re-fire every poll — and only **escalates**: once ESTOP has fired,
-            a lingering PAUSE file cannot downgrade the rig.
-        poll_s: Seconds between polls.
+    The handler runs on a thread of its own, so a slow pause does not stop the
+    monitor from seeing an estop that follows it.
+
+    `FlumeLab` owns one of these. Use `FlumeLab.watch_for_safety()` to add
+    triggers and start it.
+
+    Attributes:
+        triggers: The triggers being watched.
     """
 
     def __init__(
@@ -255,13 +277,15 @@ class SafetyMonitor:
         on_trip: Optional[Callable[[SafetyTier, str], None]] = None,
         poll_s: float = TRIGGER_POLL_S,
     ) -> None:
-        """Create a monitor, optionally pre-loaded with triggers.
+        """Create a monitor. It does nothing until `start()` is called.
 
         Args:
-            triggers: Sources to poll. More can be added via ``add()``.
-            on_trip: Called with ``(tier, trigger_name)`` when a tier first
-                fires (see class docstring for escalation semantics).
-            poll_s: Seconds between polls.
+            triggers: Objects with `name`, `tier` and `is_tripped()`, such as
+                `SentinelFileTrigger` and `CallableTrigger`. An optional `hint`
+                attribute tells the operator how to clear the trigger.
+            on_trip: Called with the tier and the trigger's name when a halt is
+                demanded. With None, trips are only logged.
+            poll_s: Seconds between checks.
         """
         self.triggers: List = list(triggers or [])
         self._on_trip = on_trip
@@ -271,12 +295,28 @@ class SafetyMonitor:
         self._fired_at: Optional[int] = None    # highest severity already fired
 
     def add(self, trigger) -> "SafetyMonitor":
-        """Register another trigger and return self, for chaining."""
+        """Add a trigger.
+
+        Adding a trigger does not start the monitor.
+
+        Args:
+            trigger (Any): Object with `name`, `tier` and `is_tripped()`.
+
+        Returns:
+            This monitor, so that calls can be chained.
+        """
         self.triggers.append(trigger)
         return self
 
     def tripped(self) -> Optional[Tuple[SafetyTier, str]]:
-        """The most severe currently-tripped ``(tier, name)``, or None."""
+        """Check every trigger now and find the most severe one that is tripped.
+
+        A trigger that raises is skipped.
+
+        Returns:
+            The tier and name of the most severe tripped trigger, or None if none is
+            tripped. Among equals, the one added first wins.
+        """
         worst: Optional[Tuple[SafetyTier, str]] = None
         for trigger in self.triggers:
             try:
@@ -290,9 +330,13 @@ class SafetyMonitor:
         return worst
 
     def tripped_by(self, tier: Optional[SafetyTier] = None) -> Optional[str]:
-        """Name of a currently-tripped trigger, optionally filtered by tier.
+        """Find the first tripped trigger, in the order they were added.
 
-        Used by ``resume``/``rearm`` to refuse while the cause is still there.
+        Args:
+            tier: Only consider triggers of this tier. None considers all of them.
+
+        Returns:
+            The trigger's name, or None if none is tripped.
         """
         for trigger in self.triggers:
             try:
@@ -303,10 +347,14 @@ class SafetyMonitor:
         return None
 
     def hint_for(self, name: str) -> str:
-        """Remediation text for a tripped trigger by name, for refusal messages.
+        """Look up how to clear a trigger.
 
-        Falls back to generic advice if the trigger can't be found (e.g. it
-        was removed from the monitor between the trip and this lookup).
+        Args:
+            name: The trigger's name, as returned by `tripped_by()`.
+
+        Returns:
+            The trigger's hint, or a general instruction if it has none or the name is
+            unknown.
         """
         for trigger in self.triggers:
             if trigger.name == name:
@@ -314,7 +362,11 @@ class SafetyMonitor:
         return "clear whatever tripped it"
 
     def start(self) -> None:
-        """Begin polling. No-op if already running or there are no triggers."""
+        """Start polling in a daemon thread.
+
+        Does nothing if the monitor is already running or has no triggers. A trigger
+        that is already tripped fires on the first poll.
+        """
         if self._thread is not None or not self.triggers:
             return
         self._stop.clear()
@@ -329,17 +381,21 @@ class SafetyMonitor:
         )
 
     def stop(self) -> None:
-        """Stop polling and join the thread."""
+        """Stop polling and wait briefly for the thread to exit."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=self._poll_s * 20)
             self._thread = None
 
     def rearm(self) -> None:
-        """Allow triggers to fire again, once their causes have cleared."""
+        """Forget which tiers have fired, so that they can fire again.
+
+        A trigger that is still tripped fires again on the next poll.
+        """
         self._fired_at = None
 
     def _run(self) -> None:
+        """Poll the triggers until `stop()` is called. Runs in the monitor thread."""
         while not self._stop.is_set():
             found = self.tripped()
             if found is not None:
@@ -363,6 +419,12 @@ class SafetyMonitor:
             self._stop.wait(self._poll_s)
 
     def _dispatch(self, tier: SafetyTier, name: str) -> None:
+        """Call the trip handler and log anything it raises.
+
+        Args:
+            tier: The halt demanded.
+            name: Name of the trigger that demanded it.
+        """
         try:
             self._on_trip(tier, name)
         except Exception:  # pragma: no cover - defensive

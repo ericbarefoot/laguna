@@ -44,7 +44,7 @@ The pass is: start a non-blocking move, wait out the acceleration ramp
    line" and Y "travel"; on this rig it is mounted rotated 90 degrees, so
    a gantry move along X arrives as the sensor's Y. Set `gocator.mounting`
    in config to get scans back in gantry coordinates — see
-   docs/subsystems/scanner.md.
+   archive/docs-pre-rework:docs/subsystems/scanner.md.
 """
 
 from laguna import FlumeLab

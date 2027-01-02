@@ -1,4 +1,7 @@
-"""Water level measurement subsystem."""
+"""Water-level sensing: the abstract interface and the SAFL MQTT implementation.
+
+Readings are water-surface elevations in mm. They rise as the water rises.
+"""
 
 from __future__ import annotations
 
@@ -16,41 +19,45 @@ logger = logging.getLogger(__name__)
 
 
 class WaterLevelSensor(ABC):
-    """Abstract interface for water surface elevation measurement.
+    """Interface for a water-level sensor.
 
-    Concrete implementations wrap whatever distance/level sensor is
-    physically deployed, converting its raw reading into a water surface
-    elevation in mm.
+    The safety verbs do nothing, because a level sensor drives no hardware.
+
+    Attributes:
+        subsystem_name: `"gauge"`, the attribute name on `FlumeLab`.
     """
 
     subsystem_name = "gauge"
 
     @abstractmethod
     def connect(self) -> bool:
-        """Open the hardware connection.
+        """Open the connection to the sensor.
 
         Returns:
-            True if the connection was established, False otherwise.
+            True if the sensor is ready to read.
         """
         ...
 
     @abstractmethod
     def disconnect(self) -> None:
-        """Close the hardware connection and release any held resources."""
+        """Close the connection and release what it held."""
         ...
 
     @abstractmethod
     def read_mm(self) -> float:
-        """Return water surface elevation in mm (instantaneous reading)."""
+        """Return the water-surface elevation.
+
+        Returns:
+            Elevation in mm.
+        """
         ...
 
     @abstractmethod
     def get_status(self) -> Dict[str, Any]:
-        """Return a snapshot of the sensor's last reading and connection state.
+        """Report connection state and the latest reading.
 
         Returns:
-            Dictionary of status fields. Contents are backend-specific, but
-            always include at least `is_connected` and `elevation_mm`.
+            Status dict. The keys depend on the implementation.
         """
         ...
 
@@ -64,66 +71,61 @@ class WaterLevelSensor(ABC):
     # and so a missing verb in the event log means a real gap, not this.
 
     def pause(self) -> Optional[str]:
-        """Nothing to quiesce: the sensor is passive."""
+        """Do nothing; the sensor is passive.
+
+        Returns:
+            None.
+        """
         return None
 
     def resume(self) -> Optional[str]:
-        """Nothing to restore: pause() changed nothing."""
+        """Do nothing; the sensor is passive.
+
+        Returns:
+            None.
+        """
         return None
 
     def stop(self) -> Optional[str]:
-        """Nothing to quiesce: the sensor is passive."""
+        """Do nothing; the sensor is passive.
+
+        Returns:
+            None.
+        """
         return None
 
     def estop(self) -> Optional[str]:
-        """Nothing to quiesce: the sensor is passive. Never raises."""
+        """Do nothing; the sensor is passive.
+
+        Returns:
+            None.
+        """
         return None
 
 
 class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
-    """Water level sensor backed by a Massa ultrasonic sensor, via MQTT.
+    """Massa ultrasonic gauge, read through the confluence node over MQTT.
 
-    The Massa sensor is wired to the confluence node on red.lab, which
-    polls it over USB serial and publishes readings to MQTT — this class
-    no longer talks to serial itself, it subscribes to that topic (see
-    laguna.mqtt.MqttSubscriber). Massa measures a downward-looking distance
-    to the water surface; this class converts that into an elevation by
-    subtracting it from a fixed reference offset (`offset_mm`), so
-    elevation increases as the water rises and the measured distance
-    shrinks.
+    The sensor looks down and measures the distance to the water. Elevation is
+    `offset_mm` minus that distance. The confluence node polls the sensor and
+    publishes on its own schedule, so a read returns the newest published sample
+    and does not trigger a measurement.
 
-    Because readings now arrive asynchronously (at whatever interval
-    confluence's job schedule publishes on) rather than on-demand, read_mm()
-    no longer triggers a fresh hardware read — it returns the most recently
-    published sample, raising if none has arrived yet.
+    Attributes:
+        log_level: Level of the operational log for this subsystem.
+        event_log_verbosity: Least severe level written to the event log.
     """
 
     def __init__(self, config: Dict[str, Any], mqtt_subscriber: MqttSubscriber):
-        """Build the sensor from a config dict; does not open a connection.
+        """Configure the gauge without connecting.
 
         Args:
-            config: Subsystem configuration dictionary (see
-                Config._get_defaults()'s 'gauge' section for the expected
-                shape). Recognized keys:
-                - topic: MQTT topic the confluence Massa_Ultrasonic
-                  interface publishes readings on (default
-                  'SAFL Confluence Node 1/Massa_Ultrasonic').
-                - sensor_index: Index into the Massa interface's per-device
-                  arrays (dist_mm, signal_strength, ...) — confluence polls
-                  every configured Massa ID in one message, so this picks
-                  out which array element is this gauge's sensor
-                  (default 0).
-                - offset_mm: Elevation (mm) that corresponds to a Massa
-                  reading of zero distance; used as `offset_mm -
-                  dist_mm` for every reading (default 0.0).
-                - log_level / event_log_verbosity: see laguna.subsystem_logging
-                  (both default 'INFO').
-                - max_null_readings: consecutive messages with a null
-                  distance (no echo) after which the last valid reading
-                  is no longer reported (default 3).
-                - simulated: skip MQTT entirely and return NaN readings
-                  (default False).
-            mqtt_subscriber: MqttSubscriber for MQTT operations.
+            config: The `gauge` config section. Reads `topic`, `sensor_index`
+                (which sensor in the message's arrays), `offset_mm` (elevation in mm
+                that matches zero distance), `max_null_readings`, `log_level`,
+                `event_log_verbosity` and `simulated`.
+            mqtt_subscriber: MQTT client for the confluence broker. This object
+                connects it and disconnects it.
         """
         self._topic = config.get("topic", "SAFL Confluence Node 1/Massa_Ultrasonic")
         self._sensor_index = int(config.get("sensor_index", 0))
@@ -139,10 +141,15 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
 
     @classmethod
     def from_config(cls, config: "Config") -> "SaflWaterLevelSensor":
-        """Build from the lab's Config (its 'gauge:' section and shared 'mqtt:' section).
+        """Build a gauge from the lab config, with its own MQTT client.
 
-        Derives the default topic from mqtt.node_name — the gauge section
-        itself only needs a "topic" key to override that default.
+        If the `gauge` section has no `topic`, it is derived from `mqtt.node_name`.
+
+        Args:
+            config: Lab config with `gauge` and `mqtt` sections.
+
+        Returns:
+            An unconnected sensor.
         """
         mqtt_config = config.get("mqtt")
         node_name = mqtt_config.get("node_name", "SAFL Confluence Node 1")
@@ -152,15 +159,13 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
         return cls(section, mqtt_subscriber)
 
     def connect(self) -> bool:
-        """Connect the underlying MQTT subscriber and subscribe to the Massa topic.
+        """Connect to the broker and subscribe to the sensor topic.
 
-        Blocks (up to a few seconds) for the broker handshake to actually
-        complete before returning — connect() alone only starts it
-        asynchronously (see MqttSubscriber.wait_until_connected()).
+        Blocks until the broker handshake completes or times out. It does not check
+        that the sensor is publishing.
 
         Returns:
-            True if connected successfully (or if simulated); False if the
-            broker handshake didn't complete in time.
+            True if the broker connection is up, or if simulated.
         """
         if self._simulated:
             self._is_connected = True
@@ -174,7 +179,7 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
         return True
 
     def disconnect(self) -> None:
-        """Disconnect the underlying MQTT subscriber. Safe to call when already disconnected."""
+        """Disconnect from the broker. Safe to call when already disconnected."""
         if self._simulated:
             self._is_connected = False
             return
@@ -182,7 +187,12 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
         self._is_connected = False
 
     def _poll(self) -> None:
-        """Drain the Massa topic and cache the latest message for our sensor_index."""
+        """Take in every buffered message and keep the newest valid sample.
+
+        A null distance means no echo. It adds to the count of consecutive nulls and
+        leaves the last good sample in place. A valid sample resets the count.
+        Malformed messages are logged and skipped.
+        """
         for msg in self._mqtt.drain(self._topic):
             try:
                 dist_mm = msg["dist_mm"][self._sensor_index]
@@ -208,14 +218,17 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
             }
 
     def read_mm(self) -> float:
-        """Return the most recently published water surface elevation in mm.
+        """Return the newest water-surface elevation.
 
-        Unlike the old serial version, this does not trigger a fresh
-        hardware read — it drains and returns from the MQTT topic.
+        The value may be old: nothing checks the age of the last sample if the
+        confluence node stops publishing.
+
+        Returns:
+            Elevation in mm. NaN when simulated.
 
         Raises:
-            RuntimeError: If no reading has arrived yet, or the last
-                `max_null_readings` messages had no distance.
+            RuntimeError: If no reading has arrived yet, or if the last
+                `max_null_readings` messages all had no echo.
         """
         if self._simulated:
             return float("nan")
@@ -242,27 +255,21 @@ class SaflWaterLevelSensor(WaterLevelSensor, SubsystemLogging):
         return elevation_mm
 
     def read_mm_smoothed(self) -> float:
-        """Return a smoothed elevation reading.
+        """Return NaN. Smoothing is not implemented.
 
-        The confluence Massa interface does not currently publish a
-        rolling average (see Interfaces/Massa_Ultrasonic/Massa_funcs.py on
-        the confluence side), so there is no MQTT equivalent of the old
-        driver's FIFO moving average yet. Returns NaN until confluence
-        publishes one.
+        Returns:
+            Always NaN.
         """
         return float("nan")
 
     def get_status(self) -> Dict[str, Any]:
-        """Return connection state and the most recent reading, without polling hardware.
-
-        Drains any buffered MQTT messages (non-blocking) but does not wait
-        for a new one.
+        """Report connection state and the newest sample.
 
         Returns:
-            Dict with `is_connected`, `elevation_mm`, `temperature_c`, and
-            `signal_strength`. All reading-derived fields are None until a
-            message with a distance has arrived. `elevation_mm` is also None
-            after `max_null_readings` messages in a row without one.
+            Dict with `is_connected`, `elevation_mm` (mm), `temperature_c` (°C) and
+            `signal_strength`. Values are None until a sample arrives.
+            `elevation_mm` is also None after `max_null_readings` messages in a row
+            without an echo, and NaN when simulated and connected.
         """
         if self._simulated:
             return {

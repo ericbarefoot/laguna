@@ -1,38 +1,10 @@
-"""Multi-pass surveys: cover an area, or repeat a line.
+"""Plan multi-pass scans and run them.
 
-Everything in laguna is single-pass. ``TopographicProfiler.scan()`` runs one
-transect, ``GocatorScanner.scan_with_gantry()`` runs one traverse. Anything
-larger than the sensor's field of view, or repeated over the course of an
-experiment, has been a hand-written loop in a script.
+`Tile` and `Traverse` only describe passes and touch no hardware. `SurveyRunner`
+carries them out, and can resume from a checkpoint.
 
-Two shapes cover almost all of it:
-
-:class:`Tile` — tile a region with parallel passes, because the Gocator's
-laser fan is ~2 m across but a flume bed is wider, and one pass only
-captures a strip.
-
-:class:`Traverse` — re-run the same line, optionally with a different
-instrument. This is what turns "scan the bed hourly" or "compare the OD2000
-and the WTT12L over the same ground" into a plan rather than a script.
-
-Both are expressed in **experiment-frame coordinates** and resolved through
-:class:`~laguna.frames.FrameRegistry`, so a survey is specified in terms of
-the flume rather than the robot — and the same region description works for
-whichever instrument is doing the measuring, since the registry compensates
-for where each one is mounted.
-
-Both are also **pure planners**. They emit a list of passes and hold no
-hardware; execution is a separate step that can be checkpointed, resumed,
-or simply printed and inspected before anything moves. A survey is often the
-longest single operation an experiment performs, so being able to see the
-plan first matters.
-
-Two speeds, one shorthand
---------------------------
-Every plan distinguishes ``scan_speed`` (the measuring traverse — often
-constrained by the sensor) from ``travel_speed`` (repositioning to a pass's
-start, which has no such constraint and can usually go faster). Pass
-``speed=`` instead to set both to the same value.
+Plans are in experiment coordinates, in mm. They name where an instrument
+should measure; `lab.frames` turns that into gantry positions.
 """
 
 from __future__ import annotations
@@ -57,10 +29,10 @@ _FINGERPRINT_KEY = "survey_fingerprint"
 
 
 class SurveyCheckpointMismatch(RuntimeError):
-    """A checkpoint on disk describes a different survey than the one being run.
+    """The checkpoint belongs to a survey with a different geometry.
 
-    Resuming anyway would skip passes the *new* geometry never ran, because a
-    checkpoint only records pass indices. Nothing has been deleted.
+    A checkpoint stores only pass numbers. Resuming it with another plan would
+    skip passes that never ran.
     """
 
 
@@ -71,52 +43,23 @@ _AXIS_INDEX = {"X": 0, "Y": 1, "Z": 2}
 
 @dataclass
 class Pass:
-    """One traverse: measure from `measure_start` to `end`, experiment-frame mm.
-
-    The gantry may be commanded from further back than the measuring
-    starts (`start` vs. `cruise_start`) — see those attributes below.
+    """One straight scan by one instrument, in experiment coordinates.
 
     Attributes:
-        index: Position in the plan, 0-based. Used as the checkpoint id, so
-            an interrupted survey resumes at the right pass.
-        start: [x, y, z] where the gantry is *commanded* to begin moving —
-            the ramp start. Ordinarily identical to `cruise_start`; a
-            :class:`Tile` with `accel_mm_s2` set moves this back along the
-            travel axis so the axis is already at `scan_speed` by the time
-            it reaches `cruise_start`, instead of a step change.
-        end: [x, y, z] where it should finish.
-        cruise_start: [x, y, z] where the measuring point should actually
-            begin — the swath boundary a plan asked for. None means it's
-            identical to `start` (the common case: no ramp lead-in was
-            computed). This, not `start`, is what a scan's dead-reckoned
-            surface must be anchored to; see `SurveyRunner._run_pass()`
-            and `GocatorScanner`'s `cruise_start_mm` parameter.
-        instrument: Which instrument measures this pass.
-        axis: Experiment-frame axis the traverse runs along, resolved from
-            the geometry. ``SurveyRunner`` maps it to the gantry axis that
-            actually moves through the experiment frame's rotation (the two
-            differ whenever that rotation is 90 or 270 degrees).
-        scan_speed: Measuring traverse speed, if the plan fixed one.
-        travel_speed: Speed for the pre-scan repositioning move to `start`,
-            if it should differ from `scan_speed`. Defaults to `scan_speed`
-            when omitted — repositioning at scan speed is slower than
-            necessary but always safe.
-        label: Human-readable description, for logs and progress.
-        edge_align: If True, `start`/`end`'s `step_axis` coordinate names
-            the swath's near edge rather than the instrument's usual
-            (centerline) measurement point — see :class:`Tile`. Set by
-            :class:`Tile`, left False by :class:`Traverse` (a single line
-            has no swath edge to align).
-        step_axis: Axis the swath is offset across, required when
-            `edge_align` is True — see :attr:`Tile.step_axis`.
-        overrun_end: [x, y, z] where the gantry is *commanded* to stop, past
-            `end` along the travel axis — the mirror image of the lead-in.
-            The axis decelerates over its last ``v^2 / 2a`` before this
-            point, so stopping exactly at `end` would put the end of the
-            swath in the slowdown, where a sensor writing rows at a fixed
-            spacing misplaces them. Moving the stop past `end` by that
-            distance keeps the whole measured stretch (`measure_start` to
-            `end`) in the constant-speed slew. None means no lead-out.
+        index: Position in the survey, from 0. Checkpoints use it.
+        start: Point to begin moving from, in mm. Includes any ramp-up distance.
+        end: Point where measuring ends, in mm.
+        cruise_start: Point where measuring begins, in mm, if that is not `start`.
+        instrument: Name of the instrument.
+        axis: Experiment axis of travel.
+        scan_speed: Speed while measuring, in mm/s.
+        travel_speed: Speed for moving to `start`, in mm/s. Defaults to the scan
+            speed.
+        label: Name for logs.
+        edge_align: If True, the step coordinate marks the near edge of the swath.
+            If False, it marks the instrument's reference point.
+        step_axis: Experiment axis that separates neighbouring passes.
+        overrun_end: Point where the gantry stops, in mm, if it is past `end`.
     """
 
     index: int
@@ -134,43 +77,27 @@ class Pass:
 
     @property
     def commanded_end(self) -> Tuple[float, float, float]:
-        """`overrun_end` if set, else `end` — where the gantry is told to stop.
-
-        Returns:
-            The point the move is commanded to, which lies past `end` when a
-            lead-out was planned so the axis is still at speed at `end`.
-        """
+        """Point where the gantry stops, in mm, including any ramp-down distance."""
         return self.overrun_end if self.overrun_end is not None else self.end
 
     @property
     def measure_start(self) -> Tuple[float, float, float]:
-        """`cruise_start` if set, else `start` — where measuring truly begins.
-
-        Returns:
-            The swath boundary a plan asked for, regardless of whether a
-            ramp lead-in moved `start` behind it.
-        """
+        """Point where measuring begins, in mm."""
         return self.cruise_start if self.cruise_start is not None else self.start
 
     @property
     def length_mm(self) -> float:
-        """Get the measuring traverse distance in mm.
-
-        Returns:
-            Distance from `measure_start` to `end` — the swath itself, not
-            including any ramp lead-in before `measure_start`.
-        """
+        """Measured length in mm, without ramps."""
         return math.dist(self.measure_start, self.end)
 
     def duration_s(self, scan_speed: Optional[float] = None) -> Optional[float]:
-        """Get the traverse duration at a given scan speed.
+        """Estimate the measuring time.
 
         Args:
-            scan_speed: Speed in mm/s. If not provided, uses the pass's
-                configured scan_speed.
+            scan_speed: Speed in mm/s to use in place of the pass's own.
 
         Returns:
-            Duration in seconds, or None if no speed is available.
+            Seconds, without ramps or repositioning. None if no speed is known.
         """
         rate = scan_speed or self.scan_speed
         if not rate:
@@ -178,10 +105,10 @@ class Pass:
         return self.length_mm / rate
 
     def to_dict(self) -> Dict[str, Any]:
-        """Export pass to a dictionary.
+        """Return the pass as plain values.
 
         Returns:
-            Dict with pass index, start/end, instrument, axis, speeds, and label.
+            Dict of every field, with points as lists.
         """
         return {
             "index": self.index,
@@ -200,33 +127,28 @@ class Pass:
 
 
 class Survey:
-    """Base class for survey planners that produce a list of passes."""
+    """Base class for a plan made of passes.
+
+    Subclasses implement `passes()`. A survey can be iterated and has a length.
+    """
 
     def passes(self) -> List[Pass]:  # pragma: no cover - interface
-        """Get the planned passes.
+        """List the passes in the order they should run.
 
         Returns:
-            List of Pass objects.
+            The passes, numbered from 0.
         """
         raise NotImplementedError
 
     def fingerprint(self) -> str:
-        """Hash of the geometry this survey measures, for checkpoint safety.
+        """Identify what the survey measures.
 
-        A checkpoint records only pass *indices*; this is what lets a resume
-        notice that index 3 now means a different strip of bed. It covers what
-        each pass measures — instrument, travel axis, measuring start and end,
-        and swath alignment — and deliberately **not**:
-
-        - speeds, labels: they don't change which ground a completed pass
-          covered;
-        - the commanded ramp start (``Pass.start`` when a lead-in was added):
-          it follows the axis's accel, which can be re-read between runs, yet
-          a pass already measured from a different run-up still covered the
-          same swath.
+        Covers each pass's instrument, axis, measured start and end, and edge
+        alignment. Leaves out speeds, labels and ramps, because they do not change the
+        ground covered.
 
         Returns:
-            A short hex digest; equal exactly when the measured geometry is.
+            16 hex digits that are the same for the same measured geometry.
         """
         def _pt(v: Sequence[float]) -> List[float]:
             return [round(float(c), 6) for c in v]
@@ -246,29 +168,25 @@ class Survey:
         return hashlib.sha256(blob).hexdigest()[:16]
 
     def __iter__(self) -> Iterator[Pass]:
-        """Iterate over the passes."""
+        """Iterate over the passes.
+
+        Returns:
+            An iterator of `Pass`.
+        """
         return iter(self.passes())
 
     def __len__(self) -> int:
-        """Get the number of passes.
-
-        Returns:
-            Number of passes in this survey.
-        """
+        """Return the number of passes."""
         return len(self.passes())
 
     def duration_s(self, scan_speed: Optional[float] = None) -> Optional[float]:
-        """Get total traverse time, ignoring repositioning between passes.
-
-        A lower bound, as the gantry repositioning and sensor settle time are
-        not included.
+        """Estimate the total measuring time.
 
         Args:
-            scan_speed: Speed in mm/s. If not provided, uses each pass's
-                configured scan speed.
+            scan_speed: Speed in mm/s to use in place of each pass's own.
 
         Returns:
-            Total duration in seconds, or None if any pass lacks a speed.
+            Seconds, without ramps or repositioning. None if any pass has no speed.
         """
         totals = [p.duration_s(scan_speed) for p in self.passes()]
         if any(t is None for t in totals):
@@ -276,10 +194,10 @@ class Survey:
         return sum(totals)
 
     def describe(self) -> str:
-        """Get a multi-line human-readable summary.
+        """Describe the plan for a person to check before running it.
 
         Returns:
-            Formatted string describing all passes in the survey.
+            One line for the survey and one for each pass.
         """
         rows = [f"{len(self)} passes"]
         for p in self.passes():
@@ -301,62 +219,35 @@ class Survey:
 
 @dataclass
 class Tile(Survey):
-    """Cover a rectangular region with parallel passes.
+    """Cover a rectangle with parallel, overlapping passes.
 
-    The Gocator images a strip as wide as its active area, so a bed wider
-    than that needs several passes side by side. This lays them out.
+    Each pass travels along `axis`. The passes step along `step_axis` from the
+    origin, and the last one ends at the far edge.
 
-    Args:
-        origin: [x, y, z] corner of the region, experiment frame.
-        length_mm: Extent along the traverse axis.
-        width_mm: Extent across it — the direction passes step along.
-        swath_mm: How wide one pass actually images. For the Gocator this is
-            the active area's width, **not** the sensor's full field of view;
-            read it from ``get_active_area()["width_mm"]`` rather than the
-            datasheet, since restricting the area is the main speed lever.
-        overlap: Fraction of each swath to re-image on the next pass.
-            Non-zero by default because butt-joined strips leave a seam
-            wherever the travel speed wandered, and stitching needs something
-            to match on.
-        axis: Gantry axis the traverses run along.
-        step_axis: Axis the passes step along. Defaults to the other
-            horizontal axis.
-        serpentine: Alternate direction each pass, so the gantry does not
-            drive back to the same side every time. Halves the repositioning
-            travel; set False if the instrument is direction-sensitive.
-        instrument: Which instrument measures.
-        scan_speed: Measuring traverse speed for every pass.
-        travel_speed: Repositioning speed to each pass's start, if it should
-            differ from scan_speed — see Pass.travel_speed.
-        speed: Convenience for setting scan_speed and travel_speed to the
-            same value. Ignored for whichever of the two is set explicitly.
-        accel_mm_s2: The travel axis's configured acceleration, mm/s^2. When
-            set, each pass's commanded start (``Pass.start``) is moved back
-            along the travel axis by the accel-ramp distance
-            (``v^2 / 2a`` at ``scan_speed``), on whichever side matches that
-            pass's serpentine direction, so the axis is already at
-            ``scan_speed`` — not still accelerating — by the time it
-            reaches the swath boundary (``Pass.cruise_start``). Left unset
-            (the default), passes are commanded exactly at the swath
-            boundary as before: no ramp adjustment, and the classic
-            travel-direction seam between swaths (see issue #58) can
-            reappear. ``SurveyRunner.run()`` fills this in automatically
-            from the live axis's ``get_accel()`` when a ``Tile`` leaves it
-            unset — set it explicitly only for planning/dry-run use before
-            a gantry is connected.
+    With a scan speed and an acceleration, each pass starts early and stops late,
+    so the gantry is at constant speed over the whole measured length. Without
+    them there are no ramps, and neighbouring passes may not line up along the
+    travel direction.
 
-            The same distance is added past the end of each pass
-            (``Pass.overrun_end``): the axis is commanded to stop one ramp
-            *beyond* the survey edge, assuming it decelerates at the rate it
-            accelerates, so the swath is covered entirely at constant speed
-            and the slowdown happens outside the region of interest.
-
-    Each pass's ``step_axis`` coordinate names the swath's **near edge**,
-    not its centerline — ``SurveyRunner`` reads the instrument's live
-    active area (and the frame's mount rotation) to place that edge
-    correctly rather than assuming the instrument's configured reference
-    point is already edge-aligned (it normally isn't: a Gocator's own
-    coordinate origin is its centerline). See ``Pass.edge_align``.
+    Attributes:
+        origin: Corner of the region with the lowest X and Y, in mm, and the
+            height to scan at.
+        length_mm: Region size along `axis`.
+        width_mm: Region size along `step_axis`.
+        swath_mm: Width that one pass images. For the Gocator this is the width of
+            its active area, not its full field of view.
+        overlap: Share of the swath that neighbouring passes have in common, from
+            0 up to but not including 1.
+        axis: Experiment axis of travel.
+        step_axis: Experiment axis to step along. Defaults to the other horizontal
+            axis.
+        serpentine: If True, every second pass runs backwards.
+        instrument: Instrument to scan with.
+        scan_speed: Speed while measuring, in mm/s.
+        travel_speed: Speed between passes, in mm/s.
+        speed: Value to use for both speeds where they are not set, in mm/s.
+        accel_mm_s2: Gantry acceleration on the travel axis, in mm/s². The runner
+            reads it from the gantry if it is not set.
     """
 
     origin: Sequence[float]
@@ -374,7 +265,11 @@ class Tile(Survey):
     accel_mm_s2: Optional[float] = None
 
     def __post_init__(self) -> None:
-        """Validate tile survey parameters."""
+        """Check the geometry and fill in defaults.
+
+        Raises:
+            ValueError: If a size, overlap or axis is invalid.
+        """
         if len(self.origin) != 3:
             raise ValueError(f"origin must have 3 components [x, y, z], got {self.origin!r}")
         if self.swath_mm <= 0:
@@ -416,57 +311,34 @@ class Tile(Survey):
         center_single_pass: bool = True,
         **kwargs: Any,
     ) -> "Tile":
-        """Plan the passes needed to cover a region of interest.
+        """Plan the fewest passes that cover a region.
 
-        Give the region as experiment-frame bounds and the planner works out
-        how many swaths it needs and how much they overlap, rather than
-        taking the overlap as a given:
-
-        - **Wider than one swath:** the fewest passes that keep at least
-          `min_overlap` between neighbours, spread *evenly* so every seam
-          has the same overlap and the passes cover the region exactly
-          (first swath starts on the near edge, last ends on the far edge).
-        - **No wider than one swath** (including exactly one): a single
-          pass, not an error. With `center_single_pass` the swath is
-          centred on the region so the sensor sees margin on both sides;
-          otherwise it starts on the near edge.
-
-        The traverse always runs the region's full extent along `axis`.
+        The actual overlap is usually larger than `min_overlap`, so that the passes
+        spread evenly.
 
         Args:
-            roi_x_mm: ``(min, max)`` of the region along experiment X.
-            roi_y_mm: ``(min, max)`` of the region along experiment Y.
-            z_mm: Experiment-frame Z the passes are planned at.
-            swath_mm: How wide one pass images. Omit to read it from `lab`.
-            lab: Connected FlumeLab whose `instrument` reports its live
-                ``get_active_area()["width_mm"]`` — the swath actually
-                imaged, not the datasheet field of view. Only read from.
-            instrument: Instrument whose active area sets the swath.
-            min_overlap: Smallest acceptable fraction of a swath re-imaged
-                by the next pass, in ``[0, 1)``.
-            axis: *Experiment* axis the traverses run along (default ``"X"``);
-                passes step along the other horizontal axis.
-            gantry_axis: Alternatively, the *gantry* axis the scan must run
-                along, whatever the experiment frame's rotation: the matching
-                experiment axis is worked out from `frames` (or `lab.frames`)
-                and used as `axis`. At 0/180 degrees that is the same letter,
-                at ±90 it is the other one. Give this or `axis`, not both.
-            frames: A FrameRegistry, needed with `gantry_axis` when no `lab`
-                is given.
-            center_single_pass: Centre a one-pass swath on the region.
-            **kwargs: Passed to :class:`Tile` (speeds, `accel_mm_s2`,
-                `serpentine`, `instrument`, ...).
+            roi_x_mm: Lowest and highest experiment X, in mm.
+            roi_y_mm: Lowest and highest experiment Y, in mm.
+            z_mm: Experiment Z to scan at, in mm.
+            swath_mm: Width one pass images, in mm. Read from the lab's instrument if
+                omitted.
+            lab: Connected lab, for the swath width and the frames.
+            instrument: Instrument to scan with.
+            min_overlap: Smallest share of the swath to overlap.
+            axis: Experiment axis of travel, `"X"` or `"Y"`. Defaults to X.
+            gantry_axis: Gantry axis of travel. Give this in place of `axis` when the
+                machine axis is what matters.
+            frames: Registry used to resolve `gantry_axis`. Defaults to the lab's.
+            center_single_pass: If one swath covers the region, centre it. If False,
+                start it at the region's low edge.
+            **kwargs: Other `Tile` fields.
 
         Returns:
-            A Tile whose passes cover the region.
+            The tile.
 
         Raises:
-            ValueError: If neither `swath_mm` nor a `lab` with an active
-                area is given, a range is empty or reversed,
-                `min_overlap` is outside ``[0, 1)``, both `axis` and
-                `gantry_axis` are given, `gantry_axis` has no `frames` to
-                resolve it with, or the experiment frame is not rotated by a
-                multiple of 90 degrees.
+            ValueError: If the region is invalid, or if the swath width or the axis
+                cannot be worked out.
         """
         if gantry_axis is not None:
             if axis is not None:
@@ -524,18 +396,14 @@ class Tile(Survey):
 
     @property
     def pitch_mm(self) -> float:
-        """Get the distance between adjacent pass centres.
-
-        Returns:
-            Pitch distance in mm.
-        """
+        """Distance between neighbouring passes, in mm."""
         return self.swath_mm * (1.0 - self.overlap)
 
     def passes(self) -> List[Pass]:
-        """Generate the planned passes for this tile survey.
+        """List the passes that cover the region.
 
         Returns:
-            List of Pass objects tiling the region.
+            The passes, with ramps if speed and acceleration are known.
         """
         travel_i = _AXIS_INDEX[self.axis]
         step_i = _AXIS_INDEX[self.step_axis]
@@ -602,10 +470,10 @@ class Tile(Survey):
         return out
 
     def coverage_mm(self) -> float:
-        """Get the total width actually imaged.
+        """Return the total width imaged along the step axis.
 
         Returns:
-            Total width coverage, which may exceed requested width_mm due to overlap.
+            Width in mm. Larger than `width_mm` if the swath is wider than the region.
         """
         passes = self.passes()
         step_i = _AXIS_INDEX[self.step_axis]
@@ -619,42 +487,23 @@ class Tile(Survey):
         results: Sequence[Any],
         frames: Any,
     ) -> Any:
-        """Naively merge this tile's per-pass scans into one SurfaceScan.
+        """Merge the scans of a tile into one point cloud.
 
-        "Naive": each pass is placed into shared experiment coordinates via
-        :func:`~laguna.frames.orient_scan` (mount rotation + that pass's
-        actual commanded gantry position — unaffected by whichever
-        ``reference_point`` ``SurveyRunner`` used to get the gantry there,
-        since ``orient_scan`` works from where the gantry *actually ended
-        up*, not how it was targeted), then every pass's points are simply
-        concatenated. It does **not** use the overlap between adjacent
-        swaths to register or correct passes against each other — no ICP,
-        no cross-correlation, nothing that would catch travel-speed wander
-        or a small position error between passes. It trusts the calibrated
-        frames outright. ``overlap`` exists for a future registration step
-        to consume (see this class's own docstring); this doesn't consume
-        it yet.
+        Each scan is placed in experiment coordinates and the points are joined.
+        Overlapping areas keep the points from both passes. Nothing is blended or
+        realigned.
 
         Args:
-            passes: The passes that were actually run, e.g. the list
-                ``SurveyRunner.run()`` returns. Same length and order as
-                `results`.
-            results: Each pass's raw (un-oriented) SurfaceScan, e.g.
-                ``SurveyRunner.results`` from a ``run(keep_results=True)``
-                call.
-            frames: The lab's FrameRegistry, for orienting each pass into
-                shared experiment coordinates.
+            passes: Passes that ran, as `SurveyRunner.run()` returns them.
+            results: Raw scan of each pass, in the same order, such as
+                `runner.results`. Do not pass scans that are already placed.
+            frames: Registry with the mounts and the experiment frame.
 
         Returns:
-            One :class:`~laguna.scanner.pointcloud.SurfaceScan` covering
-            the whole tile, in experiment coordinates, as a flat ``(1, N)``
-            non-uniform grid of every valid point from every pass —
-            exportable exactly like any other SurfaceScan
-            (``save_csv``/``save_las``/``save_ply``/``save_npz``).
+            A `SurfaceScan` with one row that holds every valid point.
 
         Raises:
-            ValueError: If `passes` and `results` differ in length, or
-                either is empty.
+            ValueError: If the lists are empty or differ in length.
         """
         from .frames import orient_scan
         from .scanner.pointcloud import SensorMounting, SurfaceScan
@@ -693,26 +542,20 @@ class Tile(Survey):
 
 @dataclass
 class Traverse(Survey):
-    """Re-run one line, optionally with several instruments.
+    """Scan one line, with one or more instruments, one or more times.
 
-    Two uses. Repeating a transect over an experiment gives a time series of
-    the same ground — the usual way to watch a bed evolve. Running the same
-    line with more than one instrument gives a comparison over identical
-    ground, which is only meaningful because
-    :class:`~laguna.frames.FrameRegistry` compensates for their different
-    mountings.
+    Every pass has the same endpoints and direction. Each instrument's own
+    measuring point follows the line.
 
-    Args:
-        start: [x, y, z] start of the line, experiment frame.
-        end: [x, y, z] end of the line.
-        instruments: One pass per instrument, in this order.
-        repeats: How many times to run the whole set.
-        axis: Gantry axis the line runs along.
-        scan_speed: Measuring traverse speed.
-        travel_speed: Repositioning speed to the line's start, if it should
-            differ from scan_speed — see Pass.travel_speed.
-        speed: Convenience for setting scan_speed and travel_speed to the
-            same value. Ignored for whichever of the two is set explicitly.
+    Attributes:
+        start: Start of the line, in mm.
+        end: End of the line, in mm.
+        instruments: Instruments to use, in order. One name is also accepted.
+        repeats: How many times to go through the instruments.
+        axis: Experiment axis of travel.
+        scan_speed: Speed while measuring, in mm/s.
+        travel_speed: Speed between passes, in mm/s.
+        speed: Value to use for both speeds where they are not set, in mm/s.
     """
 
     start: Sequence[float]
@@ -725,7 +568,12 @@ class Traverse(Survey):
     speed: Optional[float] = None
 
     def __post_init__(self) -> None:
-        """Validate traverse parameters."""
+        """Check the values and fill in defaults.
+
+        Raises:
+            ValueError: If a point does not have three values, if `repeats` is below
+                1, or if there is no instrument.
+        """
         if isinstance(self.instruments, str):
             # A bare "wtt12l" is one instrument, not six — Sequence[str]
             # would otherwise iterate it character by character.
@@ -745,10 +593,10 @@ class Traverse(Survey):
                 self.travel_speed = self.speed
 
     def passes(self) -> List[Pass]:
-        """Generate the planned passes for this traverse.
+        """List the passes, all instruments for each repeat in turn.
 
         Returns:
-            List of Pass objects repeating the line with each instrument.
+            The passes.
         """
         out: List[Pass] = []
         for r in range(self.repeats):
@@ -773,43 +621,21 @@ class Traverse(Survey):
 
 
 class SurveyRunner:
-    """Executes a plan, one pass at a time, resumably.
+    """Carry out a survey on a lab.
 
-    Kept separate from the planners so a survey can be inspected, costed and
-    checkpointed before anything moves.
+    Passes that the checkpoint lists as complete are skipped. A pass that fails
+    stops the survey, and can be run again by resuming.
 
-    Each pass positions the instrument's *measuring point* via
-    ``lab.place()`` — not the gantry's commanded point — so the plan means
-    the same thing whichever instrument runs it.
-
-    Args:
-        lab: A connected FlumeLab.
+    Attributes:
+        lab: The lab that runs the passes.
         survey: The plan.
-        checkpoint: Optional CheckpointStore. Pass indices are marked
-            complete as they finish, so a survey interrupted by a pause
-            resumes where it left off rather than starting over. A tile of
-            a wide bed can be the longest thing an experiment does. The
-            survey's geometry fingerprint (:meth:`Survey.fingerprint`) is
-            stored in it, and a checkpoint with completed passes made for a
-            *different* geometry — or by a version that recorded none — is
-            refused rather than trusted (see ``restart``).
-        max_scan_speed_mm_s: Ceiling for a feed rate the runner chooses itself.
-            A pass with no ``scan_speed`` of its own, on an instrument with no
-            configured rate, gets one from the scanner's
-            ``solve_scan_rates()`` — the fastest feed that still samples as
-            finely along travel as across it — but never above this. Required
-            for that automatic choice: the fastest rate the sensor can
-            sample is not necessarily one the gantry should be driven at, so
-            a person names the limit. Ignored when every pass has a speed.
-        restart: Start over against `checkpoint` instead of refusing a
-            mismatch. The old checkpoint is moved aside, never deleted
-            (``CheckpointStore.clear()``), so the record of what the earlier
-            plan completed survives.
-
-    Raises:
-        SurveyCheckpointMismatch: At construction, if `checkpoint` has
-            completed passes for a different (or unrecorded) geometry and
-            `restart` is False.
+        checkpoint: `CheckpointStore` that tracks progress, or None.
+        max_scan_speed_mm_s: Limit for speeds chosen automatically, in mm/s.
+        resolved_speeds: Scan speeds chosen automatically, in mm/s by instrument.
+        completed: Indexes of the passes finished by this runner.
+        results: Raw results, if `run(keep_results=True)`.
+        placed: Results in experiment coordinates, if `run(place_results=True)`.
+            None for a pass that could not be placed.
     """
 
     def __init__(
@@ -820,14 +646,19 @@ class SurveyRunner:
         restart: bool = False,
         max_scan_speed_mm_s: Optional[float] = None,
     ) -> None:
-        """Initialize a survey runner.
+        """Prepare to run a survey. Nothing moves.
 
         Args:
-            lab: Connected FlumeLab instance.
-            survey: The survey plan to execute.
-            checkpoint: Optional CheckpointStore for resumable execution.
-            restart: See the class docstring.
-            max_scan_speed_mm_s: See the class docstring.
+            lab: Lab with the gantry and the instruments added.
+            survey: The plan.
+            checkpoint: Store to record progress in and resume from.
+            restart: If True, set the old checkpoint aside and start over.
+            max_scan_speed_mm_s: Highest speed, in mm/s, that may be chosen for a pass
+                without one of its own. It does not limit speeds that are set.
+
+        Raises:
+            SurveyCheckpointMismatch: If the checkpoint has progress from a different
+                geometry, and `restart` is False.
         """
         self.lab = lab
         self.survey = survey
@@ -851,16 +682,14 @@ class SurveyRunner:
         self.placed: List[Any] = []
 
     def _bind_checkpoint(self, restart: bool) -> None:
-        """Tie the checkpoint to this survey's geometry, or refuse a mismatch.
-
-        Checked at construction, before anything moves. A checkpoint with no
-        completed passes carries nothing to protect and is simply stamped.
+        """Make sure that the checkpoint belongs to this survey.
 
         Args:
-            restart: Move any existing progress aside and start over.
+            restart: If True, set existing progress aside.
 
         Raises:
-            SurveyCheckpointMismatch: See the class docstring.
+            SurveyCheckpointMismatch: If it holds progress from another geometry, or
+                does not say which geometry it is for.
         """
         wanted = self.survey.fingerprint()
         stored = self.checkpoint.meta.get(_FINGERPRINT_KEY)
@@ -892,10 +721,10 @@ class SurveyRunner:
         )
 
     def pending(self) -> List[Pass]:
-        """Get the list of passes not yet completed.
+        """List the passes that are not complete yet.
 
         Returns:
-            Passes not yet done, according to the checkpoint (if present).
+            The passes, in order.
         """
         if self.checkpoint is None:
             return list(self.survey.passes())
@@ -904,28 +733,28 @@ class SurveyRunner:
     def run(
         self, dry_run: bool = False, keep_results: bool = False, place_results: bool = False
     ) -> List[Pass]:
-        """Execute all pending passes in order.
+        """Run every pending pass and block until they finish.
+
+        Warning:
+            This moves the gantry unless `dry_run` is True.
 
         Args:
-            dry_run: If True, log the plan without moving or measuring.
-            keep_results: If True, also collect each pass's acquired
-                SurfaceScan/ProfileResult into ``self.results`` (in the same
-                order as the returned passes — ``self.results[i]`` is what
-                ``done[i]`` measured). Off by default: a long survey holding
-                every scan in memory (a full-resolution Gocator surface is
-                hundreds of MB) is real cost most callers don't want.
-            place_results: If True, also place each pass's result in
-                experiment coordinates through the lab's FrameRegistry
-                (``orient_scan`` for a Gocator surface, ``orient_profile`` for
-                a rangefinder transect) into ``self.placed``. The raw result
-                is never altered or replaced — placement builds a copy, which
-                roughly doubles what's held in memory per pass. A placement
-                that fails is logged to the event log and leaves ``None``
-                for that pass; it never aborts the survey, since the raw data
-                is already captured.
+            dry_run: If True, log each pass and its gantry positions without moving or
+                scanning. Progress is not recorded.
+            keep_results: If True, keep each raw result in `results`. Scans can be
+                hundreds of MB each.
+            place_results: If True, also put each result in experiment coordinates and
+                keep it in `placed`. A failure here is logged and does not stop the
+                survey.
 
         Returns:
-            The passes that were executed.
+            The passes that ran, or that would run.
+
+        Raises:
+            ValueError: If an instrument cannot scan along a pass's axis, or if a
+                pass has no speed and none can be chosen. Most of these checks happen
+                before anything moves.
+            Exception: Whatever a failing pass raised, after it has been logged.
         """
         self._resolve_scan_speeds(dry_run)
         self._fill_tile_accel()
@@ -978,19 +807,13 @@ class SurveyRunner:
         return done
 
     def _gantry_axis_for(self, experiment_axis: str) -> str:
-        """Get the gantry axis that drives a straight pass along an experiment axis.
-
-        Passes are planned along an experiment axis but the gantry moves along
-        its own; see :meth:`FrameRegistry.gantry_axis_for`.
+        """Find the gantry axis that runs along an experiment axis.
 
         Args:
-            experiment_axis: ``"X"``, ``"Y"`` or ``"Z"``.
+            experiment_axis: Experiment axis name.
 
         Returns:
-            The gantry axis name.
-
-        Raises:
-            ValueError: If the experiment axis is diagonal in gantry axes.
+            The gantry axis name. The same name if the lab has no frames.
         """
         frames = getattr(self.lab, "frames", None)
         if not hasattr(frames, "gantry_axis_for"):
@@ -998,19 +821,14 @@ class SurveyRunner:
         return frames.gantry_axis_for(experiment_axis)
 
     def _place_result(self, p: Pass, result: Any) -> Any:
-        """Place one pass's result in experiment coordinates, or return None on failure.
-
-        Placement is a convenience layered on data that is already acquired,
-        so it must not take the survey down: a failure is recorded and the
-        survey carries on collecting.
+        """Put a result in experiment coordinates. Never raises.
 
         Args:
-            p: The pass that produced `result`.
-            result: A SurfaceScan (instrument has ``acquire()``) or a
-                rangefinder ProfileResult.
+            p: The pass that produced it.
+            result: The raw scan or profile. It is not changed.
 
         Returns:
-            The placed copy, or None if placement raised.
+            The placed copy, or None if that failed. Failures go to the event log.
         """
         try:
             scanner = getattr(self.lab, p.instrument, None)
@@ -1038,29 +856,17 @@ class SurveyRunner:
             return None
 
     def _resolve_scan_speeds(self, dry_run: bool) -> None:
-        """Pick a scan speed for instruments whose passes don't carry one.
+        """Choose a speed for each scanner whose passes have none.
 
-        Precedence, highest first: the survey/pass's own ``scan_speed`` (never
-        touched); the scanner's configured ``scan.feed_rate_mm_s`` (what
-        ``acquire()`` would use anyway — read here so a ``Tile`` plans its ramp
-        lead-in around the real rate); then the scanner's
-        ``solve_scan_rates()``, capped at ``max_scan_speed_mm_s``. Only
-        instruments with a ``solve_scan_rates()`` take part: a rangefinder pass
-        with no speed still fails loudly later, as before.
-
-        A ``Tile`` runs a single instrument, so its own ``scan_speed`` is
-        filled in (needed before ``passes()`` is asked for the ramp). Other
-        surveys get the speed applied per pass by :meth:`_with_resolved_speed`.
-        Must run before ``_fill_tile_accel()``/``pending()``.
+        Only covers instruments with `solve_scan_rates()`. Also sets the speed on a
+        `Tile`, so that its ramps are planned for it.
 
         Args:
-            dry_run: A dry run with the scanner unreachable logs the gap and
-                leaves the speed unset instead of raising.
+            dry_run: If True, a scanner that is not ready only causes a warning.
 
         Raises:
-            ValueError: A solved speed is needed but no ceiling was given.
-            RuntimeError: The scanner can't solve (e.g. not connected) on a
-                real run.
+            ValueError: If there is no configured speed and no limit to choose within.
+            RuntimeError: If the scanner is not ready and this is not a dry run.
         """
         instruments = {p.instrument for p in self.survey.passes() if p.scan_speed is None}
         for instrument in sorted(instruments):
@@ -1084,7 +890,21 @@ class SurveyRunner:
             self.survey.scan_speed = self.resolved_speeds[self.survey.instrument]
 
     def _choose_scan_speed(self, instrument: str, scanner: Any) -> Tuple[float, str]:
-        """The speed to use for `instrument`, and where it came from."""
+        """Choose a scan speed for one scanner.
+
+        The scanner's configured feed rate wins. Otherwise this uses the rate that the
+        scanner suggests, up to `max_scan_speed_mm_s`.
+
+        Args:
+            instrument: Instrument name, for messages.
+            scanner: The scanner.
+
+        Returns:
+            Tuple of speed in mm/s and a description of where it came from.
+
+        Raises:
+            ValueError: If nothing is configured and no limit is set.
+        """
         configured = getattr(scanner, "configured_feed_rate_mm_s", None)
         if configured:
             return float(configured), "scanner's configured scan.feed_rate_mm_s"
@@ -1108,26 +928,23 @@ class SurveyRunner:
         return capped, f"solve_scan_rates(), capped at {capped:g}"
 
     def _with_resolved_speed(self, p: Pass) -> Pass:
-        """`p` with this runner's resolved scan speed filled in, if it had none."""
+        """Give a pass the automatically chosen speed if it has none.
+
+        Args:
+            p: The pass.
+
+        Returns:
+            The pass, or a copy with the speed set.
+        """
         if p.scan_speed is not None:
             return p
         speed = self.resolved_speeds.get(p.instrument)
         return p if speed is None else dataclasses.replace(p, scan_speed=speed)
 
     def _fill_tile_accel(self) -> None:
-        """Read the travel axis's accel into a Tile survey that didn't set one.
+        """Read the travel axis's acceleration for a tile that does not set it.
 
-        Lets ``Tile`` stay hardware-free for planning/dry-run use
-        (``describe()``, ``coverage_mm()``) while ``run()`` — which already
-        needs a connected gantry — supplies the real number so passes get
-        a ramp-derived lead-in without every caller reading
-        ``get_accel()`` itself. Mutating ``self.survey`` here is safe:
-        ``Tile.passes()`` isn't cached, so `run()`'s subsequent calls pick
-        up the filled-in value immediately.
-
-        A tile with an explicit ``accel_mm_s2`` is left untouched. Any
-        other survey type (e.g. ``Traverse``, which has no such attribute)
-        or a lab with no ``gantry`` is a no-op.
+        If that fails, the tile runs without ramps and a warning is logged.
         """
         if not isinstance(self.survey, Tile) or self.survey.accel_mm_s2 is not None:
             return
@@ -1145,24 +962,23 @@ class SurveyRunner:
             )
 
     def _run_pass(self, p: Pass, reference_point: Optional[List[float]] = None) -> Any:
-        """Position and measure one pass.
+        """Run one pass while holding the gantry.
 
-        Logs success or failure to the event log, then re-raises on error so
-        a failed pass escalates (not silently continues).
+        The gantry is reserved for the move to the start and for the scan, so
+        scheduled work cannot move it in between. The outcome goes to the event log.
+
+        Warning:
+            This moves the gantry.
 
         Args:
-            p: Pass to execute.
-            reference_point: Pre-resolved via ``_resolve_reference_point()``
-                — taken as a parameter rather than resolved again here so
-                the actual placement matches what ``run()`` already logged
-                (and to avoid a second live ``get_active_area()`` call).
+            p: The pass.
+            reference_point: Instrument point to put on the targets, in mm.
 
         Returns:
-            The acquired SurfaceScan (Gocator) or ProfileResult (rangefinder).
+            The raw scan or profile.
 
         Raises:
-            ValueError: If the pass is missing required parameters.
-            Any exception from scanner.acquire() or the profiler path.
+            Exception: Whatever went wrong, after it has been logged.
         """
         # place() puts the INSTRUMENT's measuring point on the target, which
         # is what makes one plan valid for several instruments. Reposition
@@ -1197,7 +1013,25 @@ class SurveyRunner:
         scanner: Any,
         gantry: Any,
     ) -> Any:
-        """Body of _run_pass(), with the gantry held."""
+        """Move to the start of a pass and scan it. The gantry must be reserved.
+
+        Warning:
+            This moves the gantry.
+
+        Args:
+            p: The pass.
+            reference_point: Instrument point to put on the targets, in mm.
+            travel_speed: Speed for the move to the start, in mm/s.
+            scanner: The instrument, or None if the lab does not have it.
+            gantry: The gantry controller.
+
+        Returns:
+            The raw scan, or a profile for a rangefinder.
+
+        Raises:
+            ValueError: If the instrument cannot travel along the pass's axis, or if a
+                rangefinder pass has no speed.
+        """
         self.lab.place(
             p.instrument, list(p.start), speed=travel_speed, reference_point=reference_point
         ).wait()
@@ -1280,22 +1114,14 @@ class SurveyRunner:
         return scan if scanner is not None and hasattr(scanner, "acquire") else result
 
     def _resolve_reference_point(self, p: Pass) -> Optional[List[float]]:
-        """Get the reference point `place()` should use for `p`.
-
-        None means the instrument's usual (configured) one.
-
-        Shared by ``run()``'s per-pass log line and ``_run_pass()``'s actual
-        placement, so the logged gantry target — dry-run or real — is always
-        the one that would actually be commanded, not a stand-in.
+        """Find the instrument point to put on a pass's targets.
 
         Args:
-            p: The pass to resolve a reference point for.
+            p: The pass.
 
         Returns:
-            ``[x, y, z]`` — see ``_edge_reference_point()`` for the frame
-            it's in — or None if `p` isn't edge-aligned or the instrument
-            has no live active area (e.g. not yet connected, or a
-            rangefinder with no such concept).
+            The swath's near edge for an edge-aligned pass, in mm. None to use the
+            instrument's own reference point.
         """
         if not (p.edge_align and p.step_axis is not None):
             return None
@@ -1305,43 +1131,17 @@ class SurveyRunner:
         return self._edge_reference_point(p, scanner)
 
     def _edge_reference_point(self, p: Pass, scanner: Any) -> List[float]:
-        """Reference point sitting at the swath's near edge, for `place()`.
+        """Find the near edge of the scanner's active area.
 
-        A Tile pass's ``step_axis`` coordinate names the swath's near
-        edge (see ``Tile``'s docstring), but an instrument's *configured*
-        reference point is its own coordinate origin — for the Gocator,
-        the centerline of whatever active area is set, not either edge.
-        Reading the sensor's own X (cross-laser) span live off
-        ``get_active_area()`` and substituting it as the reference point
-        (via ``place(reference_point=...)``) lands the actual edge where
-        Tile intended, instead of straddling it by half a swath.
-
-        Which physical boundary (the active area's min or max X) counts
-        as "near" depends on the mount's rotation between sensor and
-        gantry axes — read live off the scanner's own ``mounting`` (see
-        ``laguna.scanner.mounting``) rather than re-deriving the sign here
-        — **and** on the experiment frame's rotation relative to the
-        gantry, since the pass's ``step_axis`` is an experiment axis.
-
-        Rotated here, not left to ``place()``: ``frames.instruments.gocator``
-        is deliberately translation-only (``orient_scan()`` refuses to run
-        if it also carries a rotation, since the scan's own ``mounting``
-        already provides one — see that config block's comment). So the
-        value returned is already rotated into gantry directions, not the
-        sensor's own frame — safe here specifically because
-        ``frames.instruments.gocator``'s mount has no rotation of its own
-        to compose with, so passing an already-rotated delta through it
-        via ``place(reference_point=...)`` is a plain translation add, not
-        a double transform.
+        Which end of the sensor is the near one depends on how the sensor is mounted
+        and how the experiment frame is turned.
 
         Args:
-            p: The edge-aligned pass (``p.edge_align`` and ``p.step_axis``
-                must both be set).
-            scanner: The instrument, with a working ``get_active_area()``
-                and ``mounting``.
+            p: Pass with `step_axis` set.
+            scanner: Scanner that reports its active area and mounting.
 
         Returns:
-            ``[x, y, z]``, gantry-oriented — see above.
+            Offset from the sensor origin along gantry axes, in mm.
         """
         area = scanner.get_active_area()
         mounting = scanner.mounting
@@ -1373,14 +1173,15 @@ class SurveyRunner:
     def _acquire_scan_end(
         self, p: Pass, reference_point: Optional[List[float]] = None
     ) -> List[float]:
-        """Build acquire_scan()'s full per-axis `end` from an experiment-frame target.
+        """Build the full end position for a rangefinder scan.
 
-        gantry_target_for() only returns X/Y/Z — Theta is outside the
-        Cartesian frame model (see FrameRegistry) — but acquire_scan()
-        requires one value per *configured* gantry axis, same as
-        move_to()'s vector form. Any axis outside X/Y/Z (Theta) is
-        backfilled with its live current position, same as move_to()'s
-        keyword form leaves unspecified axes untouched.
+        Args:
+            p: The pass.
+            reference_point: Instrument point to put on the target, in mm.
+
+        Returns:
+            One value for each gantry axis. Axes that do not carry the instrument,
+            and Theta, keep their current position.
         """
         xyz = self.lab.frames.gantry_target_for(
             p.instrument, list(p.end), reference_point=reference_point

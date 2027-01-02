@@ -1,8 +1,6 @@
-"""HTTP client for on-demand reads/writes to an ifm AL1342 IO-Link master.
+"""HTTP access to the ifm AL1342 IO-Link master.
 
-Provides functions to read PDIN payloads and write acyclic ISDU parameters
-via plain HTTP POST to the AL1342 (not MQTT), suitable for on-demand
-single reads or interactive writes.
+These calls use only the standard library.
 """
 
 from __future__ import annotations
@@ -12,19 +10,20 @@ import urllib.request
 
 
 def read_pdin_hex(al1342_ip: str, pdin_port: int, timeout: float = 5.0) -> str:
-    """Read the current PDIN hex string from an IO-Link device on `pdin_port`.
+    """Read one port's current process data.
 
     Args:
-        al1342_ip: IP address of the AL1342 IO-Link master.
-        pdin_port: IO-Link port number (1-8).
-        timeout: HTTP request timeout in seconds (default 5.0).
+        al1342_ip: Address of the AL1342.
+        pdin_port: IO-Link port number on the AL1342, 1 to 8.
+        timeout: HTTP timeout in seconds.
 
     Returns:
-        Hex-encoded PDIN payload string.
+        Process data as a hex string. Pass it to a function in `decoders`.
 
     Raises:
-        RuntimeError: If the AL1342 returns a non-200 code (e.g. the port
-            number is wrong or the device is not connected).
+        RuntimeError: If the AL1342 answers with a code other than 200, for
+            example because nothing is connected to the port.
+        OSError: If the AL1342 cannot be reached.
     """
     adr = f"/iolinkmaster/port[{pdin_port}]/iolinkdevice/pdin/getdata"
     payload = json.dumps({"code": "request", "cid": -1, "adr": adr}).encode()
@@ -49,19 +48,19 @@ def write_acyclic(
     value: str,
     timeout: float = 5.0,
 ) -> None:
-    """Write an IO-Link acyclic parameter (ISDU) to the device on `pdin_port`.
+    """Write one device parameter through the AL1342.
 
     Args:
-        al1342_ip: IP address of the AL1342 IO-Link master.
-        pdin_port: IO-Link port number (1-8).
-        index: IODD parameter index.
-        subindex: IODD parameter subindex.
-        value: Hex-encoded value string, per the device's IODD.
-        timeout: HTTP request timeout in seconds (default 5.0).
+        al1342_ip: Address of the AL1342.
+        pdin_port: IO-Link port number on the AL1342, 1 to 8.
+        index: IO-Link parameter index on the device.
+        subindex: IO-Link parameter subindex.
+        value: Value as a hex string, such as `"01"`.
+        timeout: HTTP timeout in seconds.
 
     Raises:
-        RuntimeError: If the AL1342 does not accept the write (e.g. wrong
-            pdin_port, or the device rejects the index/subindex).
+        RuntimeError: If the AL1342 answers with a code other than 200.
+        OSError: If the AL1342 cannot be reached.
     """
     payload = json.dumps({
         "code": "request", "cid": -1,

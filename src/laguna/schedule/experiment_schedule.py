@@ -1,4 +1,4 @@
-"""Experiment schedule loading and interpolation."""
+"""Table of planned settings over time."""
 
 from __future__ import annotations
 
@@ -11,21 +11,15 @@ if TYPE_CHECKING:
 
 
 def _require_deps() -> Tuple["np", "pd", Callable]:
-    """Import numpy, pandas and scipy's CubicSpline, or explain what to install.
+    """Import the packages that schedules need.
 
-    Deferred from module import time so that importing ``laguna.schedule``
-    (which ``laguna.experiment.runner`` does unconditionally) succeeds in a
-    lightweight environment, such as a Raspberry Pi camera node, that never
-    builds a schedule. The failure surfaces only when a schedule is used.
-    numpy is deferred along with the rest for uniformity, but ``import
-    laguna`` itself already requires it (``laguna.frames``), so in practice
-    this guards the heavier scipy and pandas.
+    They are optional, so that laguna can be imported on a Pi without them.
 
     Returns:
-        ``(numpy, pandas, CubicSpline)``.
+        Tuple of numpy, pandas and `CubicSpline`.
 
     Raises:
-        ImportError: If any of numpy, scipy or pandas is missing.
+        ImportError: If one is not installed.
     """
     try:
         import numpy as np
@@ -43,13 +37,28 @@ REQUIRED_COLUMNS = ["time_s"]
 
 
 class ExperimentSchedule:
-    """Loads a tabular experiment schedule and builds callable time functions.
+    """Settings as functions of experiment time.
 
-    Each recognized column in the source table (weir elevation, pump flow,
-    valve states) becomes an independent function of experiment time,
-    interpolated according to INTERP_DEFAULTS (overridable per column via
-    the interpolation argument). Access interpolators via properties:
-    weir_elevation, pump_flow, qin_open, qaux_open.
+    The table needs a `time_s` column, in seconds. These columns are optional:
+
+    | Column | Unit | Between rows |
+    | --- | --- | --- |
+    | `weir_elevation_mm` | mm | smooth curve (`spline`) |
+    | `pump_flow_lpm` | L/min | straight line (`linear`) |
+    | `qin_open` | true or false | holds the last value (`step`) |
+    | `qaux_open` | true or false | holds the last value (`step`) |
+
+    Warning:
+        A spline can rise above or fall below the values in the table, between rows
+        and especially outside the table's time range. Linear and step columns keep
+        their first or last value there.
+
+    Example:
+        >>> schedule = ExperimentSchedule.from_csv("schedule.csv")
+        >>> schedule.weir_elevation(90.0)   # mm at 90 s
+
+    Attributes:
+        INTERP_DEFAULTS: Interpolation by column name.
     """
 
     INTERP_DEFAULTS = {
@@ -60,19 +69,16 @@ class ExperimentSchedule:
     }
 
     def __init__(self, df: pd.DataFrame, interpolation: Optional[Dict[str, str]] = None):
-        """Build interpolators from an already-loaded schedule dataframe.
-
-        Prefer from_csv()/from_excel()/from_dataframe() over calling this
-        directly — they validate required columns first.
+        """Create a schedule from a table.
 
         Args:
-            df: Schedule table; must contain a 'time_s' column. Any of
-                'weir_elevation_mm', 'pump_flow_lpm', 'qin_open',
-                'qaux_open' that are present get an interpolator built for
-                them; columns not in `INTERP_DEFAULTS` are ignored.
-            interpolation: Per-column overrides for interpolation mode
-                ('spline', 'linear', or 'step'), merged on top of
-                `INTERP_DEFAULTS`.
+            df: Table with a `time_s` column.
+            interpolation: `"spline"`, `"linear"` or `"step"` by column name, to replace
+                or add to the defaults.
+
+        Raises:
+            ImportError: If numpy, scipy or pandas is not installed.
+            ValueError: If times are not increasing, or a column has blank cells.
         """
         _require_deps()
         interp_modes = {**self.INTERP_DEFAULTS, **(interpolation or {})}
@@ -93,18 +99,17 @@ class ExperimentSchedule:
 
     @classmethod
     def from_csv(cls, path: Union[str, Path], interpolation: Optional[Dict[str, str]] = None) -> "ExperimentSchedule":
-        """Load a schedule from a CSV file.
+        """Read a schedule from a CSV file.
 
         Args:
-            path: Path to a CSV file with at least a 'time_s' column.
-            interpolation: Per-column interpolation mode overrides; see
-                __init__.
+            path: The file.
+            interpolation: Interpolation by column name, to replace the defaults.
 
         Returns:
-            A new ExperimentSchedule.
+            The schedule.
 
         Raises:
-            ValueError: If the file is missing required columns.
+            ValueError: If the table is not valid.
         """
         pd = _require_deps()[1]
         df = pd.read_csv(path)
@@ -112,19 +117,18 @@ class ExperimentSchedule:
 
     @classmethod
     def from_excel(cls, path: Union[str, Path], sheet: Union[int, str] = 0, interpolation: Optional[Dict[str, str]] = None) -> "ExperimentSchedule":
-        """Load a schedule from an Excel workbook.
+        """Read a schedule from an Excel file.
 
         Args:
-            path: Path to an .xlsx/.xls file.
-            sheet: Sheet name or zero-based index to read (default 0).
-            interpolation: Per-column interpolation mode overrides; see
-                __init__.
+            path: The file.
+            sheet: Sheet name, or position counted from 0.
+            interpolation: Interpolation by column name, to replace the defaults.
 
         Returns:
-            A new ExperimentSchedule.
+            The schedule.
 
         Raises:
-            ValueError: If the sheet is missing required columns.
+            ValueError: If the table is not valid.
         """
         pd = _require_deps()[1]
         df = pd.read_excel(path, sheet_name=sheet)
@@ -132,19 +136,17 @@ class ExperimentSchedule:
 
     @classmethod
     def from_dataframe(cls, df: pd.DataFrame, interpolation: Optional[Dict[str, str]] = None) -> "ExperimentSchedule":
-        """Build a schedule from an already-loaded dataframe, validating required columns first.
+        """Create a schedule from a pandas table.
 
         Args:
-            df: Schedule table; must contain every column in
-                `REQUIRED_COLUMNS` ('time_s').
-            interpolation: Per-column interpolation mode overrides; see
-                __init__.
+            df: Table with a `time_s` column.
+            interpolation: Interpolation by column name, to replace the defaults.
 
         Returns:
-            A new ExperimentSchedule.
+            The schedule.
 
         Raises:
-            ValueError: If `df` is missing any of `REQUIRED_COLUMNS`.
+            ValueError: If the table is not valid.
         """
         missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
         if missing:
@@ -156,63 +158,51 @@ class ExperimentSchedule:
 
     @property
     def weir_elevation(self) -> Callable[[float], float]:
-        """Interpolator function for weir elevation (mm) by experiment time (s).
-
-        Returns:
-            Callable that takes time in seconds and returns elevation in mm.
+        """Function that gives the weir elevation in mm at a time in seconds.
 
         Raises:
-            AttributeError: If weir_elevation_mm column not in source table.
+            AttributeError: If the table has no `weir_elevation_mm` column.
         """
         return self._get_interpolator("weir_elevation_mm")
 
     @property
     def pump_flow(self) -> Callable[[float], float]:
-        """Interpolator function for pump flow rate (L/min) by experiment time (s).
-
-        Returns:
-            Callable that takes time in seconds and returns flow in L/min.
+        """Function that gives the pump flow in L/min at a time in seconds.
 
         Raises:
-            AttributeError: If pump_flow_lpm column not in source table.
+            AttributeError: If the table has no `pump_flow_lpm` column.
         """
         return self._get_interpolator("pump_flow_lpm")
 
     @property
     def qin_open(self) -> Callable[[float], bool]:
-        """Interpolator function for inlet valve state by experiment time (s).
-
-        Returns:
-            Callable that takes time in seconds and returns valve state.
+        """Function that tells if the `qin` valve is open at a time in seconds.
 
         Raises:
-            AttributeError: If qin_open column not in source table.
+            AttributeError: If the table has no `qin_open` column.
         """
         return self._get_interpolator("qin_open")
 
     @property
     def qaux_open(self) -> Callable[[float], bool]:
-        """Interpolator function for auxiliary valve state by experiment time (s).
-
-        Returns:
-            Callable that takes time in seconds and returns valve state.
+        """Function that tells if the `qaux` valve is open at a time in seconds.
 
         Raises:
-            AttributeError: If qaux_open column not in source table.
+            AttributeError: If the table has no `qaux_open` column.
         """
         return self._get_interpolator("qaux_open")
 
     def _get_interpolator(self, col: str) -> Callable:
-        """Retrieve interpolator for given column name.
+        """Look up the function for a column.
 
         Args:
-            col: Column name to look up.
+            col: Column name.
 
         Returns:
-            Callable interpolator for the column.
+            Function of time in seconds.
 
         Raises:
-            AttributeError: If column was not present in source table.
+            AttributeError: If the table has no such column.
         """
         if col not in self._interpolators:
             raise AttributeError(
@@ -223,16 +213,15 @@ class ExperimentSchedule:
 
     @staticmethod
     def _validate(df: pd.DataFrame, times: np.ndarray, columns: list) -> None:
-        """Refuse a schedule the interpolators would silently misread.
+        """Check the table for mistakes that would give wrong values without an error.
 
-        np.interp and np.searchsorted assume sorted, unique times and give
-        wrong answers — not errors — otherwise: an out-of-order row once
-        turned a 10 L/min setpoint into 15. A blank cell becomes NaN, which
-        reached set_flowrate() as-is and, in a valve column, read as True
-        and opened the valve.
+        Args:
+            df: The table.
+            times: Its times in seconds.
+            columns: Columns that will be interpolated.
 
         Raises:
-            ValueError: Naming the offending rows.
+            ValueError: If times are not finite and increasing, or if a cell is blank.
         """
         np = _require_deps()[0]
         bad = np.flatnonzero(~np.isfinite(times))
@@ -252,14 +241,14 @@ class ExperimentSchedule:
 
     @staticmethod
     def _build_spline(times: np.ndarray, values: np.ndarray) -> Callable[[float], float]:
-        """Build cubic spline interpolator through (times, values).
+        """Build a cubic spline through the values.
 
         Args:
-            times: Time array (seconds).
-            values: Value array at corresponding times.
+            times: Times in seconds.
+            values: Value at each time.
 
         Returns:
-            Callable that evaluates spline at arbitrary time points.
+            Function of time. It extrapolates outside the range.
         """
         cubic_spline = _require_deps()[2]
         cs = cubic_spline(times, values)
@@ -267,29 +256,28 @@ class ExperimentSchedule:
 
     @staticmethod
     def _build_linear(times: np.ndarray, values: np.ndarray) -> Callable[[float], float]:
-        """Build piecewise-linear interpolator through (times, values).
+        """Build straight lines between the values.
 
         Args:
-            times: Time array (seconds).
-            values: Value array at corresponding times.
+            times: Times in seconds.
+            values: Value at each time.
 
         Returns:
-            Callable that linearly interpolates at arbitrary time points.
-                Values before/after endpoints are clamped (not extrapolated).
+            Function of time. It keeps the end values outside the range.
         """
         np = _require_deps()[0]
         return lambda t: float(np.interp(t, times, values))
 
     @staticmethod
     def _build_step(times: np.ndarray, values: np.ndarray) -> Callable:
-        """Build zero-order-hold (step) interpolator through (times, values).
+        """Build a function that holds each value until the next time.
 
         Args:
-            times: Time array (seconds).
-            values: Value array at corresponding times.
+            times: Times in seconds.
+            values: Value at each time.
 
         Returns:
-            Callable that returns value most recently set at or before time t.
+            Function of time. It gives the first value before the first time.
         """
         np = _require_deps()[0]
 

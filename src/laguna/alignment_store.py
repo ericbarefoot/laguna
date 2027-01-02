@@ -1,21 +1,7 @@
-"""Save and reload the intermediate results of a Gocator alignment run.
+"""Save and reload the results of a Gocator alignment.
 
-An alignment run (``calibration/gocator_alignment_and_seam.ipynb``)
-produces a few expensive-to-get results in sequence: the block's position in
-gantry mm from a slow WTT12L scan, three Gocator passes over it, the corners
-picked on those passes, and finally the solved mounting and translation.
-Each is perishable in the sense that re-getting it means driving the rig
-again. This module writes each one to the run's folder as soon as it exists
-and reads it back later, so a rerun can start from a known block position, or
-from saved passes, instead of re-scanning. Loading never commands anything.
-
-Results live under ``calibration/results/`` (:data:`CALIBRATION_RESULTS_DIR`),
-deliberately apart from ``data/``: they describe how the rig is set up, not
-what an experiment measured, and are re-made whenever the setup changes.
-
-A saved block position is only valid while the block hasn't moved: the files
-record when they were written, and the caller owns the judgement about
-whether that's still true.
+Each run has its own folder under `calibration/results/`, apart from the
+experiment data. Nothing in this module moves the gantry.
 """
 
 from __future__ import annotations
@@ -46,7 +32,14 @@ _SOURCE_FILE = "loaded_from.json"
 
 
 def _plain(value: Any) -> Any:
-    """Make numpy scalars/arrays JSON-serialisable."""
+    """Convert NumPy values to plain Python ones for JSON.
+
+    Args:
+        value: Any nested value.
+
+    Returns:
+        The same structure without NumPy types. Tuples become lists.
+    """
     if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -59,33 +52,35 @@ def _plain(value: Any) -> Any:
 
 
 class AlignmentStore:
-    """One alignment run's folder: write results as they appear, read them back later.
+    """Files from one alignment run.
 
-    Args:
-        directory: The run folder (e.g. ``calibration/results/seam_test_<time>``).
-            Created on the first write, not on construction, so a store
-            pointed at an old run for loading never creates anything.
+    The folder is created at the first save, so opening an old run for reading
+    changes nothing. Saving the same item again overwrites it.
+
+    Attributes:
+        directory: Folder that holds the run.
     """
 
     def __init__(self, directory: Union[str, Path]) -> None:
-        """Remember the folder; touch nothing."""
+        """Point at a run's folder without creating it.
+
+        Args:
+            directory: Folder of an existing or a new run.
+        """
         self.directory = Path(directory)
 
     @classmethod
     def new_run(
         cls, root: Union[str, Path] = CALIBRATION_RESULTS_DIR, prefix: str = "seam_test"
     ) -> "AlignmentStore":
-        """A store for a fresh, timestamped run folder under `root`.
-
-        Nothing is created until the first write.
+        """Choose a folder for a new run, named with the current time.
 
         Args:
-            root: Folder holding run folders; defaults to
-                :data:`CALIBRATION_RESULTS_DIR`.
-            prefix: Run folder name prefix, matching ``latest()``'s default pattern.
+            root: Folder that holds all runs.
+            prefix: Start of the folder name.
 
         Returns:
-            A store for ``<root>/<prefix>_<YYYYmmdd_HHMMSS>``.
+            The store. Its folder does not exist yet.
         """
         return cls(Path(root) / time.strftime(f"{prefix}_%Y%m%d_%H%M%S"))
 
@@ -111,16 +106,16 @@ class AlignmentStore:
         transects: Optional[Dict[str, Dict[str, float]]] = None,
         block_size_mm: Optional[Sequence[float]] = None,
     ) -> Path:
-        """Record the block's centre in gantry X/Y, as found by the WTT12L scan.
+        """Save the calibration block's position.
 
         Args:
-            block_center_gantry: ``[x, y]`` block centre, gantry mm.
-            transects: Per-axis ``{"X": {"center", "width", "lag"}, ...}``
-                results, kept for the record.
-            block_size_mm: Block ``(x, y)`` size the scan was run for.
+            block_center_gantry: Block centre in gantry coordinates, in mm. Only X and
+                Y are kept.
+            transects: Details of the rangefinder transects that found it.
+            block_size_mm: Block dimensions in mm.
 
         Returns:
-            The written file's path.
+            The file written.
         """
         return self._write_json(_BLOCK_FILE, {
             "block_center_gantry_mm": [float(v) for v in block_center_gantry][:2],
@@ -131,10 +126,12 @@ class AlignmentStore:
         })
 
     def load_block(self) -> Optional[np.ndarray]:
-        """The saved block centre, or None if this folder has none.
+        """Load the block centre.
+
+        Logs a warning if the run comes from before the reverse-scan position fix.
 
         Returns:
-            ``(2,)`` array of gantry X/Y mm.
+            Gantry X and Y in mm, or None if it was not saved.
         """
         data = self._read_json(_BLOCK_FILE)
         if data is None:
@@ -148,12 +145,13 @@ class AlignmentStore:
         return np.asarray(data["block_center_gantry_mm"], dtype=float)
 
     def _warn_if_unfixed(self, block_file: Optional[Dict[str, Any]]) -> None:
-        """Warn about block positions that predate the reverse-scan position fix.
+        """Warn if a stored block position is probably wrong.
 
-        The WTT12L agent labelled every reverse-direction scan's positions as if
-        the axis had moved forward (fixed 2026-10-08), so the out-and-back
-        average of such a run lands near the reverse scan's start point instead
-        of the block: wrong by roughly one scan half-length in each axis.
+        Runs saved before 2026-10-08 labelled reverse scans with the wrong positions.
+        Their block centre is off by about half a scan length on each axis.
+
+        Args:
+            block_file: Contents of the block file, or None if the run has none.
         """
         if block_file is None or not block_file.get("reverse_positions_fixed"):
             logger.warning(
@@ -165,24 +163,27 @@ class AlignmentStore:
     # -- the three Gocator passes --------------------------------------------
 
     def save_pass(self, name: str, scan: SurfaceScan) -> Path:
-        """Write one alignment pass as ``align_<name>.npz``.
+        """Save one alignment scan.
 
         Args:
-            name: One of :data:`PASS_NAMES`.
-            scan: The acquired pass.
+            name: `"P1"`, `"P2"` or `"P3"`.
+            scan: The scan.
 
         Returns:
-            The written file's path.
+            The file written.
+
+        Raises:
+            ValueError: If the name is not one of those.
         """
         if name not in PASS_NAMES:
             raise ValueError(f"pass name must be one of {PASS_NAMES}, got {name!r}")
         return scan.save_npz(self.directory / f"align_{name}.npz")
 
     def load_passes(self) -> Dict[str, SurfaceScan]:
-        """The alignment passes saved here, by name. Missing ones are left out.
+        """Load the alignment scans that were saved.
 
         Returns:
-            ``{"P1": scan, ...}`` for every ``align_P*.npz`` present.
+            Scans by pass name. Missing passes are left out.
         """
         out: Dict[str, SurfaceScan] = {}
         for name in PASS_NAMES:
@@ -194,14 +195,21 @@ class AlignmentStore:
     # -- picked block corners ------------------------------------------------
 
     def save_corners(self, corners: Dict[str, Sequence[float]]) -> Path:
-        """Record the corner-pick boxes ``{"P1": (x0, y0, x1, y1), ...}``."""
+        """Save the block corners picked in the scans.
+
+        Args:
+            corners: Coordinates in mm by corner name.
+
+        Returns:
+            The file written.
+        """
         return self._write_json(_CORNERS_FILE, {k: [float(v) for v in c] for k, c in corners.items()})
 
     def load_corners(self) -> Dict[str, tuple]:
-        """The saved corner picks, or ``{}``.
+        """Load the picked block corners.
 
-        Picks are in the oriented frame of the passes they were made on, so
-        they are only meaningful with those same passes loaded.
+        Returns:
+            Coordinates in mm by corner name. Empty if none were saved.
         """
         data = self._read_json(_CORNERS_FILE) or {}
         return {k: tuple(float(v) for v in c) for k, c in data.items()}
@@ -215,7 +223,18 @@ class AlignmentStore:
         translation: Sequence[float],
         transects: Optional[Dict[str, Dict[str, float]]] = None,
     ) -> Path:
-        """Record the solved mounting and translation for the run."""
+        """Save the solved alignment.
+
+        Args:
+            block_center_gantry: Block centre in gantry coordinates, in mm. Only X and
+                Y are kept.
+            mounting: Axis map, in the form that `SensorMounting.to_dict()` returns.
+            translation: Gocator offset in mm, for `frames.instruments.gocator`.
+            transects: Details of the rangefinder transects.
+
+        Returns:
+            The file written.
+        """
         return self._write_json(_SOLUTION_FILE, {
             "B_W": [float(v) for v in block_center_gantry][:2],
             "mounting": dict(mounting),
@@ -224,20 +243,25 @@ class AlignmentStore:
         })
 
     def load_solution(self) -> Optional[Dict[str, Any]]:
-        """The saved solution dict, or None."""
+        """Load the solved alignment.
+
+        Returns:
+            Dict with `B_W` (block centre, mm), `mounting`, `translation` (mm) and
+            `wtt12l` (transect details), or None if it was not saved.
+        """
         return self._read_json(_SOLUTION_FILE)
 
     # -- provenance ---------------------------------------------------------------
 
     def note_loaded_from(self, source: "AlignmentStore", what: Sequence[str]) -> Path:
-        """Record in this run's folder which earlier run its inputs came from.
+        """Record that this run reuses results from another one.
 
         Args:
-            source: The store that was loaded from.
-            what: Which results were reused (e.g. ``["block", "passes"]``).
+            source: Run the results came from.
+            what: Names of the items reused.
 
         Returns:
-            The written file's path.
+            The file written.
         """
         return self._write_json(_SOURCE_FILE, {
             "source": str(source.directory),
@@ -251,15 +275,20 @@ class AlignmentStore:
         having: str = "block",
         pattern: str = "seam_test_*",
     ) -> Optional["AlignmentStore"]:
-        """The most recent run folder under `root` that has a given result.
+        """Find the newest run that holds a given result.
+
+        Runs are ordered by folder name.
 
         Args:
-            root: Folder holding run folders; defaults to :data:`CALIBRATION_RESULTS_DIR`.
-            having: ``"block"``, ``"passes"`` or ``"solution"``.
-            pattern: Glob for run folder names.
+            root: Folder that holds all runs.
+            having: `"block"`, `"passes"` (all three) or `"solution"`.
+            pattern: Glob pattern for run folders.
 
         Returns:
-            A store for it, or None if nothing matches.
+            The run, or None if there is no match.
+
+        Raises:
+            ValueError: If `having` is not one of those.
         """
         checks = {
             "block": lambda s: s.load_block() is not None,

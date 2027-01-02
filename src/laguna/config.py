@@ -1,8 +1,4 @@
-"""Configuration management for the Laguna system.
-
-This module handles loading and managing configuration for all subsystems.
-Configuration can be loaded from YAML files or passed as dictionaries.
-"""
+"""Loading the YAML configuration over the built-in defaults."""
 
 import yaml
 from pathlib import Path
@@ -10,18 +6,26 @@ from typing import Any, Dict, Optional, cast
 
 
 class Config:
-    """Central configuration manager for all subsystems.
-    
+    """Settings for the whole rig, as nested dicts with one section per subsystem.
+
     Attributes:
-        config_dict: Dictionary containing all configuration parameters
+        config_dict: All settings, with the file's values merged over the defaults.
+        config_file: Full path of the loaded file, or None.
+        explicit_sections: Names of the sections that are written in the file. The
+            defaults fill in sections that are not, and `FlumeLab.add_all()` uses
+            this set to tell them apart.
     """
     
     def __init__(self, config_file: Optional[str] = None, defaults: Optional[Dict[str, Any]] = None):
-        """Initialize configuration.
+        """Start from the defaults and load a file over them.
 
         Args:
-            config_file: Path to YAML configuration file.
-            defaults: Default configuration dictionary.
+            config_file: YAML file to load. None uses only the defaults.
+            defaults: Settings to start from instead of the built-in ones. Loading a
+                file changes this dict.
+
+        Raises:
+            FileNotFoundError: If `config_file` does not exist.
         """
         self.config_dict = defaults or self._get_defaults()
 
@@ -44,10 +48,9 @@ class Config:
     
     @staticmethod
     def _get_defaults() -> Dict[str, Any]:
-        """Get default configuration values.
+        """Return a new dict with the built-in settings.
 
-        Returns:
-            Dictionary with default subsystem configuration.
+        The gantry defaults to `safe_mode: True`, which prevents all motion.
         """
         return {
             "robot": {
@@ -115,7 +118,7 @@ class Config:
                 # transport that supports topographic scanning. socket_bridge
                 # was the previous default; it depended on serial_bridge.py, a
                 # hand-started Pi-side script that has been retired — see
-                # docs/MACRON_GANTRY.md.
+                # archive/docs-pre-rework:docs/MACRON_GANTRY.md.
                 "transport": "pi_agent",  # pi_agent | ethernet | rs232 | socket_bridge (retired)
                 "host": "red.dyn.ucr.edu",
                 "bridge_port": 9700,  # only used by the retired socket_bridge transport
@@ -133,7 +136,7 @@ class Config:
                     # and latches on. home_trip_on_high: whether that switch
                     # reads HIGH when triggered; confirmed LOW-on-trigger
                     # (normally-closed wiring) on this hardware 2026-08-25,
-                    # so the default is False. See docs/MACRON_GANTRY.md.
+                    # so the default is False. See archive/docs-pre-rework:docs/MACRON_GANTRY.md.
                     #
                     # soft_negative_limit_mm / soft_positive_limit_mm:
                     # optional NLT/PLT overrides, written to the controller
@@ -160,7 +163,7 @@ class Config:
                     # mm_per_unit override: confirmed 13.5 mm/unit on hardware
                     # 2026-08-10 (measured 90mm actual travel for a
                     # 100mm-commanded move), not the shared 15.0 default —
-                    # see docs/archive/GANTRY_UNIT_CALIBRATION.md and
+                    # see archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md and
                     # MMCCommands.__init__'s axis_mm_per_unit docstring. X/Y
                     # were not re-measured this session and still use the
                     # shared default.
@@ -182,7 +185,7 @@ class Config:
                 # in "axes" above (see Z's "mm_per_unit" key: confirmed off
                 # from this shared value on 2026-08-10). Originally measured
                 # 15.0 for X/Y/Z uniformly on 2026-07-28, see
-                # docs/archive/GANTRY_UNIT_CALIBRATION.md — that "uniform
+                # archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md — that "uniform
                 # across axes" finding didn't hold up on Z under a second
                 # measurement. Once the Snap2Motion/DSM project's axis scale
                 # is fixed at the source, change this to 1.0, remove the
@@ -217,13 +220,16 @@ class Config:
         }
     
     def load_from_file(self, config_file: str) -> None:
-        """Load configuration from a YAML file.
+        """Merge a YAML file over the current settings.
+
+        Nested sections are merged key by key. Lists are replaced whole, so a file that
+        sets `gantry.axes` must list every axis.
 
         Args:
-            config_file: Path to the YAML configuration file.
+            config_file: YAML file to load.
 
         Raises:
-            FileNotFoundError: If configuration file does not exist.
+            FileNotFoundError: If the file does not exist.
         """
         path = Path(config_file)
         if not path.exists():
@@ -240,11 +246,11 @@ class Config:
     
     @staticmethod
     def _merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> None:
-        """Merge override configuration into base configuration.
+        """Merge one nested dict into another, in place.
 
         Args:
-            base: Base configuration dictionary (modified in place).
-            override: Override configuration dictionary.
+            base: Dict to change.
+            override: Values that win over those in `base`.
         """
         for key, value in override.items():
             if key in base and isinstance(base[key], dict) and isinstance(value, dict):
@@ -253,30 +259,32 @@ class Config:
                 base[key] = value
     
     def get(self, subsystem: str) -> Dict[str, Any]:
-        """Get configuration for a specific subsystem.
+        """Return one subsystem's section.
+
+        This is the live dict, not a copy.
 
         Args:
-            subsystem: Name of the subsystem (e.g., 'robot', 'camera').
+            subsystem: Section name, such as `"gantry"`.
 
         Returns:
-            Configuration dictionary for the subsystem.
+            The section.
 
         Raises:
-            KeyError: If subsystem configuration not found.
+            KeyError: If there is no such section.
         """
         if subsystem not in self.config_dict:
             raise KeyError(f"Configuration for subsystem '{subsystem}' not found")
         return cast(Dict[str, Any], self.config_dict[subsystem])
     
     def get_value(self, path: str, default: Any = None) -> Any:
-        """Get a specific configuration value using dot notation.
+        """Look up one setting by its dotted path.
 
         Args:
-            path: Dot-separated path (e.g., 'robot.port').
-            default: Default value if path not found.
+            path: Path such as `"timing.event_log"`.
+            default: What to return if the path does not exist.
 
         Returns:
-            Configuration value or default if not found.
+            The setting, which can be None if the file sets it to null, or `default`.
         """
         keys = path.split(".")
         value = self.config_dict

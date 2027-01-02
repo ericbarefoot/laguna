@@ -1,57 +1,12 @@
-"""Persistent SSH-bridged transport to the Snap2Motion controller.
+"""Link to the gantry controller through a Raspberry Pi, over SSH.
 
-Deploys gantry_agent.py (see the sibling file, kept standalone/pyserial-only
-so it can be SFTP'd to a Pi without installing the laguna package there) and
-launches it once as a long-running process over a single SSH exec_command
-channel, then exchanges newline-delimited JSON lines with it for the
-lifetime of the connection. This avoids a fresh SSH connect+exec per
-command — too slow for frequent position polling or streamed motion — the
-one-shot-per-call pattern used by laguna.camera.network.CameraArray is fine
-for occasional captures but not for this.
+`PiGantryConnection` copies `gantry_agent.py` to the Pi, starts it, and exchanges lines
+of JSON with it. The agent alone uses the serial port, and it also runs rangefinder
+passes. Its own documentation describes the messages.
 
-gantry_agent.py is the sole owner of the BLC serial port and can run a full
-topographic scan on a background thread while remaining responsive to a
-stop command — see its module docstring. Because a scan's completion
-message arrives asynchronously (long after the request that started it),
-this class runs a background reader thread that dispatches every incoming
-line either to the pending request it answers, or to a dedicated scan
-result queue. See "Async scan protocol" below.
-
-Wire protocol, one JSON object per line:
-  PC -> agent:   {"id": N, "cmd": "A1 ACP", "timeout": 5.0}
-                 {"op": "ping"}
-                 {"op": "close"}
-                 {"id": N, "op": "scan_start", "axis": "A1", "end_mm": 500.0,
-                  "feed_rate_mm_s": 5.0, "al1342_host": "192.168.1.251",
-                  "pdin_port": 2, "output": "/tmp/profile_....csv"}
-                 {"op": "scan_stop"}
-  agent -> PC:   {"ready": true}                      (once, at startup)
-                 {"id": N, "raw": "0 12.000 >"}
-                 {"id": N, "error": "...", "code": 600}
-                 {"id": N, "scan_started": true, "start_pos_mm": ..., ...}  (ack)
-                 {"id": N, "error": "..."}                                  (scan rejected)
-                 {"scan_stop_ack": true}
-
-Async scan protocol: a scan's *completion* arrives independently of any
-request/response pairing —
-  {"scan_done": true, "id": N, "csv_path": ..., "actual_start_mm": ..., ...}
-  {"scan_error": "...", "id": N}
-These are routed by the reader thread to a dedicated queue, retrieved via
-wait_for_scan_result(), not via the per-request dispatch used for everything
-else.
-
-Safe-mode gate: every command is checked against SAFE_COMMANDS by
-check_safe_mode() BEFORE anything is written to the channel. This is
-independent of any other safety layer in this codebase (fences, dry_run,
-confirm_cb) and cannot be bypassed by a bug elsewhere — while safe_mode is
-True, only read-only query commands and stop-class commands (BST/ABT/STP,
-and switching a brake output off — see is_stop_command) can ever reach the
-wire from this class. gantry_agent.py keeps an identical, independently-enforced copy of
-this table on the Pi side as defense in depth. scan_start is gated the same
-way agent-side (checked against "BMT", not on the allowlist) — this class
-does not duplicate that check client-side since scan_start isn't a bare
-ASCII command string, but the agent will reject it and the rejection
-surfaces as a SnapMotionError from start_scan().
+This module also holds the `safe_mode` rules. In `safe_mode`, only the reads listed in
+`SAFE_COMMANDS` and commands that stop motion are sent. The agent applies the same rules
+on its own. The two lists must be kept identical by hand.
 """
 
 from __future__ import annotations
@@ -108,7 +63,14 @@ STOP_MNEMONICS = frozenset({"BST", "ABT", "STP"})
 
 
 def is_stop_command(cmd: str) -> bool:
-    """True if `cmd` can only stop motion or engage a brake — see STOP_MNEMONICS."""
+    """Return True if a command can only stop motion or apply a brake.
+
+    Such commands are always sent, even in `safe_mode` and during a pass. Switching a
+    motor off is not one of them, because Z could then drop.
+
+    Args:
+        cmd: The command.
+    """
     try:
         mnemonic, arg_count = parse_command(cmd)
     except ValueError:
@@ -134,7 +96,14 @@ _ENA_RE = re.compile(r"(?:^|\s)ENA(?:\s|$)", re.IGNORECASE)
 
 
 def check_ena_banned(cmd: str) -> None:
-    """Raise if cmd addresses ENA on any axis. Called before every send."""
+    """Refuse the `ENA` command, which crashes the controller. Applies in every mode.
+
+    Args:
+        cmd: The command.
+
+    Raises:
+        SnapMotionError: If the command contains `ENA`.
+    """
     if _ENA_RE.search(cmd):
         raise SnapMotionError(
             0,
@@ -147,19 +116,16 @@ def check_ena_banned(cmd: str) -> None:
 
 
 def parse_command(cmd: str) -> Tuple[str, int]:
-    """Split a formatted ASCII command into (mnemonic, arg_count).
-
-    Handles the optional leading axis/group prefix (A<n>/C<n>) — e.g.
-    "A1 SPD 5000" -> ("SPD", 1); "INB 3" -> ("INB", 1); "WHT" -> ("WHT", 0).
+    """Split a command into its name and number of arguments.
 
     Args:
-        cmd: Formatted ASCII command string.
+        cmd: The command, such as `"A1 SPD 20"`.
 
     Returns:
-        Tuple of (mnemonic, argument_count).
+        The name in upper case, and the number of arguments.
 
     Raises:
-        ValueError: If command is empty or has no mnemonic.
+        ValueError: If the command is empty or consists only of an axis.
     """
     tokens = cmd.split()
     if not tokens:
@@ -171,10 +137,14 @@ def parse_command(cmd: str) -> Tuple[str, int]:
 
 
 def check_safe_mode(cmd: str) -> None:
-    """Raise SnapMotionError if cmd is not on the query-only allowlist.
+    """Refuse a command that is not allowed in `safe_mode`.
 
-    Must be called before any byte is written to the wire while safe_mode
-    is active. Stop-class commands (see is_stop_command) always pass.
+    Args:
+        cmd: The command.
+
+    Raises:
+        SnapMotionError: If it is neither a listed read nor a stop.
+        ValueError: If the command is empty or consists only of an axis.
     """
     if is_stop_command(cmd):
         return
@@ -189,53 +159,47 @@ def check_safe_mode(cmd: str) -> None:
 
 
 class SafeModeConnection(SnapConnection):
-    """Wraps any SnapConnection with the same client-side query-only allowlist gate.
+    """Adds `safe_mode` to a link that has none, such as `RS232Connection`.
 
-    PiGantryConnection has this gate built in; RS232Connection and
-    EthernetConnection do not (they're deliberately dumb passthroughs — the
-    gate belongs to the driver, not the transport). This wrapper lets any
-    transport (e.g. RS232Connection pointed at the raw socket_bridge) get
-    the same "impossible to send anything but a read-only query while
-    safe_mode is True" guarantee, checked here before any byte reaches the
-    inner connection. Intended for M4-style read-only hardware verification
-    against transports that aren't PiGantryConnection.
+    Attributes:
+        safe_mode: Whether only reads and stops are let through.
     """
 
     def __init__(self, inner: SnapConnection, safe_mode: bool = True):
-        """Wrap a connection with safe-mode gating.
+        """Wrap a link.
 
         Args:
-            inner: Inner SnapConnection to wrap.
-            safe_mode: Whether safe-mode restrictions are active (default True).
+            inner: The link.
+            safe_mode: Whether to let only reads and stops through.
         """
         self._inner = inner
         self.safe_mode = safe_mode
 
     def connect(self) -> None:
-        """Open inner connection."""
+        """Open the wrapped link."""
         self._inner.connect()
 
     def disconnect(self) -> None:
-        """Close inner connection."""
+        """Close the wrapped link."""
         self._inner.disconnect()
 
     @property
     def is_connected(self) -> bool:
-        """True if inner connection is open."""
+        """True while the wrapped link is open."""
         return self._inner.is_connected
 
     def send(self, command: str, timeout: Optional[float] = None) -> str:
-        """Send command with safe-mode and ENA checks.
+        """Send a command if it is allowed.
 
         Args:
-            command: ASCII command string.
-            timeout: Passed through to the inner connection.
+            command: The command, without a line ending.
+            timeout: Seconds to wait. None uses the link's default.
 
         Returns:
-            Response value token.
+            The value in the answer.
 
         Raises:
-            SnapMotionError: If command violates safe-mode or ENA restrictions.
+            SnapMotionError: If the command is refused, or the link fails.
         """
         check_ena_banned(command)     # unconditional — see check_ena_banned
         if self.safe_mode:
@@ -244,9 +208,15 @@ class SafeModeConnection(SnapConnection):
 
 
 class PiGantryConnection(SnapConnection):
-    """SSH-bridged persistent transport, talking to gantry_agent.py on a remote Pi.
+    """Link to the controller through the agent on the Raspberry Pi.
 
-    Requires paramiko: pip install paramiko
+    If the SSH connection drops, the next command reconnects. Stops never wait for that:
+    they fail at once, and the gantry may then keep moving.
+
+    Attributes:
+        safe_mode: Whether only reads and stops are sent. Changing it here does not
+            change the agent, which learns it on connecting. Use
+            `GantryController.set_safe_mode()`.
     """
 
     def __init__(
@@ -264,24 +234,25 @@ class PiGantryConnection(SnapConnection):
         max_reconnect_attempts: int = 3,
         legacy_modem_lines: bool = False,
     ):
-        """Initialize SSH bridge to remote gantry_agent.py.
+        """Prepare without connecting.
 
         Args:
-            host: Hostname or IP of the Pi running gantry_agent.
-            ssh_user: SSH username.
-            ssh_key: Path to SSH private key (optional).
-            ssh_passphrase: Passphrase for encrypted key (optional).
-            remote_serial_device: Device path on Pi (e.g. /dev/ttyUSB0).
-            remote_baud: Baud rate for serial device.
-            ssh_port: SSH port (default 22).
-            timeout: Command timeout in seconds.
-            safe_mode: Whether motion-blocking restrictions are active.
-            reconnect_on_failure: Whether to auto-reconnect on failure.
-            max_reconnect_attempts: Maximum reconnection attempts.
-            legacy_modem_lines: Whether to use legacy modem line settings.
+            host: Host name of the Pi.
+            ssh_user: User name on the Pi.
+            ssh_key: Path of the SSH key. None uses the SSH agent or default keys.
+            ssh_passphrase: Passphrase of the key.
+            remote_serial_device: Serial port on the Pi that the controller is on.
+            remote_baud: Speed of that port.
+            ssh_port: SSH port of the Pi.
+            timeout: Default seconds to wait for an answer.
+            safe_mode: Whether to send only reads and stops.
+            reconnect_on_failure: Whether to reconnect if the link has dropped.
+            max_reconnect_attempts: How many times to try.
+            legacy_modem_lines: Raise the serial port's DTR and RTS lines when opening it.
+                Only for investigating controller faults.
 
         Raises:
-            ValueError: If required parameters are missing or invalid.
+            ValueError: If the host, user or serial device is empty.
         """
         if not host:
             raise ValueError("host must be a non-empty string")
@@ -335,23 +306,15 @@ class PiGantryConnection(SnapConnection):
     # ------------------------------------------------------------------
 
     def connect(self) -> None:
-        """Establish SSH connection and launch gantry_agent.py.
+        """Start the agent on the Pi and wait until it is ready.
 
-        Deploys gantry_agent.py to the Pi, launches it as a persistent
-        process, waits for ready signal, and starts the reader thread.
-
-        A no-op if the connection is already live: a second session would
-        overwrite the live channel/agent handles, and the new agent could
-        not open the serial port the first one holds exclusively — so the
-        attempt would fail *and* strand the working session unreachable.
-        If a previous session's handles are present but dead, they are torn
-        down first. A failed attempt closes its own half-open session
-        rather than leaving the handles pointing at it.
+        Does nothing if already connected. Logs a warning if something else on the Pi is
+        using the serial port, since two programs at once can upset the controller.
 
         Raises:
             ImportError: If paramiko is not installed.
-            SnapMotionError: If connection fails or agent launch times out.
-            OSError: If SSH connection fails.
+            SnapMotionError: If the agent does not start.
+            Exception: Whatever paramiko raises if SSH fails.
         """
         if self.is_connected:
             logger.info("connect() called while already connected to %s — no-op", self.host)
@@ -443,19 +406,10 @@ class PiGantryConnection(SnapConnection):
         logger.info("Connected to gantry agent on %s via SSH", self.host)
 
     def _warn_about_stale_port_holders(self, client) -> None:
-        """Log a warning if anything already holds the remote serial port.
+        """Log a warning if something on the Pi is using the serial port. Never raises.
 
-        A session killed abruptly (Ctrl-C in a REPL, dropped SSH, an exception
-        before disconnect()) never delivers the "close" op, so its agent
-        lingers holding the port. The new agent now refuses to open it in that
-        case (exclusive=True in gantry_agent.SerialBridge), which is a clean
-        failure — but naming the holder turns a confusing "failed to open
-        serial port" into an obvious one.
-
-        Checks the device itself via fuser rather than only pattern-matching
-        process names, so it also catches holders that aren't agents at all
-        (e.g. a tio terminal left open). Purely diagnostic — never blocks
-        connecting, and never raises.
+        Args:
+            client: The open SSH connection.
         """
         try:
             _, out, _ = client.exec_command(
@@ -474,6 +428,11 @@ class PiGantryConnection(SnapConnection):
             logger.debug("Could not check for stale serial-port holders: %s", exc)
 
     def _await_ready(self) -> None:
+        """Wait for the agent to report that it is ready.
+
+        Raises:
+            SnapMotionError: If it does not within `READY_TIMEOUT` seconds.
+        """
         deadline = time.monotonic() + READY_TIMEOUT
         while True:
             line = self._read_line(deadline)
@@ -489,7 +448,10 @@ class PiGantryConnection(SnapConnection):
             logger.debug("[agent] %s", msg)
 
     def disconnect(self) -> None:
-        """Close the connection to the gantry agent gracefully."""
+        """Stop the agent and close the SSH connection. This does not stop motion.
+
+        Anyone waiting for an answer gets an error.
+        """
         self._connect_requested = False
         self._reader_stop.set()
         channel = self._channel
@@ -531,7 +493,7 @@ class PiGantryConnection(SnapConnection):
 
     @property
     def is_connected(self) -> bool:
-        """True if the connection to the agent is currently open and active."""
+        """True while the agent is running and the connection is open."""
         return (
             self._channel is not None
             and not self._channel.closed
@@ -540,7 +502,7 @@ class PiGantryConnection(SnapConnection):
 
     @property
     def is_scan_running(self) -> bool:
-        """True if a topographic scan is currently running on the agent."""
+        """True while the agent is recording a rangefinder pass."""
         return self._scan_running
 
     # ------------------------------------------------------------------
@@ -548,6 +510,10 @@ class PiGantryConnection(SnapConnection):
     # ------------------------------------------------------------------
 
     def _reader_loop(self) -> None:
+        """Pass the agent's messages to whoever is waiting for them.
+
+        Runs in a thread of its own until the connection closes.
+        """
         while not self._reader_stop.is_set():
             line = self._read_line(None)
             if line is None:
@@ -577,6 +543,11 @@ class PiGantryConnection(SnapConnection):
             logger.debug("[agent] discarding unmatched message: %s", msg)
 
     def _write_line(self, payload: str) -> None:
+        """Send one line to the agent.
+
+        Args:
+            payload: The line, without its ending.
+        """
         with self._write_lock:
             self._channel.send((payload + "\n").encode("ascii"))
 
@@ -585,18 +556,22 @@ class PiGantryConnection(SnapConnection):
     # ------------------------------------------------------------------
 
     def send(self, command: str, timeout: Optional[float] = None) -> str:
-        """Send a command to the agent and return the response.
+        """Send a command and wait for the answer.
+
+        A stop is sent at once, even while another command is waiting. Reconnects first if the
+        link has dropped, except for a stop.
 
         Args:
-            command: ASCII command string to send.
-            timeout: Reply timeout for this command (the agent applies the
-                same limit to its own serial read); defaults to self.timeout.
+            command: The command, without a line ending.
+            timeout: Seconds to wait. None uses the link's default. A stop never waits
+                longer than `STOP_TIMEOUT`.
 
         Returns:
-            Response value token as a string.
+            The value in the answer, or `"0"` if the controller only confirmed.
 
         Raises:
-            SnapMotionError: If response is an error, timeout occurs, or safe_mode blocks the command.
+            SnapMotionError: If the command is refused, a pass is being recorded, the link
+                fails, or the controller reports an error or does not answer.
         """
         check_ena_banned(command)     # unconditional — see check_ena_banned
         if is_stop_command(command):
@@ -616,15 +591,16 @@ class PiGantryConnection(SnapConnection):
         return _parse_response(msg["raw"])
 
     def _send_stop(self, command: str) -> str:
-        """Send a stop-class command without waiting on anything that could delay it.
+        """Send a stop without waiting for other commands or reconnecting.
 
-        Skips ``self._lock``: an ordinary request (a MIF poll from a move's
-        background thread, say) holds it for its whole round trip, up to
-        ``timeout`` on a sluggish agent, and a halt must not queue behind
-        that. Responses are matched by request id, so an overlapping
-        exchange is safe protocol-wise, and the agent serialises the wire
-        itself. Never reconnects either: a dropped link is reported at once
-        rather than spending seconds relaunching the agent mid-halt.
+        Args:
+            command: The command.
+
+        Returns:
+            The value in the answer.
+
+        Raises:
+            SnapMotionError: If not connected, or the stop is not confirmed.
         """
         if not self.is_connected:
             raise SnapMotionError(0, f"Cannot send {command!r}: not connected to the gantry agent")
@@ -634,7 +610,18 @@ class PiGantryConnection(SnapConnection):
         return _parse_response(msg["raw"])
 
     def _exchange(self, command: str, timeout: float) -> dict:
-        """Write one request and wait for the reply matched to its id."""
+        """Send a command to the agent and wait for its message.
+
+        Args:
+            command: The command.
+            timeout: Seconds to wait.
+
+        Returns:
+            The agent's message, with either `raw` or `error`.
+
+        Raises:
+            SnapMotionError: If it cannot be sent, or no message arrives in time.
+        """
         q: "queue.Queue[dict]" = queue.Queue()
         with self._pending_lock:
             request_id = self._next_id
@@ -666,29 +653,27 @@ class PiGantryConnection(SnapConnection):
         al1342_host: str, pdin_port: int, output: str,
         sensor: str = "od2000",
     ) -> dict:
-        """Start a topographic scan on the agent.
+        """Start a rangefinder pass on the Pi, and return once it has begun.
 
-        Returns the ack dict ({"scan_started": True, "start_pos_mm": ...,
-        "accel_mm_s2": ..., "decel_mm_s2": ...}). Raises SnapMotionError if
-        the agent rejects it (blocked by its own safe_mode, a scan is already
-        running, or `sensor` isn't one gantry_agent.py recognizes) or on
-        timeout waiting for the ack. The scan itself then runs on the agent's
-        background thread — use wait_for_scan_result() to block for
-        completion, and stop_scan() to cancel it early.
+        Warning:
+            This moves the gantry. Nothing here checks fences, halts or whether the gantry
+            is in use. Use `TopographicProfiler.scan()`.
 
         Args:
-            axis: Scanning axis name ("X", "Y", or "Z").
-            end_mm: End position for scan in mm.
-            feed_rate_mm_s: Scanning feed rate in mm/s.
-            al1342_host: AL1342 scanner IP address.
-            pdin_port: IO-Link port number for rangefinder.
-            output: Output CSV file path.
-            sensor: "od2000" (default) or "wtt12l_powerprox" — see
-                gantry_agent.py's SENSOR_DECODERS and
-                docs/WTT12L_POWERPROX_SETUP.md. Selects both the pdin
-                decode and whether the agent attempts laser on/off
-                (skipped for wtt12l_powerprox — see that doc's "no
-                programmatic laser control on this path").
+            axis: The axis as the controller names it, such as `"A1"`.
+            end_mm: End position, in mm.
+            feed_rate_mm_s: Speed, in mm/s.
+            al1342_host: IP address of the IO-Link master.
+            pdin_port: Port of the IO-Link master that the sensor is on.
+            output: CSV file to write on the Pi.
+            sensor: `"od2000"` or `"wtt12l_powerprox"`.
+
+        Returns:
+            A dict with `start_pos_mm`, `accel_mm_s2` and `decel_mm_s2`.
+
+        Raises:
+            SnapMotionError: If a pass is already running, or the agent refuses, as it does
+                in `safe_mode`, or does not answer.
         """
         if self._scan_running:
             raise SnapMotionError(0, "Scan already in progress")
@@ -727,21 +712,21 @@ class PiGantryConnection(SnapConnection):
         return msg
 
     def stop_scan(self) -> None:
-        """Request the agent cancel the currently running scan.
-
-        Sends BST on the scanning axis. Fire-and-forget — call
-        wait_for_scan_result() to observe the scan's actual completion
-        afterward; a stopped scan still finishes normally through the same
-        scan_done path (see gantry_agent.py), just with fewer samples than
-        a full pass.
-        """
+        """Ask the agent to end the pass, without waiting. What was recorded is kept."""
         self._write_line(json.dumps({"op": "scan_stop"}))
 
     def wait_for_scan_result(self, timeout: float) -> dict:
-        """Block for the async scan completion message.
+        """Wait for the running pass to end.
 
-        Raises SnapMotionError on timeout. Returns the raw dict either way —
-        check for "error" in the result to distinguish success from failure.
+        Args:
+            timeout: Seconds to wait.
+
+        Returns:
+            The agent's message. It has `scan_done` if the pass ended normally, or
+            `scan_error` if it failed.
+
+        Raises:
+            SnapMotionError: If the pass does not end in time. It may still be running.
         """
         try:
             result = self._scan_result_queue.get(timeout=timeout)
@@ -755,19 +740,12 @@ class PiGantryConnection(SnapConnection):
     # ------------------------------------------------------------------
 
     def _ensure_link(self) -> None:
-        """Raise unless the link is open, or was open and may be re-opened.
+        """Reconnect if the link has dropped. The caller holds the request lock.
 
-        Auto-reconnect exists to ride out a dropped link, not to open one
-        nobody asked for. Launching the agent is also what fixes its
-        --allow-motion gate (see connect()), so a lazy first connect used to
-        bake in whatever ``safe_mode`` happened to be set at that instant,
-        while the controller above never learned it was connected — no brake
-        release, no soft limits, no position sync — and a later
-        set_safe_mode(False) skipped the relaunch, leaving the agent blocking
-        motion that the client-side gate had allowed. Callers must connect()
-        explicitly; only a link that connect() opened is ever re-opened here.
+        Only a link that was opened with `connect()` is opened again.
 
-        Must be called with ``self._lock`` held.
+        Raises:
+            SnapMotionError: If `connect()` was never called, or reconnecting fails.
         """
         if self.is_connected:
             return
@@ -780,6 +758,11 @@ class PiGantryConnection(SnapConnection):
         self._reconnect()
 
     def _reconnect(self) -> None:
+        """Connect again, waiting longer after each failed attempt.
+
+        Raises:
+            SnapMotionError: If every attempt fails.
+        """
         for attempt in range(1, self.max_reconnect_attempts + 1):
             try:
                 self.disconnect()
@@ -795,12 +778,13 @@ class PiGantryConnection(SnapConnection):
         )
 
     def _read_line(self, deadline: Optional[float]) -> Optional[str]:
-        """Read one newline-delimited line from the channel's stdout.
+        """Read one line from the agent. Its error output goes to the log.
 
-        deadline=None means block indefinitely (used by the reader thread's
-        main loop, which is the only caller now that reads are centralized
-        there — send()/start_scan() get their responses via a queue
-        instead). Also drains stderr to the logger while waiting.
+        Args:
+            deadline: Time to give up, on the `time.monotonic()` clock. None waits forever.
+
+        Returns:
+            The line, or None if the time is up or the agent has exited.
         """
         while b"\n" not in self._stdout_buf:
             if deadline is not None and time.monotonic() > deadline:

@@ -1,4 +1,8 @@
-"""Weir (tailgate) elevation control subsystem."""
+"""Weir control: the abstract interface and the SAFL MQTT implementation.
+
+The weir is the flume's tailgate. Raising or lowering it sets the
+downstream water level. All elevations are in mm and velocities in mm/s.
+"""
 
 from __future__ import annotations
 
@@ -17,95 +21,122 @@ logger = logging.getLogger(__name__)
 
 
 class WeirController(ABC):
-    """Abstract interface for tailgate weir elevation control.
+    """Interface for a motorised weir.
 
-    Concrete implementations drive whatever motor/actuator raises or lowers
-    the flume's tailgate weir, exposing elevation and velocity in physical
-    units (mm, mm/s) regardless of the underlying hardware protocol.
+    Subclasses drive one kind of hardware. Positions are elevations in mm and
+    velocities are in mm/s, whatever the hardware uses internally.
+
+    Attributes:
+        subsystem_name: `"weir"`, the attribute name on `FlumeLab`.
     """
 
     subsystem_name = "weir"
 
     @abstractmethod
     def connect(self) -> bool:
-        """Open the hardware connection.
+        """Open the connection to the weir.
 
         Returns:
-            True if the connection was established, False otherwise.
+            True if the weir is ready to take commands.
         """
         ...
 
     @abstractmethod
     def disconnect(self) -> None:
-        """Close the hardware connection and release any held resources."""
+        """Close the connection and release what it held."""
         ...
 
     @abstractmethod
     def set_elevation(self, mm: float) -> None:
-        """Redefine the controller's notion of the current elevation as `mm`.
+        """Declare the weir's current elevation without moving it.
 
-        This recalibrates the position reference without commanding any
-        motion — it does not move the weir. Use it to re-reference the
-        controller after the weir has been repositioned by other means
-        (e.g. manually, or as the final step of a homing routine). To
-        actually move the weir, use go_to_elevation().
+        Use `go_to_elevation()` to move.
+
+        Args:
+            mm: Elevation the weir is at now, in mm.
         """
         ...
 
     @abstractmethod
     def go_to_elevation(self, mm: float) -> bool:
-        """Command the weir to move to an absolute target elevation in mm.
+        """Command a move to an elevation.
+
+        Warning:
+            This moves the weir.
+
+        Args:
+            mm: Target elevation in mm.
 
         Returns:
-            True if the move command was accepted by the hardware.
+            True if the hardware accepted the move. Accepted does not mean finished;
+            use `wait_for_move()`.
         """
         ...
 
     @abstractmethod
     def get_elevation(self) -> float:
-        """Return current weir elevation in mm."""
+        """Read the current elevation.
+
+        Returns:
+            Elevation in mm.
+        """
         ...
 
     @abstractmethod
     def set_velocity(self, mm_per_sec: float) -> None:
-        """Set motor move speed in mm/s (applies to the next go_to_elevation call)."""
+        """Set the speed used for later moves.
+
+        Args:
+            mm_per_sec: Speed in mm/s.
+        """
         ...
 
     @abstractmethod
     def get_velocity(self) -> float:
-        """Return current velocity setpoint in mm/s."""
+        """Read the speed used for moves.
+
+        Returns:
+            Speed in mm/s.
+        """
         ...
 
     @abstractmethod
     def enable(self) -> None:
-        """Enable motor drive."""
+        """Energise the motor drive."""
         ...
 
     @abstractmethod
     def disable(self) -> None:
-        """Disable motor drive (allows manual repositioning)."""
+        """De-energise the motor drive, so the weir can be moved by hand."""
         ...
 
     @abstractmethod
     def wait_for_move(self, timeout: float = 30.0) -> None:
-        """Block until the current move completes or timeout elapses."""
+        """Block until the commanded move finishes.
+
+        Args:
+            timeout: Longest wait in seconds.
+        """
         ...
 
     @abstractmethod
     def clear_faults(self) -> bool:
-        """Clear any latched motor fault state.
+        """Clear latched motor faults.
 
         Returns:
-            True if faults were cleared successfully.
+            True if the faults were cleared.
         """
         ...
 
     @abstractmethod
     def home(self) -> bool:
-        """Run the homing routine to establish a reference position.
+        """Run the homing routine.
+
+        Warning:
+            This moves the weir to its limit switch.
 
         Returns:
-            True if homing completed successfully, False on timeout or fault.
+            True if homing succeeded.
         """
         ...
 
@@ -118,75 +149,80 @@ class WeirController(ABC):
 
     @abstractmethod
     def pause(self) -> Optional[str]:
-        """Halt any in-progress elevation move."""
+        """Halt any move in progress.
+
+        Returns:
+            A note for the operator if something needs attention, otherwise None.
+        """
         ...
 
     @abstractmethod
     def resume(self) -> Optional[str]:
-        """Resume motion (no-op: elevation is mechanically held).
+        """End a pause without restarting any move.
 
         Returns:
-            None.
+            A note for the operator if something needs attention, otherwise None.
         """
         ...
 
     @abstractmethod
     def stop(self) -> Optional[str]:
-        """Halt the move. Same action as pause: the weir has one stop."""
+        """Halt any move in progress.
+
+        Returns:
+            A note for the operator if something needs attention, otherwise None.
+        """
         ...
 
     @abstractmethod
     def estop(self) -> Optional[str]:
-        """Halt the move. Same action as pause: the weir has one stop."""
+        """Halt any move in progress.
+
+        Returns:
+            A note for the operator if something needs attention, otherwise None.
+        """
         ...
 
     @abstractmethod
     def get_status(self) -> Dict[str, Any]:
-        """Return a snapshot of controller/motor status.
+        """Report connection state and the latest readings.
 
         Returns:
-            Dictionary of status fields. Contents are backend-specific, but
-            always include at least `is_connected` and `elevation_mm`.
+            Status dict. The keys depend on the implementation.
         """
         ...
 
 
 class SaflWeirController(WeirController, SubsystemLogging):
-    """Weir controller backed by a Teknic ClearCore stepper motor, via MQTT.
+    """Weir driven by a Teknic ClearCore, reached through the confluence node.
 
-    The ClearCore is wired to the confluence node on red.lab, which owns
-    the USB serial connection and exposes it over MQTT — this class no
-    longer talks to serial itself. Status (elevation_mm, ...) streams in
-    on a status topic; motion/config commands (go_to_elevation, home, ...)
-    are sent as request/reply envelopes (see laguna.mqtt.request_reply) so
-    a return value keeps meaning "hardware acknowledged," not just
-    "message published." The ClearCore firmware handles all unit
-    conversion internally (configured on its SD card), so positions and
-    velocities are passed through in mm and mm/s respectively with no
-    scaling applied here.
+    The confluence node owns the serial link to the ClearCore. This class talks
+    to the node over MQTT. Status messages stream in on one topic, and commands
+    go out as requests that wait for a matching reply, so a return value means
+    the node answered and not just that a message was published.
+
+    Elevations and velocities are passed through in mm and mm/s. The ClearCore
+    firmware converts them to motor steps.
+
+    Attributes:
+        log_level: Level of the operational log for this subsystem.
+        event_log_verbosity: Least severe level written to the event log.
+        POSITION_TOLERANCE_MM: How close to the target counts as arrived, in mm.
+        SPARSE_POLL_INTERVAL_S: Time between position checks, in seconds.
+        PREDICTED_SLEEP_FRACTION: Share of the predicted move time to sleep
+            before the first position check.
     """
 
     def __init__(self, config: Dict[str, Any], mqtt_subscriber: MqttSubscriber):
-        """Build the controller from a config dict; does not open a connection.
+        """Configure the weir without connecting.
 
         Args:
-            config: Subsystem configuration dictionary (see
-                Config._get_defaults()'s 'weir' section for the expected
-                shape). Recognized keys:
-                - topic_status: MQTT topic the confluence Teknic_ClearCore
-                  interface publishes weir-gate status on.
-                - topic_commands / topic_replies: Command/reply topics for
-                  the weir-gate axis (see laguna.mqtt.request_reply).
-                - command_timeout_s: Seconds to wait for a command reply
-                  before treating it as failed (default 5.0).
-                - home_offset_mm: Position value sent to the controller's
-                  position register once home() finds the limit switch
-                  (default 0.0).
-                - log_level / event_log_verbosity: see laguna.subsystem_logging
-                  (both default 'INFO').
-                - simulated: skip MQTT entirely — every command "succeeds"
-                  immediately and every reading is NaN (default False).
-            mqtt_subscriber: MqttSubscriber for MQTT operations.
+            config: The `weir` config section. Reads `topic_status`,
+                `topic_commands`, `topic_replies`, `command_timeout_s` (s),
+                `home_offset_mm` (mm), `log_level`, `event_log_verbosity` and
+                `simulated`.
+            mqtt_subscriber: MQTT client for the confluence broker. This object
+                connects it and disconnects it.
         """
         self._status_topic = config.get("topic_status", "SAFL Confluence Node 1/weir")
         self._commands_topic = config.get(
@@ -208,10 +244,16 @@ class SaflWeirController(WeirController, SubsystemLogging):
 
     @classmethod
     def from_config(cls, config: "Config") -> "SaflWeirController":
-        """Build from the lab's Config (its 'weir:' section and shared 'mqtt:' section).
+        """Build a weir from the lab config, with its own MQTT client.
 
-        Derives default topics from mqtt.node_name — the weir section
-        itself only needs topic_* keys to override those defaults.
+        Topics that the `weir` section leaves out are derived from
+        `mqtt.node_name`.
+
+        Args:
+            config: Lab config with `weir` and `mqtt` sections.
+
+        Returns:
+            An unconnected controller.
         """
         mqtt_config = config.get("mqtt")
         node_name = mqtt_config.get("node_name", "SAFL Confluence Node 1")
@@ -223,18 +265,13 @@ class SaflWeirController(WeirController, SubsystemLogging):
         return cls(section, mqtt_subscriber)
 
     def connect(self) -> bool:
-        """Connect the underlying MQTT subscriber and subscribe to weir topics.
+        """Connect to the broker and subscribe to the status and reply topics.
 
-        Blocks (up to a few seconds) for the broker handshake to actually
-        complete before returning — connect() alone only starts it
-        asynchronously (see MqttSubscriber.wait_until_connected()). Without
-        this, a command issued immediately after connect() can race the
-        handshake and fail with "MqttSubscriber is not connected" even
-        though this method already returned True.
+        Blocks until the broker handshake completes or times out. It does not check
+        that the confluence node or the ClearCore is alive.
 
         Returns:
-            True if connected successfully (or if simulated); False if the
-            broker handshake didn't complete in time.
+            True if the broker connection is up, or if simulated.
         """
         if self._simulated:
             self._is_connected = True
@@ -249,7 +286,10 @@ class SaflWeirController(WeirController, SubsystemLogging):
         return True
 
     def disconnect(self) -> None:
-        """Disconnect the underlying MQTT subscriber. Safe to call when already disconnected."""
+        """Disconnect from the broker. Safe to call when already disconnected.
+
+        A move in progress is not halted.
+        """
         if self._simulated:
             self._is_connected = False
             return
@@ -257,17 +297,30 @@ class SaflWeirController(WeirController, SubsystemLogging):
         self._is_connected = False
 
     def _require_connected(self) -> None:
-        """Raise RuntimeError if connect() hasn't succeeded yet."""
+        """Check that the weir is connected.
+
+        Raises:
+            RuntimeError: If it is not.
+        """
         if not self._is_connected:
             raise RuntimeError(f"{self.__class__.__name__} is not connected")
 
     def _command(
         self, command: str, args: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None
     ) -> Dict[str, Any]:
-        """Send a command to the confluence Teknic_ClearCore interface and block for its reply.
+        """Send one command to the confluence node and wait for its reply.
+
+        Args:
+            command: Command name the node understands, such as `"stop"`.
+            args: Command arguments.
+            timeout: Longest wait for the reply in seconds. Defaults to
+                `command_timeout_s`.
+
+        Returns:
+            The reply. When simulated, a fixed reply that reports success.
 
         Raises:
-            RequestTimeout: If no reply arrives within the timeout.
+            RequestTimeout: If no reply arrives in time.
         """
         if self._simulated:
             return {"ok": True, "accepted": True}
@@ -281,29 +334,36 @@ class SaflWeirController(WeirController, SubsystemLogging):
         )
 
     def set_elevation(self, mm: float) -> None:
-        """Redefine the ClearCore's internal position register as `mm`.
+        """Tell the firmware what elevation the weir is at now.
 
-        This only recalibrates what the firmware believes its current
-        position is — it commands no motion. To actually move the weir,
-        use go_to_elevation().
+        This commands no motion. Use `go_to_elevation()` to move.
+
+        Args:
+            mm: Current elevation in mm.
 
         Raises:
             RuntimeError: If not connected.
-            RequestTimeout: If the confluence node doesn't reply in time.
+            RequestTimeout: If the confluence node does not reply.
         """
         self._require_connected()
         self._command("set_position", {"mm": mm})
 
     def go_to_elevation(self, mm: float) -> bool:
-        """Command the weir to move to an absolute elevation of `mm`.
+        """Command an absolute move and return without waiting for it.
 
-        Blocks (up to `command_timeout_s`) for the confluence node's
-        acknowledgement that the move was accepted — it does not wait for
-        the move to finish. Call wait_for_move() to block until arrival.
+        The attempt is written to the event log whether or not it was accepted,
+        unless the node did not reply.
+
+        Warning:
+            This moves the weir. A False return after a missing reply does not prove
+            that the weir stayed still; the command may have arrived.
+
+        Args:
+            mm: Target elevation in mm.
 
         Returns:
-            True if the move command was accepted by the hardware; False
-            if the confluence node didn't reply in time.
+            True if the move was accepted. False if it was refused, or if the
+            confluence node did not reply.
 
         Raises:
             RuntimeError: If not connected.
@@ -329,13 +389,12 @@ class SaflWeirController(WeirController, SubsystemLogging):
         return accepted
 
     def get_elevation(self) -> float:
-        """Return the most recently published elevation in mm.
+        """Return the elevation from the latest status message.
 
-        Unlike the old serial version, this does not poll hardware — it
-        reads the latest message on the status topic.
+        This does not poll the hardware, so the value is as old as that message.
 
         Returns:
-            NaN if no status message has arrived yet.
+            Elevation in mm. NaN when simulated, or if no status has arrived.
 
         Raises:
             RuntimeError: If not connected.
@@ -349,7 +408,13 @@ class SaflWeirController(WeirController, SubsystemLogging):
         return float(status.get("elevation_mm", float("nan")))
 
     def set_velocity(self, mm_per_sec: float) -> None:
-        """Set the move speed used by the *next* go_to_elevation() call.
+        """Set the speed for later moves.
+
+        If the node does not reply, this logs a warning and still remembers the
+        value, so `wait_for_move()` may then predict the wrong duration.
+
+        Args:
+            mm_per_sec: Speed in mm/s.
 
         Raises:
             RuntimeError: If not connected.
@@ -362,14 +427,11 @@ class SaflWeirController(WeirController, SubsystemLogging):
         self._velocity_mm_per_sec = mm_per_sec
 
     def get_velocity(self) -> float:
-        """Return the most recently published velocity setpoint in mm/s.
+        """Return the speed setpoint from the latest status message.
 
-        Reads the status topic's `velocity_setpoint` field (confluence's
-        poll_weir_status() sources this from the ClearCore's real
-        VelSetPoint register — see Teknic_ClearCore_funcs.py), same
-        live-read pattern as get_elevation(). Falls back to the locally
-        cached value set_velocity() last commanded if no status message
-        has arrived yet (e.g. right after connect()).
+        Returns:
+            Speed in mm/s. Falls back to the last value given to `set_velocity()`
+            when no status carries one. NaN when simulated, or if neither is known.
 
         Raises:
             RuntimeError: If not connected.
@@ -383,7 +445,7 @@ class SaflWeirController(WeirController, SubsystemLogging):
         return float(status["velocity_setpoint"])
 
     def enable(self) -> None:
-        """Enable the motor drive so it can accept move commands.
+        """Energise the motor drive. Logs a warning if the node does not reply.
 
         Raises:
             RuntimeError: If not connected.
@@ -395,7 +457,7 @@ class SaflWeirController(WeirController, SubsystemLogging):
             logger.warning("enable(): no reply from confluence node")
 
     def disable(self) -> None:
-        """Disable the motor drive, allowing the weir to be repositioned by hand.
+        """De-energise the motor drive. Logs a warning if the node does not reply.
 
         Raises:
             RuntimeError: If not connected.
@@ -427,36 +489,21 @@ class SaflWeirController(WeirController, SubsystemLogging):
     PREDICTED_SLEEP_FRACTION = 0.85
 
     def wait_for_move(self, timeout: float = 30.0) -> None:
-        """Block until elevation_mm reaches the last commanded target, or timeout elapses.
+        """Block until the weir reaches the last commanded elevation.
 
-        Polls the status topic's `elevation_mm` field and compares it
-        against the target passed to the most recent go_to_elevation()
-        call, rather than trusting the status topic's `is_moving` flag.
-        `is_moving` reflects the ClearCore's own belief about its state,
-        which can lag the real motor by up to one status-publish interval
-        in either direction — e.g. a fresh status sample taken in the brief
-        window between "move accepted" and "ClearCore control loop actually
-        starts stepping" can genuinely (not staleness — this is a fresh
-        message) read `is_moving: False` before real motion has begun,
-        which would make an is_moving-based wait return instantly. Position
-        is ground truth: it can only read "arrived" once the gate actually
-        has, and fails safe (times out rather than falsely succeeding) if
-        the gate stalls short of the target.
+        Arrival is judged by position, within `POSITION_TOLERANCE_MM`, and not by
+        the motor's moving flag, which can still read False just after a move is
+        accepted. The method sleeps through most of the predicted move time, then
+        checks the latest status every `SPARSE_POLL_INTERVAL_S`.
 
-        Sleeps through PREDICTED_SLEEP_FRACTION of the move's predicted
-        duration (distance / the velocity set_velocity() last commanded)
-        before the first status check, then polls every
-        SPARSE_POLL_INTERVAL_S — same sparse-by-default shape as the
-        gantry's poll_until_move_finished(), so this doesn't hammer the
-        MQTT status topic for the whole move when the finish time is
-        largely predictable.
+        A timeout logs a warning and returns normally. Check `get_elevation()` if
+        it matters that the weir arrived. Returns at once when simulated.
 
         Args:
-            timeout: Maximum seconds to wait before giving up (default 30).
+            timeout: Longest wait in seconds.
 
         Raises:
-            RuntimeError: If not connected, or if go_to_elevation() has
-                never been called (there is no target to wait for).
+            RuntimeError: If not connected, or if no move has been accepted yet.
         """
         self._require_connected()
         if self._simulated:
@@ -485,10 +532,11 @@ class SaflWeirController(WeirController, SubsystemLogging):
         logger.warning("wait_for_move: timed out after %.1fs", timeout)
 
     def clear_faults(self) -> bool:
-        """Send a clear-faults command to the confluence node.
+        """Clear latched ClearCore motor faults.
 
         Returns:
-            True if the confluence node acknowledged the command.
+            True if the node reported success. False if it reported failure or did
+            not reply.
 
         Raises:
             RuntimeError: If not connected.
@@ -502,13 +550,18 @@ class SaflWeirController(WeirController, SubsystemLogging):
         return bool(reply.get("ok", True))
 
     def home(self) -> bool:
-        """Command the confluence node to run the homing routine.
+        """Home the weir and wait for the result.
 
-        Uses a longer timeout than other commands since homing physically
-        jogs to a limit switch before replying.
+        Sends the configured `home_offset_mm`. Waits at least 30 s for the reply,
+        because homing travels to the limit switch first.
+
+        Warning:
+            This moves the weir. A False return after a missing reply does not prove
+            that the weir stopped.
 
         Returns:
-            True if homing completed successfully, False on timeout or fault.
+            True if the node reported success. False if it reported failure or did
+            not reply.
 
         Raises:
             RuntimeError: If not connected.
@@ -529,10 +582,14 @@ class SaflWeirController(WeirController, SubsystemLogging):
     # ------------------------------------------------------------------
 
     def _halt(self) -> Optional[str]:
-        """Halt any in-progress move.
+        """Send the stop command. Never raises.
+
+        Only the absence of a reply counts as a failure. A reply that reports an
+        error is not checked.
 
         Returns:
-            Note about any issues encountered, or None if successful.
+            None if the node replied. Otherwise a note that the weir may still be
+            moving.
         """
         try:
             self._require_connected()
@@ -543,11 +600,15 @@ class SaflWeirController(WeirController, SubsystemLogging):
         return None
 
     def pause(self) -> Optional[str]:
-        """Halt any in-progress elevation move."""
+        """Halt any move in progress. Never raises.
+
+        Returns:
+            A note if the weir may still be moving, otherwise None.
+        """
         return self._halt()
 
     def resume(self) -> Optional[str]:
-        """Resume motion (no-op: elevation is mechanically held).
+        """Do nothing. A halted move is not restarted.
 
         Returns:
             None.
@@ -555,20 +616,30 @@ class SaflWeirController(WeirController, SubsystemLogging):
         return None
 
     def stop(self) -> Optional[str]:
-        """Halt the move. Same action as pause: the weir has one stop."""
+        """Halt any move in progress. Never raises.
+
+        Returns:
+            A note if the weir may still be moving, otherwise None.
+        """
         return self._halt()
 
     def estop(self) -> Optional[str]:
-        """Halt the move. Same action as pause: the weir has one stop."""
+        """Halt any move in progress. Never raises.
+
+        This sends the same command as `stop()` and does not cut motor power.
+
+        Returns:
+            A note if the weir may still be moving, otherwise None.
+        """
         return self._halt()
 
     def get_status(self) -> Dict[str, Any]:
-        """Return connection state, current elevation, and raw status.
+        """Report the latest status message without contacting the hardware.
 
         Returns:
-            Dict with `is_connected` and `elevation_mm` (None when not
-            connected); when connected, also includes the full raw status
-            dict from the latest status-topic message under the `motor` key.
+            Dict with `is_connected` and `elevation_mm` (mm, None if unknown, NaN
+            when simulated). When connected it also has `motor`, the whole status
+            message from the confluence node.
         """
         if not self._is_connected:
             return {"is_connected": False, "elevation_mm": None}

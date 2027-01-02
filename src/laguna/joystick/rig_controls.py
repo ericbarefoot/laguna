@@ -1,8 +1,7 @@
-"""What the pendant's safety buttons act on: the whole lab, or a gantry alone.
+"""What the pendant needs from the gantry, with or without a lab.
 
-With a lab, every verb goes through ``FlumeLab`` so that the pump, valves,
-scheduler and clock halt together with the gantry. Without one (a bare
-positioning session) the same verbs go to the gantry.
+With a lab, its buttons halt and resume the whole rig. Without one, they act on
+the gantry alone.
 """
 
 from __future__ import annotations
@@ -20,10 +19,15 @@ _REASON = "pendant"
 
 
 class RigControls:
-    """Halts and recovers the rig, and reports what state it is in."""
+    """Halts, resumes and observes the rig for the pendant."""
 
     def __init__(self, gantry: Any, lab: Any = None) -> None:
-        """Bind to a gantry and, if there is one, the lab it belongs to."""
+        """Create the controls.
+
+        Args:
+            gantry: The gantry.
+            lab: The `FlumeLab`, or None to control only the gantry.
+        """
         self._gantry = gantry
         self._lab = lab
         #: The gantry's interruption count after the last halt or reset the
@@ -32,7 +36,7 @@ class RigControls:
 
     @property
     def halted(self) -> str | None:
-        """The most severe halt in force: "pause", "stop", "estop" or None."""
+        """Strongest halt in force: `"pause"`, `"stop"`, `"estop"` or None."""
         levels = [self._gantry.halted]
         if self._lab is not None:
             levels.append(_LAB_STATE[self._lab.safety_state.value])
@@ -40,13 +44,13 @@ class RigControls:
 
     @property
     def experiment_active(self) -> bool:
-        """True from the start of an experiment until its clock stops, pauses included."""
+        """Whether an experiment has started and not ended. True while paused."""
         lab = self._lab
         return lab is not None and bool(lab.clock.is_running or lab.scheduler.is_running)
 
     @property
     def experiment_running(self) -> bool:
-        """True while an experiment may move the gantry: running, starting or resuming."""
+        """Whether an experiment is running, or about to, and not paused."""
         lab = self._lab
         if lab is None:
             return False
@@ -57,7 +61,7 @@ class RigControls:
 
     @property
     def clock_running(self) -> bool:
-        """True while experiment time passes, or is about to, whatever the rig's state says."""
+        """Whether experiment time is passing, or about to."""
         lab = self._lab
         return lab is not None and bool(
             lab.taking_gantry or (lab.clock.is_running and not lab.clock.is_paused)
@@ -65,19 +69,28 @@ class RigControls:
 
     @property
     def pause_acknowledged(self) -> bool:
-        """True if the operator made the current pause, or has taken over since it.
+        """Whether the operator knows of the latest halt.
 
-        False for one a script or a safety check made: something may have
-        failed, so resuming it blind from the pendant is refused.
+        True if the pendant made it, or if the operator has accepted it with
+        `acknowledge()`.
         """
         return self._acknowledged == self._gantry.motion_interruptions
 
     def acknowledge(self, interruptions: int) -> None:
-        """Accept the pause in force at that ``motion_interruptions`` count, and no later one."""
+        """Record that the operator knows of the halts so far.
+
+        Args:
+            interruptions: The gantry's `motion_interruptions` count that they have
+                seen.
+        """
         self._acknowledged = interruptions
 
     def halt(self, tier: str) -> None:
-        """Apply "pause", "stop" or "estop". Falls back to the gantry if the lab's verb fails."""
+        """Halt the rig. If the lab fails to, halt the gantry directly.
+
+        Args:
+            tier: `"pause"`, `"stop"` (which ends the run) or `"estop"`.
+        """
         ours = self.halted is None or self.pause_acknowledged
         before = self._gantry.motion_interruptions
         self._halt(tier)
@@ -95,10 +108,13 @@ class RigControls:
         getattr(self._gantry, tier)()
 
     def resume(self) -> bool:
-        """Undo a pause. During an experiment this restarts the schedule, and so motion.
+        """End a pause, for the whole lab if it is halted.
+
+        Warning:
+            With a lab, this continues the experiment, which can move the gantry.
 
         Returns:
-            False if the rig is still halted afterwards.
+            True if nothing is halted any more.
         """
         if self._lab is not None and _LAB_STATE[self._lab.safety_state.value] is not None:
             self._lab.resume()
@@ -107,14 +123,26 @@ class RigControls:
         return self.halted is None
 
     def rearm(self) -> bool:
-        """Clear a stop or e-stop. Always leaves the gantry in safe_mode."""
+        """Turn a stop or e-stop into a pause.
+
+        The gantry is in safe mode afterwards.
+
+        Returns:
+            True if it worked.
+        """
         if not (self._gantry if self._lab is None else self._lab).rearm():
             return False
         self._acknowledged = self._gantry.motion_interruptions
         return True
 
     def log(self, event: str, result: str = "ok", notes: str = "") -> None:
-        """Record a pendant event in the lab's event log (if any) and the Python log."""
+        """Write a pendant event to the logs. Never raises.
+
+        Args:
+            event: What happened.
+            result: How it ended.
+            notes: More detail.
+        """
         logger.info("Pendant: %s %s %s", event, result, notes)
         if self._lab is None:
             return

@@ -4,7 +4,7 @@ docs-install:
 	pip install -e ".[docs]"
 
 docs-serve:
-	mkdocs serve
+	zensical serve
 
 docs-build:
-	mkdocs build --strict
+	python scripts/build_docs.py

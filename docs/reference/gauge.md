@@ -1,5 +1,7 @@
 # Gauge
 
-Ultrasonic water-level sensing.
+Water level.
 
-::: laguna.gauge
+::: laguna.gauge.sensor
+
+::: laguna.pi.gauge_publisher

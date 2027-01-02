@@ -1,4 +1,9 @@
-"""Experiment run orchestration: subsystem setup and blocking run execution."""
+"""Run an experiment from a config file and a schedule.
+
+Example:
+    >>> lab = setup_run("lab_config.yaml", schedule="schedule.csv")
+    >>> run_blocking(lab, duration=3600)
+"""
 
 from .runner import run_blocking, schedule_action, setup_run
 

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "laguna"
 version = "0.1.0"
-description = "Control software for robotic systems in hydraulic flume experiments"
+description = "Control software for robotic systems in flume experiments"
 readme = "README.md"
 requires-python = ">=3.14"
 license = {text = "MIT"}
@@ -61,8 +61,7 @@ dslr = [
     "gphoto2>=2.5",
 ]
 docs = [
-    "mkdocs>=1.6",
-    "mkdocs-material>=9.5",
+    "zensical>=0.1.9",
     "mkdocstrings[python]>=0.25",
 ]
 storage = [
@@ -73,7 +72,7 @@ viz = [
 ]
 postprocess = [
     # laguna.postprocess: saved scans -> DEMs. The point-cloud steps run in
-    # LAStools (installed separately; see docs/guides/postprocess-scans.md).
+    # LAStools (installed separately; see archive/docs-pre-rework:docs/guides/postprocess-scans.md).
     # Linux/macOS only: the manifest lock uses fcntl.
     "laspy[lazrs]>=2.5",
     "rasterio>=1.4",          # DEM masking and reading

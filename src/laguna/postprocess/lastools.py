@@ -1,11 +1,4 @@
-"""Locate and run LAStools command-line tools.
-
-LAStools ships Linux binaries with a ``64`` suffix (``las2las64``). The
-licensed tools (``lasnoise``, ``lasground_new``, ``las2dem``) still exit 0
-when the license check fails, and they degrade or refuse beyond a few
-million points. Their output is therefore scanned for errors as well as
-the exit code.
-"""
+"""Run the LAStools programs."""
 
 from __future__ import annotations
 
@@ -17,14 +10,15 @@ from typing import TextIO
 
 
 class LastoolsError(RuntimeError):
-    """A LAStools tool is missing, failed, or reported a license failure."""
+    """A LAStools program is missing, failed, or gave output that cannot be trusted."""
 
 
 def lastools_bin() -> Path:
-    """Return the directory holding the LAStools binaries.
+    """Find the folder of the LAStools programs.
 
-    Checked in order: ``$LASTOOLS_BIN``, the folder of ``las2las64`` on
-    ``PATH``, then ``~/lastools/bin``.
+    Returns:
+        `$LASTOOLS_BIN` if set, else the folder of `las2las64` on the path, else
+        `~/lastools/bin`. The folder may not exist.
     """
     if env := os.environ.get("LASTOOLS_BIN"):
         return Path(env)
@@ -34,16 +28,19 @@ def lastools_bin() -> Path:
 
 
 def run_tool(tool: str, *args: object, log: TextIO | None = None) -> None:
-    """Run one LAStools tool.
+    """Run one LAStools program.
+
+    Without a licence, a program may drop points and still report success. Its
+    licence warning is therefore treated as a failure.
 
     Args:
-        tool: Tool name without the ``64`` suffix, e.g. ``"las2las"``.
-        *args: Command-line arguments; converted with ``str()``.
-        log: Open text file that receives the command line and its output.
+        tool: Program name without `64`, such as `las2las`.
+        *args: Its arguments.
+        log: Open file that gets the command and its output.
 
     Raises:
-        LastoolsError: If the binary is missing, exits non-zero, or prints
-            an error (including a license failure).
+        LastoolsError: If the program is missing, fails, or warns about its
+            licence.
     """
     exe = lastools_bin() / f"{tool}64"
     if not exe.exists():

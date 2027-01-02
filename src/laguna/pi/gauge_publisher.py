@@ -1,12 +1,14 @@
-"""Standalone gauge publisher script for deployment to Pi via SFTP.
+"""Publish Massa ultrasonic gauge readings from a Raspberry Pi over MQTT.
 
-This file is SFTP'd to /tmp/laguna_gauge_publisher.py and run as a standalone
-process on the Pi. It reads the Massa water-level gauge over serial and
-publishes to MQTT. Requires only pyserial and paho-mqtt on the Pi.
+This runs on its own, without laguna installed. It needs only pyserial and
+paho-mqtt. Logs go to stderr.
 
-Usage:
-    python3 laguna_gauge_publisher.py --port /dev/ttyUSB2 --baud 9600 \
-        --broker localhost --rate 1.0 [--offset-mm 0.0]
+Readings go to `laguna/gauge/water_level_mm` as JSON with `wall_time`,
+`wall_time_iso` (UTC), `distance_cm`, `elevation_mm`, `temperature_c` and
+`signal_strength`. Online, offline and error notices go to
+`laguna/gauge/status`.
+
+This is not the message format that `SaflWaterLevelSensor` reads.
 """
 
 import argparse
@@ -31,27 +33,31 @@ _running = True
 
 
 def _sigterm(signum, frame):
-    """Signal handler to gracefully stop the publisher.
+    """Ask the main loop to finish after the current reading.
 
     Args:
-        signum: Signal number.
-        frame: Stack frame.
+        signum: Signal number. Unused.
+        frame: Interrupted frame. Unused.
     """
     global _running
     _running = False
 
 
 def _read_massa(ser) -> dict:
-    """Send a poll to the Massa sensor and parse the response.
+    """Request one reading from the sensor and parse the reply.
+
+    Discards any unread input first.
 
     Args:
-        ser: Serial port connected to the Massa sensor.
+        ser: Open serial port connected to the sensor.
 
     Returns:
-        Dict with distance_cm, temperature_c, and signal_strength.
+        Dict with `distance_cm` (cm), `temperature_c` (°C) and
+        `signal_strength`. The last two are None if the reply left them out.
 
     Raises:
-        ValueError: If the response format is unexpected.
+        ValueError: If the reply is too short or not numeric, including an empty
+            reply after the serial timeout.
     """
     ser.reset_input_buffer()
     ser.write(b"!000R\r\n")
@@ -71,10 +77,12 @@ def _read_massa(ser) -> dict:
 
 
 def main():
-    """Main entry point for the gauge publisher.
+    """Read the gauge at a fixed rate and publish until interrupted.
 
-    Connects to a Massa ultrasonic sensor over serial and publishes
-    readings to an MQTT broker.
+    Parses command-line options. SIGTERM and SIGINT end the loop cleanly. A
+    failed reading is logged and skipped, so it leaves a gap in the data. The
+    process exits with status 1 if a dependency is missing, or if the broker or
+    serial port cannot be opened.
     """
     parser = argparse.ArgumentParser(description="Massa gauge → MQTT publisher")
     parser.add_argument("--port", required=True, help="Serial device for Massa sensor")

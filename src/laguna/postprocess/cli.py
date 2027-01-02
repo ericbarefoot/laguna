@@ -1,4 +1,8 @@
-"""``laguna-postprocess`` command: batch-process saved scans into DEMs."""
+"""The `laguna-postprocess` command.
+
+- `laguna-postprocess run -c CONFIG INPUTS`: process new or changed scans.
+- `laguna-postprocess status -c CONFIG INPUTS`: list the scans to process.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +26,14 @@ def _fmt(r: ScanResult) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the command line; returns the exit code (1 if any scan failed)."""
+    """Run the command.
+
+    Args:
+        argv: Arguments. Defaults to the command line.
+
+    Returns:
+        Exit code. 1 if a scan failed, otherwise 0.
+    """
     ap = argparse.ArgumentParser(
         prog="laguna-postprocess",
         description="ROI clip, denoise, ground-filter and grid saved scans into DEMs.",

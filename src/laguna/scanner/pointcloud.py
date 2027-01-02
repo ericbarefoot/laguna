@@ -1,23 +1,10 @@
-"""Surface scan container plus point-cloud conversion and export.
+"""Gocator surface scans and their conversion from SDK messages.
 
-A Gocator surface arrives as a **dense 2-D grid**, not an unordered cloud —
-rows run along sensor Y (travel), columns along sensor X (across the laser
-line). Those are the *sensor's* axis names and need not match the gantry's:
-see :mod:`laguna.scanner.mounting`, and use ``SurfaceScan.grid_axes`` to see
-which gantry axes the rows and columns actually correspond to. Both message
-flavours carry the same raw-count-to-mm scaling:
+The SDK sends heights as 16-bit integers with a resolution and an offset. A
+raw value of -32768 means that the laser had no return. It becomes NaN here.
 
-    value_mm = offset_um / 1000 + resolution_nm / 1e6 * raw_count
-
-Resolutions are nanometres (``k32u``), offsets micrometres (``k32s``), and
-the raw grid values are 16-bit signed counts where ``0x8000`` (-32768) marks
-an invalid/missing point. Confirmed against
-``samples/C/ReceiveSurface/src/ReceiveSurface.c``.
-
-For ``GO_DATA_MESSAGE_TYPE_UNIFORM_SURFACE`` only Z is transmitted per cell —
-X and Y are implied by column/row index. For
-``GO_DATA_MESSAGE_TYPE_SURFACE_POINT_CLOUD`` every cell carries its own
-x/y/z raw triple, which is what an un-resampled surface needs.
+Sensor X runs across the laser line, Y along travel and Z is height. These are
+not always the gantry's X, Y and Z; see `laguna.scanner.mounting`.
 """
 
 from __future__ import annotations
@@ -45,29 +32,19 @@ INVALID_RANGE_16BIT = -32768
 
 @dataclass
 class SurfaceScan:
-    """One Gocator surface, in engineering units.
+    """A height map from the Gocator, in mm.
 
-    **Frames.** The stored ``x_mm``/``y_mm``/``z_mm`` arrays are in the
-    *sensor's* frame, where X runs across the laser line and Y along travel.
-    Those are the sensor's own names for its optics and generally do **not**
-    line up with the gantry's axes — on this rig a gantry move along X shows
-    up as sensor Y. Everything user-facing therefore reports the **gantry**
-    frame instead: :meth:`to_points`, every ``save_*`` method, and the
-    ``gantry_*`` properties. See :mod:`laguna.scanner.mounting`.
+    Rows follow travel and columns follow the laser line.
 
     Attributes:
-        z_mm: (rows, cols) float array of heights in mm, with invalid points
-            as NaN. Rows run along sensor Y (travel), columns along sensor X.
-        x_mm: (cols,) column centre positions in mm, for a uniform surface;
-            or (rows, cols) per-cell X values for an un-resampled point cloud.
-        y_mm: (rows,) row positions in mm, or (rows, cols) for a point cloud.
-        metadata: Acquisition context — message type, resolutions/offsets,
-            configured travel speed, frame rate, timestamps, etc.
-        is_uniform: True when built from a UNIFORM_SURFACE message (implied
-            X/Y), False for a SURFACE_POINT_CLOUD message (explicit per-cell
-            X/Y).
-        mounting: How the sensor sits on the gantry. Defaults to the identity
-            map, i.e. gantry frame == sensor frame.
+        z_mm: Heights, of shape (rows, columns). NaN where there was no return.
+        x_mm: Positions across the laser. One value for each column if
+            `is_uniform`, otherwise one for each cell.
+        y_mm: Positions along travel. One value for each row if `is_uniform`,
+            otherwise one for each cell.
+        metadata: Sensor settings, gantry positions and run details.
+        is_uniform: True if the sensor resampled to even spacing.
+        mounting: How the sensor's axes map to the gantry's.
     """
 
     z_mm: np.ndarray
@@ -83,30 +60,22 @@ class SurfaceScan:
 
     @property
     def grid_axes(self) -> tuple:
-        """``(rows, cols)`` as *gantry* axis names, e.g. ``("X", "Y")``.
-
-        The single fact a reader needs to avoid the sensor/gantry axis
-        mix-up: which way the grid's rows and columns actually run on the
-        machine. Rows are always the travel direction as acquired.
-        """
+        """Gantry axes along the rows and the columns, as a tuple of names."""
         return self.mounting.grid_axes()
 
     @property
     def gantry_travel_mm(self) -> np.ndarray:
-        """Positions along the *travel* axis, signed into the gantry frame.
-
-        Travel is sensor Y — the direction the gantry actually moved.
-        """
+        """Positions along travel, with the sign that the gantry uses."""
         return self.y_mm * self.mounting.signs[1] if self.mounting.signs[1] < 0 else self.y_mm
 
     @property
     def gantry_across_mm(self) -> np.ndarray:
-        """Positions across the laser line, signed into the gantry frame."""
+        """Positions across the laser line, with the sign that the gantry uses."""
         return self.x_mm * self.mounting.signs[0] if self.mounting.signs[0] < 0 else self.x_mm
 
     @property
     def gantry_height_mm(self) -> np.ndarray:
-        """Height grid, signed into the gantry frame."""
+        """Heights, with the sign that the gantry uses."""
         return self.z_mm * self.mounting.signs[2] if self.mounting.signs[2] < 0 else self.z_mm
 
     # ------------------------------------------------------------------
@@ -115,12 +84,12 @@ class SurfaceScan:
 
     @property
     def shape(self) -> tuple:
-        """(rows, cols) of the height grid."""
+        """Grid size as (rows, columns)."""
         return tuple(self.z_mm.shape)
 
     @property
     def valid_count(self) -> int:
-        """Number of cells holding a real measurement (non-NaN)."""
+        """Number of cells with a laser return."""
         return int(np.count_nonzero(~np.isnan(self.z_mm)))
 
     def to_points(
@@ -129,37 +98,19 @@ class SurfaceScan:
         dtype: Any = np.float64,
         frame: str = "gantry",
     ) -> np.ndarray:
-        """Flatten to an (N, 3) XYZ point cloud in mm, **in gantry frame**.
-
-        For a uniform surface this indexes ``x_mm``/``y_mm`` by the valid
-        cells' column/row rather than building full meshgrid arrays and
-        masking afterwards. On a 2100x16154 scan that is ~1.7x faster and
-        cuts peak memory from ~2.2 GB to ~0.9 GB (at ``dtype=np.float32``),
-        which matters because these grids run to hundreds of MB — the old
-        path materialised two full-size coordinate grids plus a full-size
-        (N, 3) array before dropping ~30% of it. Output is identical.
-
-        Columns are gantry [X, Y, Z] by default, so a point's X is the same
-        X you would command with ``move_to(X=...)``. The mounting transform
-        is a signed axis permutation, applied by choosing which column each
-        sensor component is written into — so it costs nothing over the
-        untransformed path.
+        """Flatten the scan to a list of points, in the order they were captured.
 
         Args:
-            drop_invalid: Drop points whose Z is NaN (no laser return).
-                Keep them only if you specifically want a full-grid array.
-            dtype: Output dtype. ``np.float32`` halves memory and is still
-                far finer than the sensor's ~12 µm Z repeatability (float32
-                resolves ~6e-5 mm at 1000 mm); ``np.float64`` is the
-                default only to preserve the previous behaviour exactly.
-            frame: ``"gantry"`` (default) or ``"sensor"`` for the raw,
-                untransformed sensor axes.
+            drop_invalid: If True, leave out cells without a return.
+            dtype: Type of the output array.
+            frame: `"gantry"` to turn points to gantry axes, or `"sensor"`. No gantry
+                position is added in either case; use `orient_scan()` for that.
 
         Returns:
-            (N, 3) array of [x, y, z] in mm, in the requested frame.
+            Array of shape (N, 3), in mm.
 
         Raises:
-            ValueError: On an unknown `frame`.
+            ValueError: If `frame` is anything else.
         """
         if frame not in ("gantry", "sensor"):
             raise ValueError(f"frame must be 'gantry' or 'sensor', got {frame!r}")
@@ -204,19 +155,17 @@ class SurfaceScan:
         drop_invalid: bool = True,
         points: Optional[np.ndarray] = None,
     ) -> Path:
-        """Write the point cloud as ``x_mm,y_mm,z_mm`` CSV.
+        """Write points to a CSV file, replacing any existing file.
 
-        Slow and enormous for full-resolution scans — ~55 s and ~1.2 GB for
-        a 24M-point scan, versus ~0.5 s and 14 MB for :meth:`save_las` with
-        compression. Prefer LAZ (or npz for reprocessing) unless something
-        downstream genuinely needs text.
+        CSV is slow and large for a full scan. Prefer `save_las()` with a `.laz` path.
 
         Args:
-            path: Destination .csv path.
-            drop_invalid: Drop points with no laser return.
-            points: Precomputed ``to_points()`` output, to avoid recomputing
-                it when writing several formats — see
-                ``GocatorScanner.save_scan``.
+            path: File to write.
+            drop_invalid: If True, leave out cells without a return.
+            points: Points to write in place of the scan's own.
+
+        Returns:
+            The file written.
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -235,37 +184,22 @@ class SurfaceScan:
         scale_mm: float = 1e-4,
         points: Optional[np.ndarray] = None,
     ) -> Path:
-        """Write the point cloud as an ASPRS LAS/LAZ file.
+        """Write valid points to a LAS or LAZ file, replacing any existing file.
 
-        The best general-purpose export here: LAS stores coordinates as
-        scaled 32-bit integers with a per-file scale/offset, which suits
-        this sensor exactly (its native output is already 16-bit counts
-        with a resolution/offset). Measured on a 23.8M-point scan —
-        LAZ 0.5 s / 14 MB, LAS 2.0 s / 476 MB, versus CSV 55 s / 1.2 GB and
-        PLY 1.2 s / 286 MB. Reads directly into CloudCompare, PDAL, QGIS,
-        and laspy.
-
-        Coordinates are written in **millimetres**, matching every other
-        export here. LAS records units in its header only via a CRS, and
-        these scans have no georeferencing, so consumers must treat the
-        values as mm — noted in the header's ``generating_software``.
+        LAZ is compressed and is usually the smallest and fastest format. LAS has no
+        field for the unit, so readers must be told that the values are in mm.
 
         Args:
-            path: Destination path. ``.laz`` selects compression unless
-                `compressed` says otherwise.
-            compressed: Force LAZ (True) or plain LAS (False). Default None
-                infers from the suffix. LAZ needs a backend —
-                ``pip install 'laspy[lazrs]'``.
-            scale_mm: LAS coordinate quantum, mm. The default 1e-4 mm
-                (0.1 µm) gives ~5e-5 mm round-trip error, well under the
-                2690's 12 µm Z repeatability, while keeping the int32
-                coordinate range at +-214 m.
-            points: Precomputed ``to_points()`` output — see
-                ``GocatorScanner.save_scan``.
+            path: File to write.
+            compressed: True for LAZ. Decided by the suffix if omitted.
+            scale_mm: Step that coordinates are rounded to, in mm.
+            points: Points to write in place of the scan's own.
+
+        Returns:
+            The file written.
 
         Raises:
-            ImportError: If laspy isn't installed. It is an optional
-                dependency: ``pip install 'laguna[scanner]'``.
+            ImportError: If laspy is not installed. It comes with `laguna[scanner]`.
         """
         try:
             import laspy
@@ -308,14 +242,15 @@ class SurfaceScan:
         binary: bool = True,
         points: Optional[np.ndarray] = None,
     ) -> Path:
-        """Write the point cloud as a PLY file (CloudCompare/MeshLab readable).
+        """Write valid points to a PLY file, replacing any existing file.
 
         Args:
-            path: Destination .ply path.
-            binary: Write binary little-endian (much smaller/faster). ASCII
-                is easier to eyeball for small test scans.
-            points: Precomputed ``to_points()`` output — see
-                ``GocatorScanner.save_scan``.
+            path: File to write.
+            binary: True for binary, False for text.
+            points: Points to write in place of the scan's own.
+
+        Returns:
+            The file written.
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -344,13 +279,17 @@ class SurfaceScan:
         return path
 
     def save_npz(self, path: str | Path) -> Path:
-        """Write the full grid (including NaNs) plus metadata as .npz.
+        """Write the whole scan to a compressed NumPy file.
 
-        Preserves the grid structure that CSV/PLY flatten away — the right
-        choice for reprocessing (e.g. re-deriving Y from a corrected
-        velocity, or later ``orient_scan()``, which needs the gantry_axis/
-        gantry_start_mm/gantry_end_mm this carries in `metadata`). Load a
-        saved file back with :meth:`from_npz`.
+        This is the only format that `from_npz()` can load again. Keep one for any
+        scan that you may want to reprocess.
+
+        Args:
+            path: File to write. Give it the `.npz` suffix; NumPy adds one if it is
+                missing, and the returned path then does not match.
+
+        Returns:
+            `path`.
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -369,22 +308,16 @@ class SurfaceScan:
 
     @classmethod
     def from_npz(cls, path: str | Path) -> "SurfaceScan":
-        """Reconstruct a SurfaceScan saved by :meth:`save_npz`.
+        """Load a scan written by `save_npz()`.
 
-        The only format that round-trips faithfully — LAS/PLY/CSV flatten
-        the grid to a bare point list with no NaN structure, mounting, or
-        metadata (gantry_axis/gantry_start_mm/etc.) to reconstruct from.
-        Save to ``.npz`` (alongside whatever export format you actually
-        want) for any scan you'll want to re-derive or ``orient_scan()``
-        later — a survey pass that only saves LAZ/PLY has nothing left to
-        reload once the run ends.
+        Warning:
+            Loading uses pickle, which can run code. Only open files that you trust.
 
         Args:
-            path: A file written by ``save_npz()``.
+            path: File to read.
 
         Returns:
-            The reconstructed SurfaceScan, with metadata and mounting
-            restored (not just the grid).
+            The scan.
         """
         import ast
 
@@ -406,19 +339,20 @@ class SurfaceScan:
             )
 
     def rescale_y(self, actual_speed_mm_s: float) -> "SurfaceScan":
-        """Return a copy with Y rescaled for a corrected travel speed.
+        """Correct the travel axis for the speed the gantry really moved at.
 
-        Encoderless Y spacing is only as good as the travel speed the sensor
-        was told (see docs/archive/gocator/GOCATOR_CONCEPTS.md §2c). If the
-        gantry's true velocity is later measured to differ, this rescales the
-        travel axis without a re-scan.
+        The sensor spaces rows by the travel speed it was told. If the real speed was
+        different, the scan is stretched or squashed along travel. Use this on a scan
+        straight from the sensor, before `orient_scan()`.
 
         Args:
-            actual_speed_mm_s: Measured true velocity during the pass.
+            actual_speed_mm_s: Measured speed during the pass, in mm/s.
+
+        Returns:
+            New scan with corrected travel positions. The metadata records the change.
 
         Raises:
-            ValueError: If the scan's metadata has no configured travel speed
-                to scale relative to, or either speed is non-positive.
+            ValueError: If either speed is missing or not positive.
         """
         configured = self.metadata.get("travel_speed_mm_s")
         if not configured or configured <= 0 or actual_speed_mm_s <= 0:
@@ -452,12 +386,13 @@ class SurfaceScan:
 
 
 def _plain(value: Any) -> Any:
-    """Recursively convert numpy scalars/arrays to builtins, so ``repr`` round-trips.
+    """Convert NumPy values in metadata to plain Python ones.
 
-    ``repr(np.float64(1.0))`` is ``'np.float64(1.0)'`` on numpy 2, which
-    ``ast.literal_eval`` cannot read back — a saved scan whose metadata holds
-    any numpy scalar (e.g. a position taken from an array) would be
-    unreloadable.
+    Args:
+        value: Any nested value.
+
+    Returns:
+        The same structure without NumPy types.
     """
     if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items()}
@@ -471,7 +406,16 @@ def _plain(value: Any) -> Any:
 
 
 def _scale(raw: np.ndarray, resolution_nm: int, offset_um: int) -> np.ndarray:
-    """Apply Gocator's offset/resolution scaling, mapping invalids to NaN."""
+    """Convert raw 16-bit values to mm.
+
+    Args:
+        raw: Raw values.
+        resolution_nm: Size of one raw step, in nm.
+        offset_um: Offset in µm.
+
+    Returns:
+        Values in mm, with NaN where there was no return.
+    """
     out = raw.astype(np.float64)
     out[raw == INVALID_RANGE_16BIT] = np.nan
     return offset_um * UM_TO_MM + resolution_nm * NM_TO_MM * out
@@ -483,13 +427,18 @@ def uniform_surface_to_scan(
     metadata: Optional[Dict[str, Any]] = None,
     mounting: Optional[SensorMounting] = None,
 ) -> SurfaceScan:
-    """Convert a ``GoUniformSurfaceMsg`` handle into a :class:`SurfaceScan`.
+    """Convert an evenly spaced SDK surface message.
+
+    The data is copied, so the message can be freed afterwards.
 
     Args:
-        lib: A :class:`laguna.scanner.gosdk.GoSdkLib`.
-        msg: The message handle from ``GoDataSet_At``.
-        metadata: Extra context to merge into the result's metadata.
-        mounting: Sensor-to-gantry axis transform. Defaults to identity.
+        lib: Loaded SDK.
+        msg: Handle of a uniform surface message.
+        metadata: Extra metadata to store.
+        mounting: How the sensor is mounted.
+
+    Returns:
+        The scan.
     """
     import ctypes
 
@@ -550,16 +499,18 @@ def surface_point_cloud_to_scan(
     metadata: Optional[Dict[str, Any]] = None,
     mounting: Optional[SensorMounting] = None,
 ) -> SurfaceScan:
-    """Convert a ``GoSurfacePointCloudMsg`` handle into a :class:`SurfaceScan`.
+    """Convert an SDK surface message that has a position for every point.
 
-    Unlike the uniform surface, each cell carries its own x/y/z raw triple
-    (an un-resampled surface), so X and Y come back as full 2-D arrays.
+    The data is copied, so the message can be freed afterwards.
 
     Args:
-        lib: A :class:`laguna.scanner.gosdk.GoSdkLib`.
-        msg: The message handle from ``GoDataSet_At``.
-        metadata: Extra context to merge into the result's metadata.
-        mounting: Sensor-to-gantry axis transform. Defaults to identity.
+        lib: Loaded SDK.
+        msg: Handle of a surface point cloud message.
+        metadata: Extra metadata to store.
+        mounting: How the sensor is mounted.
+
+    Returns:
+        The scan.
     """
     import ctypes
 

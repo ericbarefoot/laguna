@@ -1,4 +1,4 @@
-"""Checkpoint store — persists completed experiment events to disk for crash recovery."""
+"""Record which experiment events finished, so a crashed run can resume."""
 
 import json
 import logging
@@ -12,43 +12,33 @@ logger = logging.getLogger(__name__)
 
 
 class CheckpointCorruptError(RuntimeError):
-    """A checkpoint file exists but can't be read. It has been set aside, not deleted."""
+    """An existing checkpoint file could not be read.
+
+    The file is kept and renamed. The message gives its new name.
+    """
 
 
 class CheckpointStore:
-    """Records completed experiment events to a JSON file for crash recovery.
+    """List of completed events, saved to a JSON file after every change.
 
-    On restart with resume=True, previously completed events are reloaded so
-    the experiment loop can skip them with is_complete(). Writes are atomic
-    and durable (write to a temp file, fsync, then os.replace) so neither a
-    crash nor a power cut mid-write can leave a truncated checkpoint. Event
-    IDs are arbitrary integers assigned by the caller — typically the index
-    of the event in a sequence. An optional name field is available for
-    human-readable labels and is the hook point for future phase-level
-    checkpointing.
+    Each write goes to a temporary file that is flushed to disk and then renamed,
+    so a crash or power cut cannot leave a half-written checkpoint.
 
-    A checkpoint is the only record of which passes of a crashed run already
-    completed, so this class never deletes one. Starting fresh (resume=False)
-    or clear() moves an existing file aside to
-    ``<name>.<YYYYmmdd-HHMMSS>.bak``; an unreadable one is moved to
-    ``<name>.<YYYYmmdd-HHMMSS>.corrupt`` and reported, rather than silently
-    treated as empty (which used to re-run every completed pass and then
-    overwrite the evidence).
+    An existing checkpoint is never deleted. It is renamed with a timestamp and a
+    `.bak` or `.corrupt` suffix.
     """
 
     def __init__(self, path: str, resume: bool = False) -> None:
-        """Initialize the checkpoint store.
+        """Open a checkpoint.
 
         Args:
-            path: File path for the JSON checkpoint file.
-            resume: If True, load existing events from path if it exists;
-                if False, set any existing file aside (see the class
-                docstring) and start fresh.
+            path: JSON file to use.
+            resume: If True, load the existing file, or start empty if there is none.
+                If False, start empty and rename any existing file to `.bak`.
 
         Raises:
-            CheckpointCorruptError: resume=True and the existing file can't
-                be parsed. It has been moved aside; inspect it before
-                deciding which passes to re-run.
+            CheckpointCorruptError: If `resume` is True and the file is unreadable.
+                It is renamed to `.corrupt` first.
         """
         self._path = Path(path)
         self._events: List[dict] = []
@@ -86,13 +76,13 @@ class CheckpointStore:
         wall_time: float,
         name: str = "",
     ) -> None:
-        """Record that event_id completed and persist to disk.
+        """Record a completed event and save.
 
         Args:
-            event_id: Arbitrary integer identifying this event (typically a sequence index).
-            runtime_s: Experiment runtime in seconds when the event completed.
-            wall_time: Unix wall time when the event completed.
-            name: Optional human-readable label for this event.
+            event_id: Identifier of the event within the experiment.
+            runtime_s: Experiment time of completion, in seconds.
+            wall_time: Unix time of completion.
+            name: Label for people reading the file.
         """
         with self._lock:
             self._events.append(
@@ -102,50 +92,46 @@ class CheckpointStore:
 
     @property
     def meta(self) -> dict:
-        """A copy of the free-form metadata stored alongside the events.
-
-        Used to record what the events *mean* — e.g. ``SurveyRunner`` stores
-        a fingerprint of the survey geometry so a resume against a changed
-        plan is caught instead of trusting stale pass indices.
-        """
+        """Copy of the run-level metadata."""
         with self._lock:
             return dict(self._meta)
 
     def set_meta(self, key: str, value: Any) -> None:
-        """Store a JSON-serializable metadata value and persist to disk.
+        """Store one metadata value and save.
 
         Args:
-            key: Metadata key.
-            value: JSON-serializable value.
+            key: Metadata name.
+            value: Any value that JSON can hold.
         """
         with self._lock:
             self._meta[key] = value
             self._write()
 
     def is_complete(self, event_id: int) -> bool:
-        """Check if event_id has already been marked complete.
+        """Check whether an event has been recorded as complete.
 
         Args:
-            event_id: Event identifier to check.
+            event_id: Identifier of the event.
 
         Returns:
-            True if the event has been marked complete, False otherwise.
+            True if it has.
         """
         return any(e["id"] == event_id for e in self._events)
 
     def last_completed(self) -> Optional[int]:
-        """Return the highest event_id marked complete, or None if none exist.
+        """Return the highest completed event ID.
+
+        Lower IDs are not necessarily complete; use `is_complete()` for those.
 
         Returns:
-            The maximum event_id that has been marked complete, or None if
-            no events have been completed.
+            The ID, or None if nothing has completed.
         """
         if not self._events:
             return None
         return max(e["id"] for e in self._events)
 
     def clear(self) -> None:
-        """Forget all checkpoint state, moving the file aside rather than deleting it."""
+        """Forget all events and metadata, and rename the file to `.bak`."""
         with self._lock:
             self._events = []
             self._meta = {}
@@ -154,7 +140,14 @@ class CheckpointStore:
                 logger.warning("Checkpoint cleared; the previous one was moved to %s", kept)
 
     def _set_aside(self, kind: str) -> Path:
-        """Rename the checkpoint file to a timestamped sibling; return its new path."""
+        """Rename the checkpoint file without overwriting an earlier one.
+
+        Args:
+            kind: Suffix for the new name, `"bak"` or `"corrupt"`.
+
+        Returns:
+            The new path.
+        """
         stamp = time.strftime("%Y%m%d-%H%M%S")
         target = self._path.with_name(f"{self._path.name}.{stamp}.{kind}")
         n = 1
@@ -165,7 +158,7 @@ class CheckpointStore:
         return target
 
     def _write(self) -> None:
-        """Write checkpoint state to disk atomically and durably via tmp + fsync + rename."""
+        """Save the current state atomically. The caller must hold the lock."""
         tmp = self._path.with_name(self._path.name + ".tmp")
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp, "w") as f:

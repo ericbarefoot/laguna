@@ -9,7 +9,6 @@ Add entries under `[Unreleased]` as you work; `scripts/bump_version.py` moves
 them into a dated release section when you cut a version.
 
 ## [Unreleased]
-
 ### Added
 - **`examples/tutorial_full_experiment.ipynb`**, a tutorial that bench-tests each subsystem on its own and then runs
   them together on one schedule. It runs without hardware by default (`simulate=True`). It replaces the copy at
@@ -55,6 +54,12 @@ them into a dated release section when you cut a version.
   See `docs/subsystems/camera.md`.
 
 ### Changed
+- **The docs restart from scratch.** The previous pages are on the `archive/docs-pre-rework` branch, and `docs/` now
+  holds a new site: getting started, tutorials, guides, operating manual, cheatsheets and a generated API reference.
+  `make docs-build` now also fails on a page that is missing from the site navigation.
+- **The docs site is built with Zensical instead of Material for MkDocs**, whose support ends on 5 May 2027. The site
+  takes Zensical's default look. Re-run `make docs-install`, then use the same `make docs-serve` and `make docs-build`.
+  The build goes through `scripts/build_docs.py`, which adds nav and docstring checks that Zensical does not have yet.
 - **`rearm()` now lands in `PAUSED`, not `RUNNING`.** An estop freezes the clock and stops the scheduler, and
   `rearm()` restarts neither, so it used to report `RUNNING` while the rig collected nothing (most visibly after an
   estop during a `resume_lag_s` spin-up). Call `lab.resume()` afterwards: it runs any spin-up lag with the clock

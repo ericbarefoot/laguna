@@ -1,26 +1,9 @@
-"""LMI Gocator 2690 line-profile scanner subsystem.
+"""Gocator laser scanner subsystem.
 
-Encoderless operation: the gantry moves the sensor at a constant commanded
-velocity and we bracket the pass with a software trigger. The sensor does its
-own surface generation and returns a correctly-Y-scaled 3D surface, using the
-travel speed we configure via ``GoTransform_SetSpeed``.
-
-The configuration recipe (confirmed on hardware 2026-07-30, first via the
-sensor's web UI):
-
-1. Travel speed (mm/s) = the gantry's commanded feed rate.
-2. Trigger source = ``GO_TRIGGER_TIME`` — profiles fire on the internal clock.
-3. Surface generation type = ``FIXED_LENGTH``, sized to the travel distance.
-4. Fixed-length start trigger = ``SOFTWARE``.
-5. Start gantry motion, wait for constant velocity, fire the software
-   trigger, then receive one surface per pass.
-
-Unlike the OD2000/WTT12L rangefinders (which reach the lab network through a
-Pi-side AL1342 IO-Link master), the Gocator is a plain Ethernet device on the
-laguna PC's own network — no SSH, no deployed scripts, no MQTT.
-
-See ``docs/subsystems/scanner.md`` for usage and
-``docs/archive/gocator/`` for SDK/manual reference notes.
+The sensor connects to the lab computer by Ethernet and has no encoder. A
+surface scan relies on the gantry moving at a known, constant speed: the
+gantry starts, a software trigger starts the capture, and the sensor spaces
+rows by the travel speed it was given.
 """
 
 from __future__ import annotations
@@ -89,70 +72,50 @@ _START_TRIGGERS = {0: "sequential", 1: "digital", 2: "software"}
 
 
 class ScanNotPossibleError(RuntimeError):
-    """A scheduled scan could not run at all.
+    """A scan cannot run, because of the configuration or the connections.
 
-    Raised rather than skipped. An experiment that quietly stops collecting
-    topography produces an incomplete record of conditions nobody can
-    reconstruct afterwards — missing data is as bad as a stationary gantry.
-    ``experiment.runner`` escalates this to a lab-wide pause, so the cause
-    can be fixed and the run resumed rather than continuing with a hole in
-    the data.
+    Raised before any motion, so that missing data is noticed at once.
     """
 
 
 class GocatorScanner(GocatorSettingsMixin):
-    """Gocator 2690 surface scanner, shaped as a FlumeLab subsystem.
+    """LMI Gocator line scanner.
 
-    Attaches to ``FlumeLab`` like any other subsystem (``lab.add(scanner)`` →
-    ``lab.gocator``), exposing the same ``connect()``/``disconnect()``/
-    ``get_status()`` trio as ``laguna.weir`` and the rangefinders.
+    `acquire()` and `scan_with_gantry()` move the gantry and return a
+    `SurfaceScan`. `scan()` and `scan_profile()` capture without moving anything.
 
-    Args:
-        config: Dict with keys:
-            mode: "surface" (default) or "profile". Surface mode is the
-                encoderless gantry-pass recipe described below. Profile
-                mode captures a single stationary instantaneous exposure
-                (see scan_profile()) — no gantry motion, no travel scaling.
-            ip: Sensor IP address (e.g. "192.168.1.10").
-            travel_speed_mm_s: Assumed constant gantry velocity, mm/s. This
-                is what scales the Y axis — it must match the actual feed
-                rate used during the pass or the scan is distorted along
-                travel. Written to sensor flash, so it is only pushed when
-                it differs from what the sensor already holds.
-            frame_rate_hz: Profile trigger rate. Omit (or null) to leave
-                whatever frame-rate mode/rate the sensor already has
-                (its factory default is max-frame-rate mode, but a prior
-                configure() call that set an explicit rate disables that
-                mode in sensor flash — omitting frame_rate_hz afterward
-                does NOT re-enable it). To explicitly request the sensor's
-                current maximum regardless of prior state, use
-                frame_rate_max instead.
-            frame_rate_max: If true, explicitly enable max-frame-rate mode
-                and use whatever rate the sensor reports after flushing —
-                mutually exclusive with frame_rate_hz. The achievable max
-                is dynamic (depends on FOV/exposure/uniform spacing, and
-                even on whether max-frame-rate mode itself is enabled — see
-                docs/subsystems/scanner.md), so this reads it back live
-                rather than assuming a fixed number.
-            exposure_us: Optional laser exposure in microseconds.
-            fixed_length_mm: Surface length along travel, mm. Should cover
-                the intended scan distance.
-            uniform_spacing: X-axis resampling, which also selects the
-                message type: True gives a resampled UNIFORM_SURFACE
-                heightmap (Z only, X implied by index), False gives a
-                SURFACE_POINT_CLOUD with an explicit (x, y, z) per point at
-                native non-uniform X spacing. Leaving it unset keeps
-                whatever the sensor is configured with. See configure().
-            data_capacity_bytes: Optional GoSystem receive-buffer size.
-            sdk_lib_dir: Directory holding libGoSdk.so/libkApi.so. Falls back
-                to $LAGUNA_GOSDK_LIB_DIR and conventional locations.
-            output_dir: Where save_scan() writes by default.
+    A pause, stop or estop discards a surface that is still being captured,
+    because a pass cut short is distorted. The gantry is halted separately.
+
+    Attributes:
+        subsystem_name: `"gocator"`.
     """
 
     subsystem_name = "gocator"
 
     def __init__(self, config: Dict[str, Any]):
-        """Initialize the Gocator scanner from a config dict."""
+        """Configure the scanner without connecting.
+
+        Args:
+            config: The `gocator` config section. Main keys:
+
+                - `ip`: sensor address.
+                - `mode`: `surface` or `profile`.
+                - `travel_speed_mm_s`, `frame_rate_hz`, `frame_rate_max`,
+                  `exposure_us`, `fixed_length_mm`, `uniform_spacing`,
+                  `active_area`, `subsampling`, `spacing_interval`, `filters`: see
+                  `configure()`.
+                - `mounting`: see `SensorMounting`.
+                - `scan`: defaults for `acquire()` and `scan_with_gantry()`.
+                - `trigger_delay_s`: measured delay before the gantry moves, 0 to 1 s.
+                - `output_dir`: folder for saved scans.
+                - `sdk_lib_dir`: folder with the SDK libraries.
+                - `data_capacity_bytes`: size of the SDK's data buffer.
+                - `simulated`: True to return synthetic data.
+
+        Raises:
+            ValueError: If the mode, the mounting or the trigger delay is invalid.
+        """
         self._mode = config.get("mode", "surface")
         if self._mode not in ("surface", "profile"):
             raise ValueError(
@@ -206,32 +169,18 @@ class GocatorScanner(GocatorSettingsMixin):
 
     @property
     def trigger_delay_s(self) -> float:
-        """Extra delay before a gantry pass's trigger, seconds (``gocator.trigger_delay_s``)."""
+        """Extra wait before the trigger of a gantry pass, in seconds."""
         return self._trigger_delay_s
 
     @property
     def configured_feed_rate_mm_s(self) -> Optional[float]:
-        """Feed rate from the ``gocator.scan:`` config block, or None if unset.
-
-        What ``acquire()`` falls back to when a caller gives no
-        ``feed_rate_mm_s``; ``SurveyRunner`` reads it so a pass with no speed
-        of its own plans (e.g. the tile ramp lead-in) around the same rate the
-        scan will actually use.
-        """
+        """Feed rate from the `scan` config, in mm/s, or None."""
         rate = (self._scan_spec or {}).get("feed_rate_mm_s")
         return None if rate is None else float(rate)
 
     @property
     def mounting(self) -> SensorMounting:
-        """How this sensor sits on the gantry (from ``gocator.mounting`` config).
-
-        The single authoritative rotation between sensor and gantry axes —
-        see :mod:`laguna.scanner.mounting`. Callers that need to convert a
-        sensor-frame delta into gantry directions themselves (e.g.
-        ``SurveyRunner``'s edge-align path) should use this rather than
-        ``frames.instruments.gocator``'s mount, which is deliberately kept
-        translation-only (see ``orient_scan()``'s double-rotation guard).
-        """
+        """How the sensor's axes map to the gantry's."""
         return self._mounting
 
     # ------------------------------------------------------------------
@@ -239,13 +188,11 @@ class GocatorScanner(GocatorSettingsMixin):
     # ------------------------------------------------------------------
 
     def connect(self) -> bool:
-        """Load the SDK, find the sensor by IP, and open the control channel.
+        """Load the SDK and connect to the sensor. Does nothing if connected.
 
         Returns:
-            True on success. False (with a logged warning) if the SDK
-            libraries are missing or the sensor can't be reached — matching
-            the other subsystems' non-raising connect() contract so
-            ``lab.connect_all()`` can carry on.
+            True if connected. False if the SDK is missing or the sensor cannot be
+            reached; the reason is logged.
         """
         if self._is_connected:
             return True
@@ -298,7 +245,7 @@ class GocatorScanner(GocatorSettingsMixin):
             return False
 
     def disconnect(self) -> None:
-        """Stop acquisition if running, then release SDK handles."""
+        """Stop any acquisition and release the SDK. Errors are only logged."""
         if self._is_running:
             try:
                 self._end_acquisition()
@@ -313,7 +260,7 @@ class GocatorScanner(GocatorSettingsMixin):
         logger.info("Disconnected from Gocator")
 
     def _teardown(self) -> None:
-        """Destroy SDK objects in reverse construction order, best-effort."""
+        """Release the SDK handles and mark the scanner disconnected."""
         if self._lib:
             for handle_attr in ("_system", "_api"):
                 handle = getattr(self, handle_attr)
@@ -331,13 +278,13 @@ class GocatorScanner(GocatorSettingsMixin):
         self._unflushed = False
 
     def get_status(self) -> Dict[str, Any]:
-        """Return connection/config state. Reads live values when connected.
+        """Report the scanner's state and, when connected, the sensor's settings.
 
-        Refreshes the SDK's cached configuration first (see
-        :meth:`~laguna.scanner.settings.GocatorSettingsMixin.refresh`), so
-        the ``sensor_*`` fields reflect the sensor rather than its state at
-        connect() time. Skipped while acquiring, so polling this mid-scan is
-        safe.
+        Returns:
+            Dict with the connection and acquisition state, the scan count, the
+            settings in use and the metadata of the last scan. When connected, keys
+            that start with `sensor_` hold live values. If they could not be read,
+            `status_read_error` says why.
         """
         status: Dict[str, Any] = {
             "is_connected": self._is_connected,
@@ -428,10 +375,11 @@ class GocatorScanner(GocatorSettingsMixin):
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """Enable the data channel and start acquisition.
+        """Open the data channel and wait for a trigger.
 
-        The sensor now runs, but no surface is generated until :meth:`trigger`
-        fires the software start trigger.
+        Raises:
+            RuntimeError: If not connected.
+            GoSdkError: If the sensor refuses.
         """
         lib = self._require_connected()
         lib.call("GoSystem_EnableData", self._system, _g.kBool(_g.kTRUE))
@@ -440,10 +388,11 @@ class GocatorScanner(GocatorSettingsMixin):
         logger.info("Gocator acquisition started (awaiting software trigger)")
 
     def trigger(self) -> None:
-        """Fire the software start trigger, beginning one fixed-length surface.
+        """Fire the software trigger.
 
-        Call this once the gantry has reached constant velocity — the sensor
-        starts accumulating profiles immediately.
+        Raises:
+            RuntimeError: If not connected, or if `start()` was not called.
+            GoSdkError: If the sensor refuses.
         """
         lib = self._require_connected()
         if not self._is_running:
@@ -456,12 +405,9 @@ class GocatorScanner(GocatorSettingsMixin):
     # ------------------------------------------------------------------
 
     def _end_acquisition(self) -> None:
-        """Close the data channel after a scan that completed normally.
+        """Close the data channel after a finished scan.
 
-        Deliberately separate from the safety verbs: those exist to report
-        that data was THROWN AWAY, and a normal completion has thrown away
-        nothing. Sharing one method made every successful scan log a discard,
-        which would drown the real ones in the event log.
+        Does nothing if no acquisition is running. Errors are only logged.
         """
         if not self._is_running:
             return
@@ -474,20 +420,11 @@ class GocatorScanner(GocatorSettingsMixin):
             self._is_running = False
 
     def _abort_acquisition(self) -> Optional[str]:
-        """Stop acquiring and discard anything part-captured.
+        """Cut an acquisition short for a safety verb. Never raises.
 
-        A surface captured across a decelerating pass is quietly wrong rather
-        than obviously broken: Y spacing is travel_speed / frame_rate, which
-        assumes constant velocity, so the travel axis comes out distorted.
-
-        Returns a note naming the discard when one happened, because the
-        caller writes it to the experiment event log. Silently missing scan
-        data can invalidate a whole experiment — an analyst has to be able to
-        see that a scan was attempted and thrown away, not just find a gap.
-
-        Never raises, and deliberately does NOT go through
-        _require_connected(): a safety verb that needs the hardware to be
-        reachable is no use in the situation it exists for.
+        Returns:
+            A note that a partial surface was discarded, or None if no acquisition was
+            running.
         """
         if not self._is_running:
             return None
@@ -508,23 +445,35 @@ class GocatorScanner(GocatorSettingsMixin):
         return note
 
     def pause(self) -> Optional[str]:
-        """Abort any in-flight scan and discard the partial surface."""
+        """Discard any surface being captured.
+
+        Returns:
+            A note about discarded data, otherwise None.
+        """
         return self._abort_acquisition()
 
     def resume(self) -> Optional[str]:
-        """Nothing to restore — the discarded scan is not resumable.
+        """Do nothing. A discarded scan is not repeated.
 
-        Acquisition restarts on the next scan(), which re-triggers from a
-        known start rather than splicing onto an aborted pass.
+        Returns:
+            None.
         """
         return None
 
     def stop(self) -> Optional[str]:
-        """End cleanly: stop acquiring, discarding anything part-captured."""
+        """Discard any surface being captured.
+
+        Returns:
+            A note about discarded data, otherwise None.
+        """
         return self._abort_acquisition()
 
     def estop(self) -> Optional[str]:
-        """Same as stop: there is no harder halt available to a passive sensor."""
+        """Discard any surface being captured.
+
+        Returns:
+            A note about discarded data, otherwise None.
+        """
         return self._abort_acquisition()
 
     def receive_surface(
@@ -532,22 +481,18 @@ class GocatorScanner(GocatorSettingsMixin):
         timeout_s: float = DEFAULT_RECEIVE_TIMEOUT_S,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SurfaceScan:
-        """Poll the data channel until a surface message arrives.
-
-        Drains stamp/intensity/profile messages, returning as soon as a
-        ``UNIFORM_SURFACE`` or ``SURFACE_POINT_CLOUD`` message is found.
+        """Wait for the next surface.
 
         Args:
-            timeout_s: Total wall-clock budget for receiving a surface.
-            metadata: Extra context merged into the result's metadata.
+            timeout_s: Longest wait in seconds.
+            metadata: Extra metadata to store with the scan.
 
         Returns:
-            The converted :class:`SurfaceScan`.
+            The scan.
 
         Raises:
-            RuntimeError: If not started.
-            TimeoutError: If no surface message arrives within `timeout_s`.
-            GoSdkError: On a non-timeout SDK failure.
+            RuntimeError: If not connected, or if `start()` was not called.
+            TimeoutError: If no surface arrives in time.
         """
         lib = self._require_connected()
         if not self._is_running:
@@ -593,10 +538,15 @@ class GocatorScanner(GocatorSettingsMixin):
         stamps: Dict[str, Any],
         metadata: Optional[Dict[str, Any]],
     ) -> Optional[SurfaceScan]:
-        """Scan one GoDataSet for a surface message, harvesting stamps too.
+        """Take the first surface from a batch of SDK messages.
 
-        Returns None when the dataset holds no surface (stamps/intensity
-        only), signalling the caller to keep polling.
+        Args:
+            dataset: SDK dataset handle.
+            stamps: Time and frame details collected so far. Updated in place.
+            metadata: Extra metadata to store.
+
+        Returns:
+            The scan, or None if the batch holds no surface.
         """
         lib = self._lib
         assert lib is not None
@@ -637,7 +587,15 @@ class GocatorScanner(GocatorSettingsMixin):
         return None
 
     def _read_first_stamp(self, msg) -> Dict[str, Any]:
-        """Pull frame/time info from the first stamp in a stamp message."""
+        """Read the time and frame number from a stamp message.
+
+        Args:
+            msg: Handle of a stamp message.
+
+        Returns:
+            Dict with `frame_index`, `timestamp_us` and `ptp_time_us` (µs). Empty if
+            it cannot be read.
+        """
         lib = self._lib
         assert lib is not None
         try:
@@ -662,22 +620,18 @@ class GocatorScanner(GocatorSettingsMixin):
         timeout_s: float = DEFAULT_RECEIVE_TIMEOUT_S,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> GocatorProfile:
-        """Poll the data channel until a profile message arrives.
-
-        Mirrors :meth:`receive_surface`, but for a single instantaneous
-        exposure instead of a gantry-timed pass — see :meth:`scan_profile`.
+        """Wait for the next profile.
 
         Args:
-            timeout_s: Total wall-clock budget for receiving a profile.
-            metadata: Extra context merged into the result's metadata.
+            timeout_s: Longest wait in seconds.
+            metadata: Extra metadata to store with the profile.
 
         Returns:
-            The converted :class:`GocatorProfile`.
+            The profile.
 
         Raises:
-            RuntimeError: If not started.
-            TimeoutError: If no profile message arrives within `timeout_s`.
-            GoSdkError: On a non-timeout SDK failure.
+            RuntimeError: If not connected, or if `start()` was not called.
+            TimeoutError: If no profile arrives in time.
         """
         lib = self._require_connected()
         if not self._is_running:
@@ -722,10 +676,15 @@ class GocatorScanner(GocatorSettingsMixin):
         stamps: Dict[str, Any],
         metadata: Optional[Dict[str, Any]],
     ) -> Optional[GocatorProfile]:
-        """Scan one GoDataSet for a profile message, harvesting stamps too.
+        """Take the first profile from a batch of SDK messages.
 
-        Returns None when the dataset holds no profile (stamps only),
-        signalling the caller to keep polling. Mirrors :meth:`_extract_surface`.
+        Args:
+            dataset: SDK dataset handle.
+            stamps: Time and frame details collected so far. Updated in place.
+            metadata: Extra metadata to store.
+
+        Returns:
+            The profile, or None if the batch holds no profile.
         """
         lib = self._lib
         assert lib is not None
@@ -772,23 +731,24 @@ class GocatorScanner(GocatorSettingsMixin):
         metadata: Optional[Dict[str, Any]] = None,
         configure: bool = True,
     ) -> SurfaceScan:
-        """Run one standalone surface scan: configure, start, trigger, receive.
+        """Capture one surface without moving the gantry.
 
-        This does **not** move the gantry — motion must already be underway
-        (or the target moving) when this is called, since the software
-        trigger fires immediately. Use :meth:`scan_with_gantry` to have the
-        move coordinated for you.
+        The trigger fires at once, so the sensor or the target must already be moving.
+        Use `scan_with_gantry()` for a coordinated pass. The scan is not saved.
 
         Args:
-            timeout_s: Receive budget. Defaults to the time the configured
-                fixed length takes at the configured travel speed, plus 50%
-                headroom and a 5 s floor.
-            metadata: Extra context merged into the result metadata.
-            configure: Apply :meth:`configure` first. Pass False if you've
-                already configured and want to avoid re-touching settings.
+            timeout_s: Longest wait in seconds. By default 1.5 times the expected
+                duration.
+            metadata: Extra metadata to store with the scan.
+            configure: If True, apply the current settings first. The mode stays as it
+                was last set, and must be `surface`.
 
         Returns:
-            The captured :class:`SurfaceScan`.
+            The scan.
+
+        Raises:
+            RuntimeError: If not connected.
+            TimeoutError: If no surface arrives in time.
         """
         if configure:
             self.configure()
@@ -810,7 +770,12 @@ class GocatorScanner(GocatorSettingsMixin):
                     logger.warning("Error stopping after scan: %s", e)
 
     def _default_timeout_s(self) -> float:
-        """Time for the configured length at the configured speed, +50%."""
+        """Work out how long to wait for a surface.
+
+        Returns:
+            1.5 times the expected duration and at least 5 s, or 20 s if the length or
+            the speed is not known.
+        """
         if self._fixed_length_mm and self._travel_speed_mm_s:
             travel_s = float(self._fixed_length_mm) / float(self._travel_speed_mm_s)
             return max(5.0, travel_s * 1.5)
@@ -822,23 +787,24 @@ class GocatorScanner(GocatorSettingsMixin):
         metadata: Optional[Dict[str, Any]] = None,
         configure: bool = True,
     ) -> GocatorProfile:
-        """Capture one stationary profile: configure, start, trigger, receive.
+        """Capture one laser line. Nothing needs to move.
 
-        Unlike :meth:`scan`/:meth:`scan_with_gantry`, this commands no
-        gantry motion at all — a profile is a single instantaneous exposure,
-        so there is no travel to coordinate.
+        Warning:
+            With `configure` True, this leaves the scanner in profile mode. Call
+            `configure(mode="surface")` before the next surface scan or survey.
 
         Args:
-            timeout_s: Receive budget. Defaults to
-                :data:`DEFAULT_RECEIVE_TIMEOUT_S` — there is no travel
-                distance/speed to derive a tighter budget from.
-            metadata: Extra context merged into the result metadata.
-            configure: Apply :meth:`configure` (with ``mode="profile"``)
-                first. Pass False if you've already configured and want to
-                avoid re-touching settings.
+            timeout_s: Longest wait in seconds.
+            metadata: Extra metadata to store, such as `gantry_position`, which
+                `orient_gocator_profile()` reads.
+            configure: If True, switch the sensor to profile mode first.
 
         Returns:
-            The captured :class:`GocatorProfile`.
+            The profile.
+
+        Raises:
+            RuntimeError: If not connected.
+            TimeoutError: If no profile arrives in time.
         """
         if configure:
             self.configure(mode="profile")
@@ -872,104 +838,43 @@ class GocatorScanner(GocatorSettingsMixin):
         trigger_delay_s: Optional[float] = None,
         capture_end_mm: Optional[float] = None,
     ) -> SurfaceScan:
-        """Coordinate a gantry pass and a triggered surface capture.
+        """Move one gantry axis and scan along the way.
 
-        Configures the sensor's travel speed to match `feed_rate_mm_s`
-        (that match is what makes the Y axis correct), starts a non-blocking
-        single-axis move, waits `settle_s` for the axis to come off its
-        acceleration ramp, fires the software trigger, and receives the
-        surface.
+        The gantry is reserved until the scan is done. The sensor is set to the same
+        speed as the gantry. The scan is returned and not saved.
 
-        Starts the pass with ``gantry.begin_scan_move()`` rather than
-        ``gantry.move_to()``: the trigger has to fire *while* the axis is
-        mid-move, so the move must be a plain non-blocking single-axis
-        ``BMT``, not the coordinated gcode path. ``begin_scan_move()`` still
-        fence-checks the straight pass from the live position and refuses
-        under safe_mode or a halt, exactly like ``move_to()``; a halt during
-        the settle delay skips the trigger.
+        Values that are not given come from the `scan` config.
 
-        A caller that commanded this move from further back than where it
-        actually wants the surface anchored — a ramp lead-in, so the axis is
-        already at `feed_rate_mm_s` rather than still accelerating when it
-        crosses the region it cares about — should pass `cruise_start_mm`
-        for that true starting point. Without one, `settle_s` is a blind
-        guess uncorrelated with the axis's actual ramp kinematics, and the
-        recorded surface ends up anchored to wherever the axis happened to
-        be *before* motion was even commanded — the mechanism behind the
-        travel-direction seam described in issue #58. ``Tile``/
-        ``SurveyRunner`` (see `laguna.survey`) already do this; prefer that
-        path over calling this method directly when the seam matters.
+        Warning:
+            This moves the gantry.
 
         Args:
-            gantry: A connected GantryController.
-            axis: Configured axis *name*, e.g. "X" or "Y".
-            end_mm: Absolute target position, real mm.
-            feed_rate_mm_s: Constant slew speed, mm/s — also written to the
-                sensor as travel speed.
-            settle_s: Delay between commanding motion and triggering, to skip
-                the acceleration ramp. Increase if the leading edge of scans
-                looks compressed along Y. When `cruise_start_mm` is also
-                given, this should be the time to cover the lead-in at
-                `feed_rate_mm_s` (``laguna.robot.macron.commands.ramp_time_s``
-                computed from the same accel/feed-rate pair as the lead-in
-                distance) rather than an independent guess.
-            fixed_length_mm: Surface length to configure on the sensor, mm.
-                Defaults to None, meaning: derive it from `end_mm` and where
-                capture starts (``abs(end_mm - start)``, where start is
-                `cruise_start_mm` if given, else the axis's live position),
-                so the sensor's capture window matches this call's commanded
-                move by construction — it does *not* fall back to a
-                previously-configured ``gocator.fixed_length_mm`` that could
-                silently be scanning a different distance than `end_mm`
-                implies. Pass an explicit value to deliberately scan only
-                part of a longer traverse; a mismatch against the derived
-                distance is logged as a warning, not rejected, since that
-                may be exactly what's wanted.
-            metadata: Extra context merged into the result's metadata.
-            timeout_s: Receive budget in seconds. Defaults to computed value
-                based on configured fixed length and travel speed.
-            cruise_start_mm: The true starting position to record as
-                ``scan.metadata["gantry_start_mm"]`` — the point dead
-                reckoning should anchor to — when it differs from wherever
-                the axis physically is right now (e.g. because motion was
-                commanded from a ramp lead-in behind it). None (the default)
-                keeps today's behavior: the live pre-motion position is
-                used, under both ``gantry_start_mm`` and
-                ``ramp_start_measured_mm``.
-
-            trigger_delay_s: Extra wait added to `settle_s` before the
-                trigger, for the measured time between *commanding* the move
-                and the axis actually *moving*. Without it the trigger fires
-                that much too early, the surface is anchored to a point the
-                axis hasn't reached yet, and every scan is displaced along
-                the travel direction by ``feed_rate * delay`` — in opposite
-                directions for forward and reverse passes, which is the
-                residual forward/reverse seam. None (the default) uses the
-                configured ``gocator.trigger_delay_s`` (0.0 unless
-                calibrated).
-            capture_end_mm: Where the surface should end, when that is short
-                of `end_mm` — the lead-out. The sensor writes rows at a fixed
-                spacing assuming constant speed, so a capture window that
-                reaches into the axis's final deceleration misplaces those
-                rows. Commanding the move to `end_mm`, past the region of
-                interest by one ramp, and capturing only to `capture_end_mm`
-                keeps every captured row in the constant-speed stretch. The
-                capture length is ``|capture_end_mm - start|`` (so
-                `fixed_length_mm` should be left to follow it), and
-                ``gantry_end_mm`` in the metadata is this point, since that
-                is where the surface ends; ``gantry_stop_mm`` records where
-                the axis was sent. None (the default) captures to `end_mm`.
+            gantry: Connected gantry.
+            axis: Gantry axis to move.
+            end_mm: Position to move to, in mm.
+            feed_rate_mm_s: Speed in mm/s.
+            settle_s: Wait between commanding the move and triggering, in seconds, so
+                the axis can reach its speed. Defaults to 0.5 s.
+            fixed_length_mm: Length to capture, in mm. By default the distance from
+                the start of capture to its end.
+            metadata: Extra metadata to store with the scan.
+            timeout_s: Longest wait for the surface, in seconds.
+            cruise_start_mm: Position where the axis reaches its speed and capture
+                begins, in mm. Give this when the move starts further back. By default
+                the scan is taken to begin at the current position, which ignores the
+                distance covered while speeding up.
+            trigger_delay_s: Measured delay before the axis starts to move, in
+                seconds, 0 to 1. Added to `settle_s`. Defaults to the configured value.
+            capture_end_mm: Position where capture ends, in mm, if the move goes on
+                past it to slow down.
 
         Returns:
-            The captured :class:`SurfaceScan`, with gantry context in
-            metadata.
+            The scan, with gantry positions in its metadata.
 
         Raises:
-            RuntimeError: If not connected.
-            ValueError: If `axis` isn't a configured axis on this gantry.
-            SnapMotionError: If the gantry's safe_mode blocks the move.
-            FenceViolation: If the pass would enter an exclusion zone.
-            MotionHalted: If the gantry is halted, or halts before the trigger.
+            ValueError: If the trigger delay is out of range.
+            ScanNotPossibleError: If the axis, end or speed is missing.
+            TimeoutError: If no surface arrives in time.
         """
         # Fall back to the configured scan spec for anything not given, so
         # a rig configured once in file can scan without repeating itself —
@@ -1024,7 +929,27 @@ class GocatorScanner(GocatorSettingsMixin):
         trigger_delay_s: float = 0.0,
         capture_end_mm: Optional[float] = None,
     ) -> SurfaceScan:
-        """Body of scan_with_gantry(), with the gantry already held."""
+        """Run a coordinated pass. The gantry must already be reserved.
+
+        Warning:
+            This moves the gantry.
+
+        Args:
+            gantry: Connected gantry.
+            axis: Gantry axis to move.
+            end_mm: Position to move to, in mm.
+            feed_rate_mm_s: Speed in mm/s.
+            settle_s: Wait before the trigger, in seconds.
+            fixed_length_mm: Length to capture, in mm, or None to work it out.
+            metadata: Extra metadata to store.
+            timeout_s: Longest wait for the surface, in seconds.
+            cruise_start_mm: Position where capture begins, in mm.
+            trigger_delay_s: Extra wait before the trigger, in seconds.
+            capture_end_mm: Position where capture ends, in mm.
+
+        Returns:
+            The scan.
+        """
         handle = gantry.axis(axis)
 
         start_mm = None
@@ -1137,17 +1062,15 @@ class GocatorScanner(GocatorSettingsMixin):
 
     @staticmethod
     def _resync_gantry_after_pass(gantry, handle, axis: str) -> None:
-        """Wait for the pass's move to finish, then resync the gantry's position cache.
+        """Wait for the axis to stop, then update the gantry's planned position.
 
-        The pass moves the axis directly (``begin_scan_move``), bypassing the
-        G-code executor that normally keeps the gantry's planning position in
-        step with hardware. Left alone, the next ``move_to()`` would plan from
-        the pre-scan position — no-opping a move back to the start, and
-        fence-checking the wrong path. The surface can also complete before
-        the axis has stopped, so wait first: a resync mid-deceleration would
-        record a position the axis is still moving away from. Never raises —
-        this runs in a ``finally``, and a failure here must not mask the
-        scan's own result or error.
+        The scan moves the axis directly, so the gantry would otherwise plan its next
+        move from an old position. Never raises; problems are logged.
+
+        Args:
+            gantry: The gantry.
+            handle: Handle of the axis that moved.
+            axis: Its name.
         """
         try:
             if not poll_until_move_finished(handle.is_move_finished, predicted_s=0.0):
@@ -1165,41 +1088,45 @@ class GocatorScanner(GocatorSettingsMixin):
     def acquire(
         self, gantry: Optional["GantryController"] = None, **overrides: Any
     ) -> Optional[Any]:
-        """Run one configured acquisition — a zero-argument scheduler entry point.
+        """Run the scan described in the config and save it.
 
-        Dispatches on ``self.mode``: surface mode runs the gantry-coordinated
-        pass this method has always run (see :meth:`_acquire_surface`);
-        profile mode runs a stationary single-exposure capture (see
-        :meth:`_acquire_profile`), which needs no gantry at all.
+        In surface mode this is a coordinated pass. In profile mode it is one laser
+        line. Files are written only if `formats` is set.
+
+        Warning:
+            In surface mode this moves the gantry.
 
         Args:
-            gantry: A connected GantryController. Required in surface mode
-                (a coordinated pass needs one); ignored in profile mode,
-                which commands no motion.
-            **overrides: Per-call overrides of the configured scan spec.
+            gantry: Connected gantry. Needed in surface mode.
+            **overrides: Values to use in place of the `scan` config: `axis`, `end_mm`,
+                `feed_rate_mm_s`, `settle_s`, `cruise_start_mm`, `trigger_delay_s`,
+                `capture_end_mm`, `formats`, and `return_to_start` to move the axis
+                back afterwards.
 
         Returns:
-            The captured :class:`SurfaceScan` (surface mode) or
-            :class:`GocatorProfile` (profile mode).
+            A `SurfaceScan` or a `GocatorProfile`.
 
         Raises:
-            ScanNotPossibleError: If the acquisition cannot run at all — see
-                :meth:`_acquire_surface`/:meth:`_acquire_profile` for the
-                mode-specific reasons. The runner escalates this to a
-                lab-wide pause rather than skipping the acquisition, because
-                an experiment that quietly stops collecting data leaves a
-                hole nobody can reconstruct.
+            ScanNotPossibleError: If the scan is not fully described, or if the
+                scanner or the gantry is missing.
+            TimeoutError: If no data arrives in time.
         """
         if self._mode == "profile":
             return self._acquire_profile(**overrides)
         return self._acquire_surface(gantry, **overrides)
 
     def _acquire_profile(self, **overrides: Any) -> GocatorProfile:
-        """Body of ``acquire()`` for profile mode — stationary, no gantry.
+        """Capture one profile and save it if formats are set.
 
-        The spec comes from the ``gocator.scan:`` config block, but only
-        ``formats`` is meaningful here (profile capture needs no
-        axis/end_mm/feed_rate_mm_s — there's no travel to coordinate).
+        Args:
+            **overrides: Values to use in place of the `scan` config. Only `formats`
+                has an effect.
+
+        Returns:
+            The profile.
+
+        Raises:
+            ScanNotPossibleError: If not connected.
         """
         spec = dict(self._scan_spec or {})
         spec.update(overrides)
@@ -1219,35 +1146,21 @@ class GocatorScanner(GocatorSettingsMixin):
     def _acquire_surface(
         self, gantry: Optional["GantryController"] = None, **overrides: Any
     ) -> SurfaceScan:
-        """Body of ``acquire()`` for surface mode — the gantry-coordinated pass.
+        """Run one coordinated pass and save it if formats are set.
 
-        ``scan_with_gantry()`` needs four arguments including a gantry handle,
-        so it cannot be handed to ``Scheduler.repeat(action=...)`` or to
-        ``experiment.schedule_action``. This closes over a scan spec
-        from config instead, so a Gocator pass can be scheduled exactly like a
-        camera capture.
-
-        The spec comes from the ``gocator.scan:`` config block — ``axis``,
-        ``end_mm``, ``feed_rate_mm_s``, and optionally ``settle_s``,
-        ``return_to_start`` and ``formats`` — with any of them overridable
-        per call.
+        Warning:
+            This moves the gantry.
 
         Args:
-            gantry: A connected GantryController. Required for a coordinated
-                pass; without one this raises rather than silently triggering
-                on a stationary gantry, which would produce a surface with no
-                travel at all.
-            **overrides: Per-call overrides of the configured scan spec.
+            gantry: Connected gantry.
+            **overrides: See `acquire()`.
 
         Returns:
-            The captured SurfaceScan.
+            The scan.
 
         Raises:
-            ScanNotPossibleError: If the scan cannot run at all — no spec, an
-                incomplete spec, no gantry, or a disconnected scanner. The
-                runner escalates this to a lab-wide pause rather than
-                skipping the scan, because an experiment that quietly stops
-                collecting topography leaves a hole nobody can reconstruct.
+            ScanNotPossibleError: If the scan is not fully described, or if the
+                scanner or the gantry is missing.
         """
         spec = dict(self._scan_spec or {})
         spec.update(overrides)
@@ -1324,28 +1237,23 @@ class GocatorScanner(GocatorSettingsMixin):
         name: Optional[str] = None,
         formats: tuple = ("npz", "laz"),
     ) -> Dict[str, Path]:
-        """Save a scan under ``output_dir`` in the requested formats.
+        """Save a surface in one or more formats.
 
-        Any point-cloud formats requested share a single ``to_points()``
-        call rather than each rebuilding the flattened array — that array
-        is hundreds of MB at full resolution, so recomputing it per format
-        was a significant part of the old save cost.
+        Adds the run's ID to the metadata if an experiment is running.
 
         Args:
-            scan: The scan to write.
-            name: Base filename without extension. Defaults to a UTC
-                timestamp, ``scan_YYYYmmdd_HHMMSS``.
-            formats: Any of "npz" (full grid incl. NaNs, best for
-                reprocessing), "laz"/"las" (ASPRS point cloud — LAZ is the
-                fastest and smallest of these by a wide margin), "ply"
-                (CloudCompare/MeshLab), "csv" (x,y,z text; slow and huge —
-                see :meth:`SurfaceScan.save_csv`).
+            scan: The scan.
+            name: File name without a suffix. By default the UTC time to the
+                millisecond, and the run ID if there is one. An existing file with the
+                same name is overwritten.
+            formats: Any of `npz`, `laz`, `las`, `ply` and `csv`. Only `npz` can be
+                loaded again with `SurfaceScan.from_npz()`.
 
         Returns:
-            Dict mapping format name to the written path.
+            Files written, by format.
 
         Raises:
-            ValueError: On an unknown format name.
+            ValueError: If a format is unknown.
         """
         import datetime as _dt
 
@@ -1398,7 +1306,8 @@ class GocatorScanner(GocatorSettingsMixin):
                 written["csv"] = scan.save_csv(base.with_suffix(".csv"), points=points)
         # Remembered so a scheduled run can put the output path in the event
         # log — otherwise the only cross-subsystem index has no idea a scan
-        # happened. See experiment.runner and COSCRIPTING_ROADMAP workstream 2.
+        # happened. See experiment.runner and workstream 2 of
+        # archive/docs-pre-rework:docs/archive/COSCRIPTING_ROADMAP.md.
         self._last_saved_path = str(next(iter(written.values()))) if written else None
         logger.info("Saved scan: %s", {k: str(v) for k, v in written.items()})
         return written
@@ -1409,25 +1318,22 @@ class GocatorScanner(GocatorSettingsMixin):
         name: Optional[str] = None,
         formats: tuple = ("npz", "csv"),
     ) -> Dict[str, Path]:
-        """Save a profile under ``output_dir`` in the requested formats.
+        """Save a profile in one or more formats.
 
-        Slim sibling of :meth:`save_scan` for :class:`GocatorProfile` — no
-        LAS/PLY (those are 3-D point-cloud formats; a single X-Z line has no
-        meaningful 3-D representation) and no shared point-precompute step
-        (a profile is a handful of KB, not hundreds of MB).
+        Adds the run's ID to the metadata if an experiment is running.
 
         Args:
-            profile: The profile to save.
-            name: Base filename without extension. Defaults to a UTC
-                timestamp, ``profile_YYYYmmdd_HHMMSS``.
-            formats: Any of "npz" (full array incl. NaNs, best for
-                reprocessing), "csv" (x_mm,z_mm text).
+            profile: The profile.
+            name: File name without a suffix. By default the UTC time to the
+                millisecond, and the run ID if there is one. An existing file with the
+                same name is overwritten.
+            formats: Any of `npz` and `csv`. Only `npz` can be loaded again.
 
         Returns:
-            Dict mapping format name to the written path.
+            Files written, by format.
 
         Raises:
-            ValueError: On an unknown format name.
+            ValueError: If a format is unknown.
         """
         import datetime as _dt
 
@@ -1463,5 +1369,12 @@ class GocatorScanner(GocatorSettingsMixin):
 
     @classmethod
     def from_config(cls, config: "Config") -> "GocatorScanner":
-        """Build from the lab's Config (its 'gocator:' section)."""
+        """Build the scanner from the lab config.
+
+        Args:
+            config: Lab config with a `gocator` section.
+
+        Returns:
+            An unconnected scanner.
+        """
         return cls(config.get("gocator"))

@@ -1,4 +1,4 @@
-"""CameraManager façade — manages local and networked cameras uniformly."""
+"""Handle several camera arrays and local cameras together."""
 
 import logging
 import threading
@@ -12,38 +12,34 @@ logger = logging.getLogger(__name__)
 
 
 class CameraManager:
-    """Façade that manages one or more cameras defined in a config list.
+    """Group of networked arrays and local cameras.
 
-    Config format (list of camera dicts):
+    This is not built by `FlumeLab.add(name)`. Create it and pass it to
+    `lab.add()`.
 
-        cameras:
-          - name: pi_array
-            type: network
-            hosts: [antares.laguna, sirius.laguna]
-            ssh_user: pi
-            ssh_key: ~/.ssh/id_rsa
-            lead_time: 5.0
-            output_dir: ./captures
-          - name: side_view
-            type: local
-            device_id: 0
-            fps: 30
+    Example:
+        >>> cameras = CameraManager([
+        ...     {"name": "pi_array", "type": "network", "hosts": ["antares.laguna"]},
+        ... ])
+        >>> results = cameras.trigger_capture()
+        >>> cameras.fetch_images(results)
 
-    trigger_capture() fires all network cameras concurrently and collects
-    local frames, returning a flat list of CaptureResult objects.
+    Attributes:
+        subsystem_name: `"cameras"`, the attribute name on `FlumeLab`.
     """
 
     subsystem_name = "cameras"
 
     def __init__(self, configs: List[Dict[str, Any]]) -> None:
-        """Initialize camera manager from a list of camera configuration dicts.
+        """Create the cameras without starting them.
 
-        Each config dict should have a 'type' key ('network' or 'local')
-        and type-specific settings (hosts, ssh_user, etc. for network;
-        device_id, fps, etc. for local).
+        An entry without a passphrase may ask for one at the terminal.
 
         Args:
-            configs: List of camera configuration dicts.
+            configs: One dict for each entry. `type` is `network` or `local` (the
+                default); other types are skipped with a warning. Network entries take
+                `hosts`, `ssh_user`, `ssh_key`, `ssh_passphrase`, `lead_time` (s) and
+                `output_dir`. Exposure is always automatic for these arrays.
         """
         self._network: List[CameraArray] = []
         self._local: List[LocalCamera] = []
@@ -79,7 +75,11 @@ class CameraManager:
     # ------------------------------------------------------------------
 
     def start(self) -> bool:
-        """Start all local cameras. Network cameras need no persistent connection."""
+        """Start every local camera. Networked cameras need no start.
+
+        Returns:
+            True if all of them started.
+        """
         ok = True
         for cam in self._local:
             if not cam.start():
@@ -87,7 +87,7 @@ class CameraManager:
         return ok
 
     def stop(self) -> None:
-        """Stop all local cameras."""
+        """Stop every local camera."""
         for cam in self._local:
             cam.stop()
 
@@ -101,11 +101,19 @@ class CameraManager:
     # capture thread, which keeps running independently of the scheduler.
 
     def pause(self) -> Optional[str]:
-        """Stop local capture loops; resume() restarts them."""
+        """Stop every local camera. Never raises.
+
+        Returns:
+            A note if a camera could not be stopped, otherwise None.
+        """
         return self._halt_local()
 
     def resume(self) -> Optional[str]:
-        """Restart local capture loops stopped by pause()."""
+        """Start every local camera, including any that was not running before.
+
+        Returns:
+            A note if a camera did not start, otherwise None.
+        """
         try:
             if not self.start():
                 return "one or more local cameras failed to restart"
@@ -115,11 +123,19 @@ class CameraManager:
         return None
 
     def estop(self) -> Optional[str]:
-        """Same as stop: cameras have no harder halt available."""
+        """Stop every local camera. Never raises.
+
+        Returns:
+            A note if a camera could not be stopped, otherwise None.
+        """
         return self._halt_local()
 
     def _halt_local(self) -> Optional[str]:
-        """Stop every local camera, each attempted independently. Never raises."""
+        """Stop each local camera, carrying on after an error.
+
+        Returns:
+            A note that lists the errors, or None.
+        """
         problems = []
         for cam in self._local:
             try:
@@ -136,14 +152,14 @@ class CameraManager:
     def trigger_capture(
         self, lead_time: Optional[float] = None
     ) -> List[CaptureResult]:
-        """Trigger all network cameras concurrently, then capture local frames.
+        """Capture from every camera at about the same time.
 
         Args:
-            lead_time: Override the per-array lead_time from config.
+            lead_time: Time between the call and the networked capture, in seconds.
+                Defaults to each array's own setting.
 
         Returns:
-            Flat list of CaptureResult — one entry per Pi for network arrays,
-            one stub entry per local camera.
+            One result for each camera. Results for local cameras have no file.
         """
         all_results: List[Optional[List[CaptureResult]]] = [None] * len(self._network)
 
@@ -182,7 +198,15 @@ class CameraManager:
         results: List[CaptureResult],
         output_dir: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Path]:
-        """SFTP-fetch images from all network arrays."""
+        """Download the networked cameras' images.
+
+        Args:
+            results: Results from `trigger_capture()`.
+            output_dir: Folder for all images. Defaults to each array's own.
+
+        Returns:
+            Local files by hostname.
+        """
         combined: Dict[str, Path] = {}
         for idx, array in enumerate(self._network):
             dest = Path(output_dir) if output_dir else self._output_dirs.get(idx, Path("./captures"))
@@ -190,7 +214,14 @@ class CameraManager:
         return combined
 
     def report_simultaneity(self, results: List[CaptureResult]) -> List[dict]:
-        """Report timing spread for each network array separately."""
+        """Report how close together each array captured.
+
+        Args:
+            results: Results from `trigger_capture()`.
+
+        Returns:
+            One summary for each array. See `CameraArray.report_simultaneity()`.
+        """
         reports = []
         for array in self._network:
             relevant = [r for r in results if r.hostname in array.hosts]
@@ -204,20 +235,18 @@ class CameraManager:
 
     @property
     def is_recording(self) -> bool:
-        """True if any local camera is currently recording."""
+        """Whether any local camera is recording."""
         return any(c.is_recording for c in self._local)
 
     def get_frame_count(self) -> int:
-        """Return total frame count across all local cameras."""
+        """Return the number of frames from all local cameras."""
         return sum(c.get_frame_count() for c in self._local)
 
     def get_status(self) -> dict:
-        """Return a status snapshot for this subsystem.
+        """Report the number of cameras and the recording state.
 
         Returns:
-            dict with at minimum 'subsystem' and 'num_cameras', plus
-            counts of network vs local cameras, recording state, and
-            total frames captured so far.
+            Dict with the camera counts, `is_recording` and `frames_captured`.
         """
         return {
             "subsystem": self.subsystem_name,

@@ -1,61 +1,14 @@
-"""Rehearse a whole experiment with no hardware attached.
+"""Rehearse an experiment without hardware.
 
-A flume run is expensive to set up and impossible to repeat identically. A
-schedule with a typo, a survey that overruns the gap between events, or a
-scan spec missing a key are all mistakes you would rather find at a desk
-than after the water is up — but until now the only way to exercise a script
-end to end was to attach the rig.
+`FlumeLab(..., simulate=True)` passes its config through `simulate_config()`,
+which points every subsystem at a simulated backend. The scheduler, clock,
+event log and safety verbs are the real ones.
 
-The pieces already existed, just not anywhere a user could reach them: the
-test suite has a scripted serial transport and a full fake GoSdk, and
-``GCodeExecutor`` has had a ``dry_run`` flag that was never surfaced through
-``GantryController``, config, or ``FlumeLab``. This module promotes them into
-the package and wires them to one switch::
-
-    lab = FlumeLab("config.yaml", simulate=True)
-    lab.connect_all()          # succeeds; nothing is on the network
-    lab.scheduler.run(300)     # the real scheduler, the real clock
-
-What is real and what is not
-----------------------------
-**Real:** the scheduler, the clock, the event log, the run manifest, the
-frame transforms, the survey planner, and the safety verbs. Timing is real
-too — a 300-second run takes 300 seconds unless you speed the clock up.
-Fence checking is real too — a rehearsed move that would violate a fence
-still raises, since that's a structural mistake in the script, not a
-physical unknown.
-
-**Simulated — every subsystem in laguna.registry.SUBSYSTEM_REGISTRY**
-(gantry, gocator, weir, flow, gauge, pi_cameras, dslr_cameras, od2000,
-wtt12l, joystick): commands succeed and log exactly as they would against real
-hardware — this is what actually exercises a schedule end to end, proving
-the right commands fire in the right order. Readings come back as NaN (or
-an equivalent "unknown" placeholder for non-numeric fields), never a
-fabricated physically-plausible number — a rehearsal checks that the
-script and plan are well-formed and execute as scheduled, not physical
-feasibility. Physical-limit checking is fences.py's job (real, see above),
-not this module's. The joystick becomes a ``FakePendant`` that a test drives
-through ``lab.joystick.pendant``; left alone it does nothing. Gantry moves complete instantly, a simulated Gocator
-scan is a small fixed-size synthetic surface (~80,000 cells, not scaled to
-whatever a real scan's config asks for — see
-laguna.scanner.simulation.SIM_ROWS/SIM_COLS — so a rehearsal with scans on
-a tight interval does not accumulate large files), and camera captures
-"return" placeholder filenames with no file behind them.
-
-``_NO_SIMULATED_BACKEND`` is empty today — every registered subsystem has
-a simulated path. It's kept as the fail-closed guard (drop the section
-rather than construct the real controller) for whatever gets added to the
-registry next without one yet, not deleted outright.
-
-So this catches structural mistakes across the whole opt-in rig — a
-schedule that never fires, a survey that overruns, a scan spec missing a
-key, a subsystem that fails to quiesce, a camera trigger wired to the
-wrong schedule column — and cannot catch physical ones (a mounting sign, a
-feed rate the gantry cannot actually hold, a target outside the work
-envelope, whether a valve would actually open). It is a rehearsal of the
-script and plan, not a simulator of the physical apparatus, and the
-distinction is
-worth keeping in mind when a rehearsed script meets real hardware.
+Warning:
+    A clean rehearsal does not show that a run is safe. Moves finish
+    instantly, limits are stored but not enforced, and sensors return NaN.
+    A rehearsal cannot reveal a mounting sign error, a feed rate the gantry
+    cannot reach, or a target outside the work envelope.
 """
 
 from __future__ import annotations
@@ -68,24 +21,24 @@ logger = logging.getLogger(__name__)
 
 
 class SimulatedSnapConnection:
-    """Answers the OEM-2T's ASCII protocol from a small in-memory model.
+    """Stand-in for `SnapConnection` that models a gantry in memory.
 
-    Not a scripted lookup table like the test fixture — a script has to
-    anticipate every command, and a rehearsal's whole point is to run
-    commands nobody anticipated. This tracks per-axis position and speed and
-    answers queries consistently, so a move followed by a position read
-    returns what the move asked for.
+    It answers the SNAP commands that the gantry driver sends. Every move
+    completes at once, and axes keep the positions they are sent to. Unknown
+    commands answer `"0"`.
 
-    Moves complete instantly. That keeps a rehearsal about *structure*
-    rather than duration; a survey's real cost comes from
-    ``Survey.duration_s()``, which is computed rather than waited out.
+    Attributes:
+        sent: Every command received, oldest first.
+        axes: Model state by axis token, such as `"A1"`. Each holds the position
+            `acp`, the speed `spd` and the motor state `mtr`.
+        outputs: Output bits that have been set, by bit number.
     """
 
     #: "A1 ACP", "C1 BMT 10 0", "SOB 4 1" ...
     _COMMAND = re.compile(r"^(?P<prefix>[AC]\d+|SOB|INB)\s*(?P<verb>[A-Z]{3})?\s*(?P<args>.*)$")
 
     def __init__(self) -> None:
-        """Initialize the simulated Snap connection."""
+        """Create a disconnected gantry with no axis state."""
         self._connected = False
         self.sent: list = []
         #: axis token -> {"acp": mm, "spd": mm/s, "mtr": bool}
@@ -98,32 +51,30 @@ class SimulatedSnapConnection:
     # -- SnapConnection interface --------------------------------------
 
     def connect(self) -> None:
-        """Connect the simulated gantry."""
+        """Mark the connection open."""
         self._connected = True
         logger.info("Simulated gantry connected (no hardware)")
 
     def disconnect(self) -> None:
-        """Disconnect the simulated gantry."""
+        """Mark the connection closed."""
         self._connected = False
 
     @property
     def is_connected(self) -> bool:
-        """Check if connected.
-
-        Returns:
-            Connection status.
-        """
+        """Whether `connect()` has been called without a later `disconnect()`."""
         return self._connected
 
     def send(self, command: str, timeout: Optional[float] = None) -> str:
-        """Send a command and get the response.
+        """Record a command and answer it.
+
+        Answers even when not connected.
 
         Args:
-            command: ASCII command string.
-            timeout: Accepted for interface parity; nothing here waits.
+            command: SNAP command text.
+            timeout: Ignored. Present to match `SnapConnection.send()`.
 
         Returns:
-            Response string.
+            The reply text.
         """
         self.sent.append(command)
         return self._answer(command.strip())
@@ -131,11 +82,25 @@ class SimulatedSnapConnection:
     # -- the model ------------------------------------------------------
 
     def _axis(self, token: str) -> Dict[str, Any]:
-        """Get or create an axis state dictionary."""
+        """Return an axis's state, creating it at position 0 if new.
+
+        Args:
+            token: Axis token, such as `"A1"`.
+
+        Returns:
+            The mutable state dict.
+        """
         return self.axes.setdefault(token, {"acp": 0.0, "spd": 10.0, "mtr": False})
 
     def _answer(self, command: str) -> str:
-        """Process a command and return the response."""
+        """Apply a command to the model and build its reply.
+
+        Args:
+            command: SNAP command text without surrounding whitespace.
+
+        Returns:
+            The reply text. `"0"` for commands that the model does not know.
+        """
         match = self._COMMAND.match(command)
         if not match:
             return "0"
@@ -203,10 +168,10 @@ class SimulatedSnapConnection:
 
 
 def simulated_gocator_lib() -> Any:
-    """A fake GoSdk that returns synthetic surfaces.
+    """Create a stand-in for the Gocator SDK library.
 
-    Imported lazily from the scanner's own simulation helper so the SDK
-    bindings are not required to rehearse a run.
+    Returns:
+        A `SimulatedGoSdkLib`.
     """
     from .scanner.simulation import SimulatedGoSdkLib
 
@@ -235,18 +200,25 @@ _NO_SIMULATED_BACKEND: Tuple[str, ...] = ()
 
 
 def simulate_config(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Rewrite a config to use simulated backends for all subsystems.
+    """Return a copy of a config with every subsystem simulated.
 
-    Every _SIMULATED_SECTIONS entry adds `"simulated": True` (gantry/gocator
-    use their own transport/simulated conventions). A rehearsal must exercise
-    the same set the real run would. Sections in _NO_SIMULATED_BACKEND are
-    dropped entirely rather than connecting to real hardware.
+    The gantry gets `transport: simulated`. Each other known section gets
+    `simulated: True`. Sections that are not subsystems are left alone.
+
+    `safe_mode` is turned off for the gantry, because otherwise every simulated
+    move would be refused. If a soft-limit backup file is configured,
+    `.simulated` is added to its name so a rehearsal cannot overwrite the real
+    one.
+
+    Warning:
+        The returned config has motion enabled. Use it only with the simulated
+        transport that it sets.
 
     Args:
-        config: Original config dictionary.
+        config: Full lab config as a dict. It is not modified.
 
     Returns:
-        Modified config with simulated backends enabled.
+        The simulated config.
     """
     out = dict(config)
     if "gantry" in out:

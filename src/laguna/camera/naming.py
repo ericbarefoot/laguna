@@ -1,20 +1,8 @@
-"""Frame file naming shared by every camera subsystem.
+"""File names shared by all cameras.
 
-One convention, so a DSLR frame and a Pi frame from the same trigger can be
-paired by name::
-
-    <camera>_t<runtime>_<UTC wall time>.<ext>
-    Nakdong_t0000012.5_20261129T062813.368Z.cr2
-    antares.laguna_t0000012.5_20261129T062813.368Z.jpg
-
-* ``t<runtime>`` is experiment runtime in seconds (zero-padded, one decimal).
-  It ties the file to the event log and the schedule, and survives pauses that
-  make wall time and runtime drift apart.
-* The wall time is **UTC**, to the millisecond, with a trailing ``Z``. It keeps
-  names unique across runs and readable without the log, and it means files
-  from machines in different timezones sort and compare directly. Local time
-  was used for DSLR names before, which was ambiguous across a DST change and
-  disagreed with the Pi agent's logs.
+Names follow `<camera>_t<runtime>_<UTC time>.<ext>`, for example
+`antares.laguna_t0000012.5_20261129T062813.368Z.jpg`. The runtime ties a frame
+to the event log and to the other cameras' frames from the same trigger.
 """
 
 import re
@@ -26,18 +14,15 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def frame_stamp(runtime_s: Optional[float], wall_time: Optional[float] = None) -> str:
-    """Filename stamp: experiment runtime plus UTC wall time to the millisecond.
+    """Build the time part of a file name.
 
     Args:
-        runtime_s: Experiment runtime of this trigger, or None if there is no
-            experiment clock (then only the wall time is used).
-        wall_time: Unix time to stamp (default: now). Pass the *scheduled*
-            capture instant so every camera in one trigger agrees to the
-            millisecond, regardless of when each one actually fired.
+        runtime_s: Experiment time in seconds, or None to leave it out.
+        wall_time: Unix time. Pass the planned capture time so that all cameras of
+            one trigger get the same stamp. Defaults to now.
 
     Returns:
-        ``t<runtime>_<YYYYMMDDTHHMMSS.mmm>Z``, or just the wall part when
-        ``runtime_s`` is None.
+        Text such as `t0000012.5_20261129T062813.368Z`.
     """
     when = datetime.fromtimestamp(time.time() if wall_time is None else wall_time, tz=timezone.utc)
     wall = when.strftime("%Y%m%dT%H%M%S.%f")[:-3] + "Z"
@@ -47,10 +32,14 @@ def frame_stamp(runtime_s: Optional[float], wall_time: Optional[float] = None) -
 
 
 def safe_name(name: str) -> str:
-    """Make a camera name or hostname safe as a directory and file-name part.
+    """Make a camera name safe to use in a path.
 
-    Dots and dashes are kept, so ``antares.laguna`` and ``192.168.1.5`` pass
-    through unchanged. Anything else, path separators included, becomes ``_``.
+    Args:
+        name: Camera name or hostname.
+
+    Returns:
+        The name with unsafe characters replaced by `_`. `camera` if nothing is
+        left.
     """
     cleaned = _UNSAFE.sub("_", name).strip(".")
     return cleaned or "camera"
