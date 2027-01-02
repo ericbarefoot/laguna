@@ -114,11 +114,18 @@ all**, so nothing is checked until you add some.
 |---|---|
 | `lab.move_to()`, `lab.gantry.move_to()`, `lab.place()` | Yes |
 | G-code plans | Yes |
-| Gocator scans, surveys, `lab.acquire_scan()` | Yes |
+| Gocator scans and surveys | Yes |
+| `lab.acquire_scan()` and other rangefinder passes | **Only along X or Y, with no `coordinate_offset`** |
 | `home()`, `home_axis()`, `locate_limit_switch()` | **No** |
 | `move_to_unfenced()`, `step_unfenced()`, `jog_unfenced()` | **No** |
 | The wireless pendant | **No** |
 | Theta (rotation) | **No** |
+
+!!! danger "Rangefinder passes can leave the checked path"
+    Along Z, or on an axis with a `coordinate_offset`, `lab.acquire_scan()` checks the
+    position that you asked for, but the gantry goes to a different one
+    ([#140](https://github.com/ericbarefoot/laguna/issues/140)). Do not use it there. See
+    [Rangefinders](scanning.md#rangefinders).
 
 Four limits apply even to checked moves:
 
