@@ -1,7 +1,6 @@
-"""Device-independent input events and the interface a pendant driver provides.
+"""Pendant input events, and the interface of a pendant driver.
 
-Nothing here (or in any driver) commands motion. A driver reports what the
-operator did; deciding whether that may move anything belongs to the caller.
+Drivers only report what the operator did. They never move anything.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from typing import Protocol, Sequence
 
 
 class Button(IntEnum):
-    """Pendant buttons, numbered by the key code they send."""
+    """Buttons of the pendant. The values are the codes it sends."""
 
     RESET = 0x01
     STOP = 0x02
@@ -34,10 +33,10 @@ class Button(IntEnum):
 
 
 class SpeedKnob(IntEnum):
-    """Speed knob positions, numbered by the code they send.
+    """Positions of the speed knob. The values are the codes it sends.
 
-    Names are the continuous-mode percentage labels; the first four positions
-    are also labelled 0.001, 0.01, 0.1 and 1.0 for step mode.
+    Names give the percentage printed on the knob. In step mode, the first four
+    positions choose the step size in `STEP_SIZE_M`.
     """
 
     P2 = 0x0D
@@ -60,10 +59,9 @@ STEP_SIZE_M = {
 
 
 class DisplayMode(IntEnum):
-    """Mode label shown on the pendant LCD. The host chooses it, not the pendant.
+    """Mode labels that the pendant's screen can show.
 
-    The LCD takes no text, only fixed labels. There is also MPG (2), left out
-    because it does not appear together with X1, Y1, Z1 (seen 2026-12-30).
+    The computer chooses the label. The screen cannot show other text.
     """
 
     CON = 0
@@ -73,7 +71,7 @@ class DisplayMode(IntEnum):
 
 
 class DisconnectReason(Enum):
-    """Why the driver stopped trusting the pendant."""
+    """Why the pendant counts as disconnected."""
 
     PENDANT_LOST = "pendant reported power or link loss"
     READ_ERROR = "read from receiver failed"
@@ -82,14 +80,18 @@ class DisconnectReason(Enum):
 
 @dataclass(frozen=True)
 class Connected:
-    """A report arrived from a pendant that was not connected before."""
+    """The pendant sent its first report since it was last lost."""
 
 
 @dataclass(frozen=True)
 class Disconnected:
-    """The pendant can no longer be trusted.
+    """The pendant was lost.
 
-    Buttons held at this moment get no ButtonReleased: nobody saw them released.
+    Buttons held at that moment get no `ButtonReleased`.
+
+    Attributes:
+        reason: Kind of failure.
+        detail: Error text, if there is any.
     """
 
     reason: DisconnectReason
@@ -98,35 +100,57 @@ class Disconnected:
 
 @dataclass(frozen=True)
 class ButtonPressed:
-    """A button went down."""
+    """A button went down.
+
+    Attributes:
+        button: The button.
+    """
 
     button: Button
 
 
 @dataclass(frozen=True)
 class ButtonReleased:
-    """A button came up."""
+    """A button came up.
+
+    Attributes:
+        button: The button.
+    """
 
     button: Button
 
 
 @dataclass(frozen=True)
 class AxisChanged:
-    """The axis knob moved. ``axis`` is "X", "Y", "Z", "A" or None (anything else)."""
+    """The axis knob was turned.
+
+    Attributes:
+        axis: `"X"`, `"Y"`, `"Z"` or `"A"`. None for any other position.
+    """
 
     axis: str | None
 
 
 @dataclass(frozen=True)
 class SpeedChanged:
-    """The speed knob moved. ``speed`` is None for an unrecognised position."""
+    """The speed knob was turned.
+
+    Attributes:
+        speed: The new position, or None if it is unknown.
+    """
 
     speed: SpeedKnob | None
 
 
 @dataclass(frozen=True)
 class WheelTurned:
-    """The handwheel turned by ``ticks`` detents, with the knobs as they were then."""
+    """The handwheel was turned.
+
+    Attributes:
+        ticks: Number of clicks. Negative in the other direction.
+        axis: Position of the axis knob at that moment.
+        speed: Position of the speed knob at that moment.
+    """
 
     ticks: int
     axis: str | None
@@ -145,11 +169,11 @@ Event = (
 
 
 class PendantInput(Protocol):
-    """What a pendant driver offers, real or fake."""
+    """Interface of a pendant driver."""
 
     @property
     def connected(self) -> bool:
-        """True once a report has arrived and no loss has been seen since."""
+        """Whether the pendant has reported and has not been lost since."""
         ...
 
     def connect(self) -> None:
@@ -161,7 +185,14 @@ class PendantInput(Protocol):
         ...
 
     def read(self, timeout_s: float) -> list[Event]:
-        """Return the events seen within ``timeout_s``; empty means nothing new."""
+        """Return new input.
+
+        Args:
+            timeout_s: Longest time to wait for input, in seconds.
+
+        Returns:
+            Events in order. Empty if nothing happened.
+        """
         ...
 
     def write_display(
@@ -171,9 +202,15 @@ class PendantInput(Protocol):
         numbered: bool = False,
         feed: int = 0,
     ) -> bool:
-        """Show a mode label and three coordinates. False if it could not be sent.
+        """Update the screen.
 
-        ``numbered`` names the rows X1, Y1, Z1 instead of X, Y, Z. ``feed`` is
-        shown only on the "F:" screen, which the pendant brings up by itself.
+        Args:
+            mode: Mode label.
+            coordinates: Three values.
+            numbered: If True, name the rows X1, Y1 and Z1 instead of X, Y and Z.
+            feed: Whole number for the feed rate screen.
+
+        Returns:
+            True if it was sent.
         """
         ...

@@ -1,4 +1,4 @@
-"""Water level measurement subsystem."""
+"""Water-level gauge: abstract interface and the Massa ultrasonic sensor."""
 
 from .sensor import SaflWaterLevelSensor, WaterLevelSensor
 

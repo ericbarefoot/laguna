@@ -1,22 +1,4 @@
-"""Linear calibration for rangefinder devices (OD2000, WTT12L PowerProx).
-
-Both rangefinders are mounted close to vertical but not perfectly plumb, so
-a raw reading needs a linear (slope + intercept) transform to real-world z
-height, not just a fixed offset — the slope absorbs the mount angle (over
-the sensor's actual working range, off-vertical mounting scales the raw
-reading roughly linearly relative to true height) and the intercept
-absorbs any sensor zero-offset. A single 2-parameter fit against a series
-of known-height reference blocks captures both at once, which is simpler
-and more robust than trying to measure the mount angle directly and
-correct for it separately.
-
-This module is device-agnostic — it only knows about (raw_value,
-known_height_mm) pairs, a line fit through them, and CSV persistence.
-Device-specific *reading* (what "raw_value" means for the OD2000 vs. the
-WTT12L PowerProx, and how to pull it off the AL1342) lives in
-scripts/calibrate_rangefinder.py, not here, so this stays testable without
-network access.
-"""
+"""Straight-line calibration from raw rangefinder values to known heights."""
 
 from __future__ import annotations
 
@@ -31,11 +13,12 @@ import numpy as np
 
 @dataclass
 class CalibrationPoint:
-    """A single (known real-world height, raw sensor reading) calibration pair.
+    """One calibration measurement.
 
     Attributes:
-        known_height_mm: Reference height in millimeters.
-        raw_value: Corresponding uncalibrated sensor reading.
+        known_height_mm: Independently measured height in mm.
+        raw_value: Sensor value at that height, in the sensor's raw unit (mm for
+            the OD2000, mA for the WTT12L).
     """
 
     known_height_mm: float
@@ -44,18 +27,17 @@ class CalibrationPoint:
 
 @dataclass
 class LinearCalibration:
-    """A fitted linear transform mapping raw sensor readings to real heights.
+    """Linear fit from raw sensor values to heights in mm.
 
-    Represents real_height_mm = slope * raw_value + intercept for a specific
-    rangefinder device, fitted against calibration points.
+    Height is `slope * raw + intercept`.
 
     Attributes:
-        device: Device identifier (e.g. "od2000", "wtt12l_powerprox").
-        slope: Fitted slope coefficient.
-        intercept: Fitted intercept coefficient.
-        r_squared: Coefficient of determination (1.0 = perfect fit).
-        points: Calibration points used to fit the line.
-        created_at: ISO-format timestamp when the calibration was created.
+        device: Name of the calibrated sensor.
+        slope: Height change in mm per raw unit.
+        intercept: Height in mm at a raw value of zero.
+        r_squared: Coefficient of determination of the fit.
+        points: Measurements the line was fitted to.
+        created_at: Local time of the fit, as `YYYY-mm-ddTHH:MM:SS`.
     """
 
     device: str
@@ -66,38 +48,38 @@ class LinearCalibration:
     created_at: str = ""
 
     def apply(self, raw_value: float) -> float:
-        """Transform a raw sensor reading to real-world z height (mm).
+        """Convert one raw value to a height.
 
         Args:
-            raw_value: Uncalibrated sensor reading.
+            raw_value: Sensor value, in the unit used for the fit.
 
         Returns:
-            Calibrated height in millimeters.
+            Height in mm.
         """
         return self.slope * raw_value + self.intercept
 
     def residuals_mm(self) -> List[float]:
-        """Compute per-point fit residuals (predicted - known) in mm.
+        """Return the fitted height minus the known height at each point.
 
         Returns:
-            List of residuals for each calibration point, useful for
-            assessing fit quality beyond the r_squared value alone.
+            Residuals in mm, in the order of `points`.
         """
         return [self.apply(p.raw_value) - p.known_height_mm for p in self.points]
 
     @classmethod
     def fit(cls, device: str, points: Sequence[CalibrationPoint]) -> "LinearCalibration":
-        """Least-squares fit a line through the given calibration points.
+        """Fit a line to calibration points by least squares.
 
         Args:
-            device: Device identifier for the resulting calibration.
-            points: At least 2 (raw_value, known_height_mm) pairs.
+            device: Name to store with the calibration.
+            points: At least two measurements, at different raw values.
 
         Returns:
-            Fitted LinearCalibration with slope, intercept, and r_squared.
+            The fitted calibration. `r_squared` is 1.0 if all the known heights are
+            equal.
 
         Raises:
-            ValueError: If fewer than 2 points are given.
+            ValueError: If there are fewer than two points.
         """
         if len(points) < 2:
             raise ValueError(
@@ -120,10 +102,10 @@ class LinearCalibration:
         )
 
     def to_csv(self, path: Union[str, Path]) -> None:
-        """Save calibration (parameters and points) to CSV file.
+        """Write the calibration to a CSV file, replacing any existing file.
 
         Args:
-            path: File path to write (metadata, blank line, then points).
+            path: File to write.
         """
         path = Path(path)
         with path.open("w", newline="") as f:
@@ -141,16 +123,17 @@ class LinearCalibration:
 
     @classmethod
     def from_csv(cls, path: Union[str, Path]) -> "LinearCalibration":
-        """Load a calibration from a CSV file written by to_csv().
+        """Read a calibration written by `to_csv()`.
 
         Args:
-            path: File path to read.
+            path: File to read.
 
         Returns:
-            LinearCalibration instance with metadata and points.
+            The stored calibration. Fields missing from the file get placeholder
+            values, such as `"unknown"` for the device.
 
         Raises:
-            ValueError: If required metadata (slope, intercept) is missing.
+            ValueError: If the file has no slope or intercept.
         """
         path = Path(path)
         with path.open("r", newline="") as f:

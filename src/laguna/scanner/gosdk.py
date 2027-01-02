@@ -1,20 +1,11 @@
-"""Minimal ctypes binding for the LMI GoSdk C library.
+"""Thin `ctypes` wrapper around the LMI Gocator SDK.
 
-This module is deliberately policy-free: it loads ``libkApi.so`` /
-``libGoSdk.so``, declares the constants, structs and function prototypes
-laguna actually uses, and raises on non-``kOK`` returns. Everything about
-*how* to run a scan lives in :mod:`laguna.scanner.gocator`.
+Loads `libkApi.so` and `libGoSdk.so`, declares the constants, structures and
+functions that laguna uses, and turns error codes into exceptions. It makes no
+decisions about how to scan; see `GocatorScanner` for that.
 
-The vendor SDK ships no Python bindings (C/C#/VB.NET samples only), and no
-prebuilt x86_64 shared library — see ``scripts/build_gosdk.sh``. Function
-signatures below are transcribed from the SDK headers; each group cites the
-header it came from so they can be re-checked against a future SDK version.
-SDK reference notes: ``docs/archive/gocator/GOCATOR_SDK_NOTES.md``.
-
-Polling (``GoSystem_ReceiveData``) is used rather than GoSdk's async
-data-handler callback: the callback fires on a thread the SDK spawns itself,
-which would need careful GIL marshaling through a ctypes ``CFUNCTYPE``, and
-buys nothing here since a scan is a discrete bracketed event.
+The SDK does not come with built Linux libraries. Build them with
+`scripts/build_gosdk.sh`.
 """
 
 from __future__ import annotations
@@ -110,17 +101,27 @@ INVALID_RANGE_16BIT = -32768
 
 
 class GoSdkError(RuntimeError):
-    """A GoSdk call returned a non-kOK status."""
+    """An SDK function reported a failure.
+
+    Attributes:
+        function: Name of the SDK function.
+        status: Its `kStatus` code. Success is 1, and 0 is a general error.
+    """
 
     def __init__(self, function: str, status: int):
-        """Initialize an SDK error with function name and status code."""
+        """Describe the failure.
+
+        Args:
+            function: Name of the SDK function.
+            status: Its `kStatus` code.
+        """
         self.function = function
         self.status = status
         super().__init__(f"{function} failed with kStatus={status}")
 
 
 class GoSdkTimeout(GoSdkError):
-    """A GoSdk call returned kERROR_TIMEOUT (-993)."""
+    """An SDK call ran out of time, for example while waiting for scan data."""
 
 
 # ----------------------------------------------------------------------
@@ -129,7 +130,7 @@ class GoSdkTimeout(GoSdkError):
 
 
 class kIpAddress(Structure):
-    """Io/kNetwork.h:88-92."""
+    """IP address in the SDK's layout."""
 
     _fields_ = [
         ("version", k32s),
@@ -138,11 +139,7 @@ class kIpAddress(Structure):
 
 
 class GoStamp(Structure):
-    """Messages/GoDataTypes.h:123-144.
-
-    ``timestamp`` is in internal units approximating microseconds, where
-    true µs = timestamp / 1.024 (per the header's own comment).
-    """
+    """Frame number, time and encoder values attached to scan data."""
 
     _fields_ = [
         ("frameIndex", k64u),
@@ -158,18 +155,13 @@ class GoStamp(Structure):
 
 
 class kPoint3d16s(Structure):
-    """Platform/kApi/kApi/kApiDef.h:1370-1375."""
+    """Raw point with 16-bit x, y and z, used in surface point clouds."""
 
     _fields_ = [("x", k16s), ("y", k16s), ("z", k16s)]
 
 
 class kPoint16s(Structure):
-    """A raw profile point: {x, y} int16 (Platform/kApi/kApi/kApiDef.h).
-
-    Distinct from ``kPoint3d16s`` — profiles have no travel axis, so the
-    SDK's 'y' field here is height (what surface messages call Z), not a
-    second position axis. See ``GoProfileMsg_At`` below.
-    """
+    """Raw point with 16-bit x and y, used in profiles. Its y is the height."""
 
     _fields_ = [("x", k16s), ("y", k16s)]
 
@@ -193,18 +185,21 @@ def _has_libs(directory: Path) -> bool:
 
 
 def find_lib_dir(explicit: Optional[str] = None) -> Path:
-    """Locate the directory holding ``libGoSdk.so`` and ``libkApi.so``.
+    """Find the folder that holds the two SDK libraries.
 
-    An explicitly configured location wins outright: if `explicit` (the
-    gocator config's ``sdk_lib_dir``), ``$LAGUNA_GOSDK_LIB_DIR``, or
-    ``$LAGUNA_GOSDK_DIR`` is set, only those are considered — a bad explicit
-    path raises rather than silently falling back, so you never end up
-    loading a *different* SDK build than the one you asked for. Conventional
-    locations are searched only when nothing explicit was given.
+    If a location has been set explicitly, only explicit locations are searched, so
+    a wrong setting fails and does not load a different SDK. They are tried in this
+    order: the argument, `$LAGUNA_GOSDK_LIB_DIR`, then `$LAGUNA_GOSDK_DIR` with
+    `lib/linux_x64` added. Otherwise a few usual install folders are tried.
+
+    Args:
+        explicit: Folder to use, from the `sdk_lib_dir` config key.
+
+    Returns:
+        The folder.
 
     Raises:
-        FileNotFoundError: If no candidate directory contains both libraries,
-            with the searched paths and a pointer to the build script.
+        FileNotFoundError: If no searched folder holds both libraries.
     """
     explicit_candidates: List[Path] = []
     if explicit:
@@ -244,15 +239,24 @@ def find_lib_dir(explicit: Optional[str] = None) -> Path:
 
 
 class GoSdkLib:
-    """Loaded GoSdk shared libraries with prototypes applied.
+    """The loaded SDK, with typed functions and error checking.
 
-    Args:
-        lib_dir: Directory containing libGoSdk.so/libkApi.so. Auto-discovered
-            via :func:`find_lib_dir` when omitted.
+    Attributes:
+        lib_dir: Folder the libraries came from.
+        kapi: The `libkApi.so` library.
+        go: The `libGoSdk.so` library.
     """
 
     def __init__(self, lib_dir: Optional[str] = None):
-        """Load the GoSdk libraries and apply function prototypes."""
+        """Load both libraries.
+
+        Args:
+            lib_dir: Folder that holds them. See `find_lib_dir()` for the defaults.
+
+        Raises:
+            FileNotFoundError: If the libraries are not found.
+            OSError: If a library cannot be loaded.
+        """
         self.lib_dir = find_lib_dir(lib_dir)
         # kApi must be RTLD_GLOBAL: libGoSdk.so resolves kApi symbols at load.
         self.kapi = ctypes.CDLL(
@@ -271,7 +275,14 @@ class GoSdkLib:
         go, kapi = self.go, self.kapi
 
         def sig(lib: Any, name: str, restype: Any, *argtypes: Any) -> None:
-            """Apply a prototype, tolerating symbols absent from this SDK build."""
+            """Declare one function's types. Skips it if this SDK version lacks it.
+
+            Args:
+                lib: Library that holds the function.
+                name: Function name.
+                restype: Return type.
+                *argtypes: Argument types.
+            """
             try:
                 fn = getattr(lib, name)
             except AttributeError:  # pragma: no cover - SDK version drift
@@ -466,11 +477,18 @@ class GoSdkLib:
     # ------------------------------------------------------------------
 
     def check(self, name: str, status: int) -> int:
-        """Raise unless `status` is kOK.
+        """Raise if a status code is not success.
+
+        Args:
+            name: SDK function name, for the message.
+            status: Its `kStatus` code.
+
+        Returns:
+            The status, if it is success.
 
         Raises:
-            GoSdkTimeout: On kERROR_TIMEOUT.
-            GoSdkError: On any other non-kOK status.
+            GoSdkTimeout: If the call timed out.
+            GoSdkError: If it failed in any other way.
         """
         if status == kOK:
             return status
@@ -479,15 +497,34 @@ class GoSdkLib:
         raise GoSdkError(name, status)
 
     def call(self, name: str, *args: Any) -> int:
-        """Invoke a kStatus-returning GoSdk function and check its result."""
+        """Call an SDK function and check its status.
+
+        Args:
+            name: SDK function name.
+            *args: Arguments for it.
+
+        Returns:
+            The success status.
+
+        Raises:
+            GoSdkTimeout: If the call timed out.
+            GoSdkError: If it failed in any other way.
+        """
         fn = getattr(self.go, name)
         return self.check(name, fn(*args))
 
     def handle(self, name: str, *args: Any) -> c_void_p:
-        """Invoke a handle-returning GoSdk accessor (e.g. ``GoSensor_Setup``).
+        """Call an SDK function that returns a handle.
+
+        Args:
+            name: SDK function name.
+            *args: Arguments for it.
+
+        Returns:
+            The handle.
 
         Raises:
-            GoSdkError: If the accessor returns NULL.
+            GoSdkError: If the handle is null.
         """
         fn = getattr(self.go, name)
         result = fn(*args)
@@ -496,10 +533,16 @@ class GoSdkLib:
         return c_void_p(result)
 
     def parse_ip(self, ip: str) -> kIpAddress:
-        """Parse a dotted-quad string into a kIpAddress.
+        """Parse an IPv4 address with the SDK.
+
+        Args:
+            ip: Address such as `"192.168.1.10"`.
+
+        Returns:
+            The address structure.
 
         Raises:
-            GoSdkError: If the address doesn't parse.
+            GoSdkError: If the text is not a valid address.
         """
         address = kIpAddress()
         self.check(

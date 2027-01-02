@@ -1,8 +1,4 @@
-"""Draw the ROI and include/exclude shapes on a plotted scan, in Jupyter.
-
-Needs ipympl: run ``%matplotlib widget`` before creating a :class:`ShapeEditor`.
-See ``examples/example_16_postprocess_roi_editor.ipynb``.
-"""
+"""Notebook tool for drawing the regions to keep and remove."""
 
 from __future__ import annotations
 
@@ -41,19 +37,21 @@ def _r(v: float) -> float:
 
 
 class ShapeEditor:
-    """Edit ``cfg.roi``, ``cfg.include`` and ``cfg.exclude`` by drawing on a scan.
+    """Draw regions on a scan with the mouse, in a Jupyter notebook.
 
-    The scan is drawn in the coordinates ``cfg.orient`` puts it in, so set
-    ``orient`` (and ``frame`` or ``rig_config``) before drawing shapes. ``cfg`` is modified in place. **Save config** writes it to
-    ``config_path``. **Preview DEM** runs the whole pipeline on this scan,
-    writing to ``<out_path>/_preview``, and plots the result.
+    Run `%matplotlib widget` first; it needs the ipympl package. Set `orient` in the
+    settings before drawing, because shapes use those coordinates. They apply to every
+    scan, so draw on one that covers the whole area.
 
-    Args:
-        scan: Scan to draw on (``.laz``, ``.las`` or ``.npz``). Shapes apply to every scan, so pick one
-            with good coverage.
-        cfg: Config to edit.
-        config_path: YAML file to save to; leave as None to turn off saving.
-        cell: Display grid cell size, mm.
+    Example:
+        >>> editor = ShapeEditor("scan.laz", cfg, config_path="postprocess.yaml")
+        >>> editor   # the last line of a cell shows the tool
+
+    Attributes:
+        scan: The scan shown.
+        cfg: The settings, changed as you draw.
+        config_path: File that `save()` writes, or None.
+        pending: Shape that is drawn but not added yet.
     """
 
     def __init__(
@@ -63,7 +61,14 @@ class ShapeEditor:
         config_path: str | Path | None = None,
         cell: float = 2.0,
     ):
-        """Plot the scan and build the widgets."""
+        """Load a scan and build the tool.
+
+        Args:
+            scan: Scan file.
+            cfg: Settings to edit. They are changed in place.
+            config_path: File for the Save button. Without it, the button is off.
+            cell: Cell size of the picture in mm.
+        """
         self.scan = Path(scan)
         self.cfg = cfg
         self.config_path = Path(config_path) if config_path else None
@@ -151,7 +156,7 @@ class ShapeEditor:
         return self.cfg.include if m.startswith("Include") else self.cfg.exclude
 
     def add(self):
-        """Commit the shape just drawn to the current mode's list (or the ROI)."""
+        """Add the drawn shape. In ROI mode, it replaces the region of interest."""
         if self.pending is None:
             self._msg("Nothing drawn yet.")
             return
@@ -164,20 +169,23 @@ class ShapeEditor:
         self.redraw()
 
     def remove_last(self):
-        """Remove the most recent include or exclude shape, per the current mode."""
+        """Remove the latest include or exclude shape, whichever the mode edits."""
         lst = self._target_list()
         if lst:
             self._msg(f"Removed {lst.pop()}")
             self.redraw()
 
     def save(self):
-        """Write the config to ``config_path``."""
+        """Write the settings to `config_path`. An existing file is replaced."""
         if self.config_path:
             save_postprocess_config(self.cfg, self.config_path)
             self._msg(f"Saved {self.config_path}")
 
     def preview(self):
-        """Process this scan with the current shapes and plot the DEM."""
+        """Process the scan with the current settings and show the DEM.
+
+        The results go to a `_preview` folder, apart from the real ones.
+        """
         from .pipeline import process_scan
 
         cfg = copy.deepcopy(self.cfg)
@@ -202,7 +210,7 @@ class ShapeEditor:
             display(fig.canvas)
 
     def redraw(self):
-        """Redraw the shapes overlay and the shape listing from ``cfg``."""
+        """Draw all shapes again and update the list."""
         for a in self._overlay:
             a.remove()
         self._overlay = draw_shapes(self.ax, self.cfg)

@@ -1,47 +1,7 @@
-"""Build :class:`~laguna.survey.Survey` plans from a ``surveys:`` config section.
+"""Build survey plans from the `surveys` config section.
 
-``setup_run()`` makes a single Gocator scan schedulable from a config file
-exactly like a camera capture. This does the same for multi-pass surveys, so
-"tile the bed every 30 minutes" is a few lines of YAML rather than a
-hand-written scheduled closure::
-
-    surveys:
-      bed_tile:
-        kind: tile
-        instrument: gocator
-        origin: [0, 0, 0]
-        length_mm: 1000
-        width_mm: 600
-        swath_mm: auto          # or a number; auto reads the live active area
-        scan_speed: 20
-        interval_s: 1800        # or trigger_at: [0, 900, 1800]
-
-A tile can instead be given as a region of interest, and the planner works out
-how many passes it needs and how much they overlap (see
-:meth:`~laguna.survey.Tile.from_roi`)::
-
-    surveys:
-      bed_tile:
-        kind: tile
-        roi: {x_mm: [100, 700], y_mm: [0, 2400], z_mm: 50}
-        swath_mm: auto          # or a number
-        min_overlap: 0.1        # smallest overlap between neighbouring swaths
-        gantry_axis: X          # optional: scan along this *gantry* axis
-        scan_speed: 20
-        interval_s: 1800
-
-With ``roi`` the geometry keys (``origin``, ``length_mm``, ``width_mm``,
-``overlap``, ``step_axis``) come from the region and giving them is an error.
-
-Everything but the scheduling keys is the planner's own constructor arguments
-(see :class:`~laguna.survey.Tile` / :class:`~laguna.survey.Traverse`), so
-there is one vocabulary, not a config dialect. Unknown keys are an error: a
-typo'd ``scan_speed`` silently falling back to a default speed is exactly the
-kind of mistake a config-driven plan must not allow.
-
-A scheduled survey moves the gantry, so it is still gated by the gantry's
-``safe_mode`` and fence checking like any other motion; starting the run script
-is the human "go". Nothing here bypasses either.
+Unknown keys are errors, so a misspelled setting cannot fall back to a default
+without anyone noticing.
 """
 
 from __future__ import annotations
@@ -63,24 +23,25 @@ _ROI_KEYS = ("x_mm", "y_mm", "z_mm")
 
 
 def build_survey(name: str, spec: Dict[str, Any], lab: Optional[Any] = None) -> Tuple[Survey, Dict[str, Any]]:
-    """Construct the planner described by one ``surveys:`` entry.
+    """Build one survey from its config entry.
+
+    Without a lab this only checks the geometry, using a stand-in for values that
+    have to come from the scanner. Build the survey again with a connected lab
+    before running it.
 
     Args:
-        name: The survey's key, used only in error messages.
-        spec: Its config dict (see the module docstring).
-        lab: A lab whose instrument can supply ``swath_mm: auto`` live. When
-            omitted — validating at setup, before anything is connected — a
-            stand-in swath equal to ``width_mm`` is used just to check the
-            geometry; the real plan is rebuilt with `lab` each firing.
+        name: Survey name, used in error messages.
+        spec: Config entry. `kind` is `tile` or `traverse`; the other keys are the
+            fields of `Tile` or `Traverse`. A tile can give a region as `roi` with
+            `x_mm`, `y_mm` and `z_mm`, and `swath_mm: auto` to use the scanner's
+            active area.
+        lab: Connected lab, used for the live swath width and the frames.
 
     Returns:
-        ``(survey, runner_options)`` — the planner, and the SurveyRunner
-        keyword options found in `spec` (``max_scan_speed_mm_s``).
+        Tuple of the survey and the keyword options for `SurveyRunner`.
 
     Raises:
-        ValueError: On a missing or unknown ``kind``, an unknown key, a
-            missing required field, ``use_schedule`` (not supported for
-            surveys), or whatever the planner's own validation rejects.
+        ValueError: If the entry is invalid.
     """
     if not isinstance(spec, dict):
         raise ValueError(f"[surveys.{name}] must be a mapping, got {type(spec).__name__}")
@@ -120,18 +81,19 @@ def build_survey(name: str, spec: Dict[str, Any], lab: Optional[Any] = None) -> 
 
 
 def _tile_from_roi(name: str, spec: Dict[str, Any], lab: Optional[Any]) -> Tile:
-    """Build a Tile from a ``roi:`` entry via :meth:`Tile.from_roi`.
+    """Build a tile from an entry with a `roi` key.
 
     Args:
-        name: The survey's key, for error messages.
-        spec: The entry with scheduling/runner keys already removed.
-        lab: As for :func:`build_survey`. Without one, a stand-in swath and
-            axis are used purely to check the region's geometry.
+        name: Survey name, used in error messages.
+        spec: Config entry without its scheduling and runner keys.
+        lab: Connected lab, or None to check the geometry only.
+
+    Returns:
+        The tile.
 
     Raises:
-        ValueError: On a malformed or incomplete ``roi``, a geometry key that
-            ``roi`` already determines, an unknown key, or whatever
-            ``Tile.from_roi`` rejects.
+        ValueError: If the entry is invalid, or sets a value that the region
+            already determines.
     """
     spec = dict(spec)
     roi = spec.pop("roi")
@@ -174,7 +136,20 @@ def _tile_from_roi(name: str, spec: Dict[str, Any], lab: Optional[Any]) -> Tile:
 
 
 def _auto_swath(name: str, spec: Dict[str, Any], lab: Optional[Any]) -> float:
-    """Resolve ``swath_mm: auto`` from the instrument's live active area."""
+    """Get the swath width for `swath_mm: auto`.
+
+    Args:
+        name: Survey name, used in error messages.
+        spec: Tile config entry.
+        lab: Connected lab, or None to use `width_mm` as a stand-in.
+
+    Returns:
+        Swath width in mm.
+
+    Raises:
+        ValueError: If the instrument cannot report an active area, or if
+            `width_mm` is missing when there is no lab.
+    """
     if lab is None:
         if "width_mm" not in spec:
             raise ValueError(f"[surveys.{name}] 'width_mm' is required")
@@ -190,7 +165,14 @@ def _auto_swath(name: str, spec: Dict[str, Any], lab: Optional[Any]) -> float:
 
 
 def survey_instruments(survey: Survey) -> Tuple[str, ...]:
-    """The distinct instruments a survey's passes use, in first-use order."""
+    """List the instruments that a survey uses.
+
+    Args:
+        survey: The survey.
+
+    Returns:
+        Instrument names without repeats, in order of first use.
+    """
     seen: Dict[str, None] = {}
     for p in survey.passes():
         seen.setdefault(p.instrument)

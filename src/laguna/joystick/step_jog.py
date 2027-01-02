@@ -1,63 +1,48 @@
-"""Step jog and safety buttons for the wireless pendant (laguna#74, #75).
+"""Step jogging and safety buttons on the wireless pendant.
 
-**Moves.** One wheel click is one fixed step through
-``GantryController.step_unfenced()``: **no fence check**. The controller's soft
-limits (NLT/PLT) still apply unless switched off with Fn + Macro-10, as do
-``safe_mode`` and the halt latch. Motion never outlives the operator's hand by
-more than the one step in progress: clicks are never queued or summed, and any
-click that could be old (made during a move, or while nobody was polling) is
-thrown away.
+One click of the wheel moves one axis by one step. `arm()` must first be called
+at the keyboard, then Macro-1 on the pendant starts manual mode. The speed knob
+sets the step: 1, 10, 100 or 1000 mm. With the axis knob on A, the wheel
+changes the speed instead.
 
-**Permission** has two levels:
+Warning:
+    Pendant steps are not checked against the exclusion zones (fences). The
+    controller's soft limits still apply, unless they are switched off with
+    Fn + Macro-10.
 
-- ``arm()``, from a script or the REPL only, lets the pendant be used to move
-  the gantry at all. It lasts until a stop, an e-stop, ``safe_mode``, a
-  disconnect or ``disarm()``.
-- **Manual mode**, toggled at the pendant with Macro-1, makes the wheel live. It
-  needs ``arm()``, and either no experiment or a paused one. A running
-  experiment, a lost pendant, a failed move or a halt from elsewhere ends it.
+These buttons work as long as the pendant is polled, armed or not:
 
-While the gantry is paused only these steps may move it: the halt latch stays
-tripped for everything else (see ``paused_permit``), so a survey that was cut
-short cannot carry on next to the operator.
+| Button | Effect |
+| --- | --- |
+| Start/Pause | Pause. Pressed again, resume. |
+| Stop | Stop and end the run. Needs Reset. |
+| Fn + Stop | E-stop. Needs Reset. |
+| Reset | Turn a stop or e-stop into a pause, with the gantry in safe mode. |
 
-The LCD label is honest about the wheel: STP means it can move the gantry, CON
-that it is off in manual mode, a bare percentage that this is not manual mode,
-RESET that a stop or e-stop needs the Reset button. Macro-1 is also the
-pendant's Feed+ button, which makes it show "F:" and a number over the label;
-nothing we send reliably removes that, so the number is honest too: the jog
-speed in mm/s while the wheel can move the gantry, 0 while it cannot. Rows named X1, Y1, Z1 mean
-soft limits are off. The pendant freezes its LCD while the axis knob is
-OFF, so there the buttons that make the wheel more dangerous (Macro-1 on, Step,
-soft limits off) are ignored: their effect could not be seen.
+In manual mode, Start/Pause stops the step and switches the wheel off.
+Pressed again, it switches the wheel back on.
 
-**Safety buttons** work whenever the controller is being polled, armed or not,
-including during an experiment:
+Start does not resume a pause that the pendant did not make. The operator must
+first enter and leave manual mode with Macro-1, or resume at the keyboard.
 
-=============  ==========================================================
-Start/Pause    pause; pressed again, resume (the whole experiment, if one).
-               In manual mode: stop the step and the wheel; again, wheel back on.
-               A pause the pendant did not make is resumed only after the
-               operator has been in manual mode and left it with Macro-1
-Stop           stop, ending a run; needs Reset
-Fn + Stop      e-stop; needs Reset
-Reset          re-arm after stop/e-stop. The gantry stays in ``safe_mode``
-=============  ==========================================================
+Warning:
+    These buttons depend on a radio link and on this program. They do not
+    replace the hardware e-stop.
 
-They travel by radio and so may not arrive. **They do not replace the hardware
-e-stop.** Each one runs on its own thread: a slow pause, or a resume waiting
-out a pump's spin-up, must not keep the next Stop from being read. For the same
-reason ``run()`` reads the pendant on one thread and talks to the gantry on
-another: nothing on the reading side may touch the wire or wait for the lock.
+The label on the screen shows the state:
 
-With the axis knob on A the wheel moves nothing; it steps the move speed up or
-down instead, never above the maximum the caller gave. The LCD's first row then
-shows the speed and the second the maximum, both in m/s.
+| Label | Meaning |
+| --- | --- |
+| STP | The wheel moves the gantry. |
+| CON | Manual mode, with the wheel off. |
+| a percentage | Not in manual mode. |
+| RESET | Stopped or e-stopped. Press Reset. |
 
-The LCD otherwise follows the controller's position counter (ACP), during moves
-and while decelerating after a halt too. That is one query every 0.5 s, the rate
-known to be safe on this controller, and none while another operation holds the
-gantry.
+Old input never causes motion. Clicks are not queued, and those made during a
+step are dropped. Halt buttons always count, however old the press.
+
+One thread reads the pendant and another talks to the gantry, so a slow
+command cannot delay a Stop.
 """
 
 from __future__ import annotations
@@ -116,7 +101,16 @@ _SPEED_RETRY_S = 5.0
 
 
 class StepJogController:
-    """Turns pendant wheel clicks into single gantry steps, and its buttons into halts."""
+    """Moves the gantry in steps from a pendant, and runs its safety buttons.
+
+    `JoystickSubsystem` creates this for a lab.
+
+    Example:
+        >>> jog = StepJogController(pendant, gantry, speed_mm_s=10, max_speed_mm_s=50)
+        >>> jog.start()   # the safety buttons work from here
+        >>> jog.arm()     # now Macro-1 can start manual mode
+        >>> jog.close()
+    """
 
     def __init__(
         self,
@@ -127,24 +121,20 @@ class StepJogController:
         inverted_axes: Collection[str] = (),
         lab: Any = None,
     ) -> None:
-        """Set up, disarmed and not yet polling.
+        """Create the controller. It does nothing until it is polled.
 
         Args:
-            pendant: An already connected pendant driver. From here on only
-                this controller may call its ``read()``.
-            gantry: A ``GantryController``.
-            speed_mm_s: Speed of steps after each ``arm()``. It stays set on
-                the axis afterwards, as with any ``speed=`` gantry move.
-            max_speed_mm_s: Highest speed the pendant can select. Neither speed
-                has a default on purpose: they are motion limits.
-            inverted_axes: Axes whose wheel direction is reversed.
-            lab: The ``FlumeLab`` the gantry belongs to. The safety buttons
-                then halt the whole rig, and arming is refused during an
-                experiment. Without it they act on the gantry alone.
+            pendant: Pendant driver. Connect it separately.
+            gantry: The gantry to move.
+            speed_mm_s: Speed of the steps at the start, in mm/s.
+            max_speed_mm_s: Highest speed that the pendant can select, in mm/s.
+            inverted_axes: Axes that move the other way for the same wheel direction.
+            lab: The `FlumeLab`. With one, the buttons halt the whole rig and events
+                are logged.
 
         Raises:
-            ValueError: A speed is not positive and finite, the starting speed
-                exceeds the maximum, or an axis is unknown.
+            ValueError: If a speed is not positive, the speed is above the maximum, or
+                an axis is unknown.
         """
         for name, value in (("speed_mm_s", speed_mm_s), ("max_speed_mm_s", max_speed_mm_s)):
             if not (math.isfinite(value) and value > 0):
@@ -216,7 +206,13 @@ class StepJogController:
     # -- polling -----------------------------------------------------------
 
     def start(self, poll_s: float = 0.05) -> None:
-        """Poll on a background thread, making the safety buttons live. Does not arm."""
+        """Poll the pendant in the background. The safety buttons work from here.
+
+        Does nothing if polling already runs.
+
+        Args:
+            poll_s: Longest wait for input, in seconds.
+        """
         if self._thread is not None and self._thread.is_alive():
             return
         self._closing.clear()
@@ -226,10 +222,10 @@ class StepJogController:
         self._thread.start()
 
     def close(self) -> None:
-        """Disarm, restore soft limits and stop polling. The buttons then do nothing.
+        """Stop polling and disarm. The safety buttons no longer work after this.
 
-        A step in progress is cancelled by pausing the gantry, which then
-        stays paused: without the buttons nobody at it could stop the step.
+        If a step is in progress, the gantry is paused and stays paused. Soft limits
+        and axis speeds are put back.
         """
         self._closing.set()
         thread, self._thread = self._thread, None
@@ -241,7 +237,14 @@ class StepJogController:
             logger.critical("Pendant did not shut down; the gantry may still be moving")
 
     def run(self, stop: threading.Event, poll_s: float = 0.05) -> None:
-        """Act on the pendant on the calling thread until ``stop`` is set, then disarm."""
+        """Poll the pendant until told to stop, then shut down as `close()` describes.
+
+        `start()` runs this in the background.
+
+        Args:
+            stop: Set this to end polling.
+            poll_s: Longest wait for input, in seconds.
+        """
         reading_done = threading.Event()
         reader = threading.Thread(
             target=self._read_until, args=(reading_done, poll_s), daemon=True, name="pendant-reader"
@@ -301,10 +304,13 @@ class StepJogController:
                 logger.critical("Pendant closed with soft limits NOT confirmed restored")
 
     def update(self, timeout_s: float = 0.05) -> None:
-        """Read the pendant and act on it once; start at most one step.
+        """Read the pendant once and act on it.
 
-        For a caller that polls by itself. While this waits for the gantry no
-        button is read, so prefer ``start()``.
+        An alternative to `start()` for a program with its own loop. Call it often. If
+        more than 0.5 s passes between calls, the input in between cannot cause motion.
+
+        Args:
+            timeout_s: Longest wait for input, in seconds.
         """
         with self._lock:
             busy = self._note_finished_move()
@@ -313,7 +319,11 @@ class StepJogController:
             self._act(busy)
 
     def _note_finished_move(self) -> bool:
-        """True if a step was in progress until now: input so far was made during it."""
+        """Clean up after a step that has ended.
+
+        Returns:
+            True if a step was in progress at the start of this call.
+        """
         if self._move is None:
             return False
         if self._move.done:
@@ -321,7 +331,14 @@ class StepJogController:
         return True
 
     def _read_input(self, timeout_s: float) -> None:
-        """Read the pendant, carry out the safety buttons, and queue all of it for _act()."""
+        """Read the pendant and act on the safety buttons at once.
+
+        Everything else is left for `_act()`. This must never wait for the gantry or
+        for `_lock`, because that would delay the next Stop.
+
+        Args:
+            timeout_s: Longest wait for input, in seconds.
+        """
         with self._input_lock:
             stale = time.monotonic() - self._last_poll > _STALE_POLL_S
             events = self._pendant.read(timeout_s)
@@ -344,7 +361,11 @@ class StepJogController:
             self._input_ready.set()
 
     def _act(self, busy: bool) -> None:
-        """Do everything that may talk to the gantry. ``busy`` voids clicks."""
+        """Act on the input read so far, then do the regular upkeep.
+
+        Args:
+            busy: True if a step was in progress, so that clicks are dropped.
+        """
         now, stale, events = time.monotonic(), False, []
         while self._inbox:
             read_at, was_stale, batch = self._inbox.popleft()
@@ -364,7 +385,7 @@ class StepJogController:
 
     @property
     def armed(self) -> bool:
-        """True while Macro-1 on the pendant may start manual mode."""
+        """Whether Macro-1 on the pendant is allowed to start manual mode."""
         return (
             self._armed
             and self._disarm_request is None
@@ -373,12 +394,12 @@ class StepJogController:
 
     @property
     def manual(self) -> bool:
-        """True in manual mode, even while Start/Pause has switched the wheel off."""
+        """Whether manual mode is on. True also while Start/Pause has the wheel off."""
         return self._manual and self.armed and self._leave_request is None
 
     @property
     def _live(self) -> bool:
-        """True if a click may move the gantry right now."""
+        """Whether a click of the wheel would move the gantry now."""
         return (
             self.manual
             and not (self._suspended or self._suspend_request)
@@ -389,14 +410,19 @@ class StepJogController:
         )
 
     def arm(self) -> None:
-        """Let the operator start manual mode with Macro-1. Moves nothing by itself.
+        """Allow the operator to start manual mode with Macro-1.
 
-        May be called before or during an experiment. It outlasts pauses and
-        manual mode itself, but not a stop, an e-stop or ``safe_mode``.
+        This moves nothing itself. It lasts through pauses, and ends with a stop, an
+        e-stop, a gantry disconnection or safe mode. The pendant must have sent a
+        report, so turn a knob on it first.
+
+        Warning:
+            Once manual mode is on, each click of the wheel moves the gantry without a
+            fence check.
 
         Raises:
-            RuntimeError: A precondition is not met; the message lists all
-                that failed. Nothing is left armed, even if it was before.
+            RuntimeError: If the gantry is disconnected, in safe mode or stopped, or if
+                the pendant is not ready. The message lists every reason.
         """
         with self._lock:
             self._disarm("re-arming")  # a refusal below must not leave an old arm live
@@ -418,30 +444,43 @@ class StepJogController:
                 self._refresh_display()
 
     def disarm(self, reason: str = "disarm()") -> None:
-        """End manual mode and forbid it, and restore soft limits. A step in progress finishes."""
+        """End manual mode and forbid it.
+
+        Soft limits are put back. A step in progress is not stopped.
+
+        Args:
+            reason: Reason for the log.
+        """
         with self._lock:
             self._disarm(reason)
             self._tend_limits()
             self._draw()
 
     def request_disarm(self, reason: str) -> None:
-        """Disarm at once without taking the lock; the acting thread does the rest.
+        """Disarm at the next poll, without waiting. Safe to call from any thread.
 
-        For callers that are halting the rig and must not wait for the gantry.
+        Args:
+            reason: Reason for the log.
         """
         self._disarm_request = reason
 
     def note_pause(self) -> None:
-        """The rig is being paused: end manual mode, unless its own Start/Pause did it."""
+        """End manual mode at the next poll, because the rig was paused.
+
+        Does nothing if the pendant's own Start/Pause made the pause.
+        """
         if not self._suspend_request:
             self._leave_request = "the rig was paused"
 
     def release(self) -> None:
-        """Give the gantry back to an experiment about to run. Stays armed.
+        """Hand the gantry over to an experiment.
+
+        Ends manual mode, stops a step in progress, and puts back the soft limits and
+        axis speeds.
 
         Raises:
-            RuntimeError: A step would not stop, or soft limits or axis speeds
-                could not be put back. The experiment must not start.
+            RuntimeError: If any of that could not be confirmed. Do not start the
+                experiment then.
         """
         with self._lock:
             self._leave("the experiment takes the gantry")
@@ -461,7 +500,13 @@ class StepJogController:
                 raise RuntimeError(f"axis speeds could not be put back: {exc}") from exc
 
     def get_status(self) -> dict:
-        """Return the controller state."""
+        """Report the state of the pendant control.
+
+        Returns:
+            Dict with `armed`, `manual`, `wheel_live`, `polling`, `mode`, `axis`,
+            `moving`, `speed_mm_s` (mm/s), `soft_limits_overridden`, `halted`,
+            `disarm_reason`, `manual_ended` and `last_error`.
+        """
         return {
             "armed": self.armed,
             "manual": self.manual,
@@ -505,7 +550,11 @@ class StepJogController:
         self._armed = False
 
     def _leave(self, reason: str) -> None:
-        """End manual mode; stays armed."""
+        """End manual mode but stay armed.
+
+        Args:
+            reason: Reason for the log.
+        """
         if self._manual:
             moving = ", a step still moving" if self._moving else ""
             self._rig.log("manual_off", notes=f"{reason}; gantry at {self._where()}{moving}")
@@ -524,7 +573,10 @@ class StepJogController:
         return f"X={x:.1f} Y={y:.1f} Z={z:.1f} mm"
 
     def _check_permission(self) -> None:
-        """Carry out what other threads asked for, and withdraw what no longer holds."""
+        """Disarm or leave manual mode if the rig's state calls for it.
+
+        Also carries out requests made by other threads.
+        """
         gantry = self._gantry
         if self._armed:
             if self._disarm_request is not None:
@@ -636,7 +688,15 @@ class StepJogController:
             self._draw()
 
     def _chord(self, event: Event) -> str | None:
-        """Track held buttons; name the action a press stands for, if it has one here."""
+        """Keep track of held buttons and recognise button combinations.
+
+        Args:
+            event: The next event.
+
+        Returns:
+            `"stop"`, `"estop"`, `"start/pause"`, `"reset"`, `"manual"`, `"limits"`, or
+            None.
+        """
         match event:
             case ButtonReleased(button=button):
                 self._held.discard(button)
@@ -707,7 +767,14 @@ class StepJogController:
             self._refuse("resume", f"rig is halted ({halted}); press Reset")
 
     def _start_pause_in_manual(self, trusted: bool) -> None:
-        """Switch the wheel off or back on. Never resumes a pause older than manual mode."""
+        """Handle Start/Pause in manual mode: switch the wheel off, or back on.
+
+        Switching it on never resumes an experiment, nor a pause that is older than
+        manual mode.
+
+        Args:
+            trusted: False if the press could be old. It can then only switch off.
+        """
         if self._recovering or not (self._suspended or self._suspend_request):
             self._online_request = None
             self._suspend_sent = False
@@ -781,10 +848,12 @@ class StepJogController:
         self._rig.log("soft_limits_off", notes="unfenced and without travel limits")
 
     def _tend_limits(self, force: bool = False) -> None:
-        """Restore soft limits once due and nothing is moving or being halted.
+        """Put the soft limits back if they are due and the gantry is free.
 
-        Tried once per request, not on every poll: arm() forces another try,
-        and the gantry itself restores on disconnect and on safe_mode.
+        Disarms if that fails.
+
+        Args:
+            force: If True, put them back even if nobody asked.
         """
         due = self._restore_due or (force and self._gantry.soft_limits_overridden)
         if not due or self._moving or self._halting or self._recovering:
@@ -807,7 +876,17 @@ class StepJogController:
     # -- motion ------------------------------------------------------------
 
     def _step(self, click: WheelTurned) -> bool:
-        """Start one step for this click if allowed. True if a move started."""
+        """Start one step for a click of the wheel.
+
+        Warning:
+            This moves the gantry without a fence check.
+
+        Args:
+            click: The wheel event. However many clicks it holds, this makes one step.
+
+        Returns:
+            True if a step started.
+        """
         if not self._live:
             return False
         if self._restore_due or click.axis not in self._fitted or click.speed not in STEP_SIZE_M:
@@ -834,14 +913,14 @@ class StepJogController:
 
     @property
     def _other_motion(self) -> bool:
-        """True while something other than the pendant's own step holds the gantry."""
+        """Whether something other than the pendant holds the gantry."""
         return self._gantry.arbiter.is_held and self._move is None
 
     def _borrow_speed(self, name: str) -> None:
-        """Note an axis's speed before the pendant first changes it.
+        """Remember an axis's speed before the pendant changes it.
 
-        The controller keeps the last speed it was given, and a scripted move
-        without a speed of its own uses that.
+        Args:
+            name: Axis name.
         """
         if name not in self._borrowed:
             with self._gantry.arbiter.hold("read axis speed (pendant)", timeout_s=0):
@@ -850,13 +929,16 @@ class StepJogController:
         self._borrowed[name][1].add(self._speed)
 
     def _return_speeds(self, force: bool = False) -> None:
-        """Put borrowed speeds back once manual mode is over and nothing moves.
+        """Put back the axis speeds from before manual mode.
 
-        An axis whose speed is no longer one the pendant set is left alone: a
-        script has set it since. Impossible in safe_mode, so it then waits.
+        An axis whose speed something else has changed since is left alone. Does
+        nothing while manual mode is on or a step is moving.
+
+        Args:
+            force: If True, wait for the gantry and ignore the delay between attempts.
 
         Raises:
-            SnapMotionError: The controller did not answer or refused.
+            SnapMotionError: If a speed could not be read or set.
         """
         gantry, now = self._gantry, time.monotonic()
         if not self._borrowed or self._manual or self._moving or not gantry.is_connected:
@@ -881,7 +963,11 @@ class StepJogController:
             raise
 
     def _change_speed(self, ticks: int) -> None:
-        """Go one rung up or down the speed ladder, however far the wheel spun."""
+        """Select the next higher or lower speed, up to the maximum.
+
+        Args:
+            ticks: Wheel clicks. Only the sign counts.
+        """
         rungs = [r for r in _SPEED_LADDER_MM_S if r < self._max_speed] + [self._max_speed]
         if ticks > 0:
             self._speed = next((r for r in rungs if r > self._speed), self._max_speed)
@@ -903,7 +989,7 @@ class StepJogController:
     # -- display -----------------------------------------------------------
 
     def _may_query(self) -> bool:
-        """True if reading a position now gets in nobody's way."""
+        """Whether asking the controller for a position is safe and will not block."""
         return (
             self._gantry.is_connected
             and self._gantry.connection.is_connected  # a dead link would block on reconnecting
@@ -912,7 +998,11 @@ class StepJogController:
         )
 
     def _follow_position(self) -> None:
-        """Read one axis if due, and redraw if it moved: the one being stepped, else in turn."""
+        """Keep the position on the screen up to date.
+
+        Asks for one axis at a time, at most every 0.5 s, which the controller is known
+        to handle.
+        """
         now = time.monotonic()
         due = now - self._last_query >= _POSITION_POLL_S
         if not due or not self._fitted or not self._pendant.connected:
@@ -958,7 +1048,12 @@ class StepJogController:
         self._pendant.write_display(label, values, numbered=limits_off, feed=feed)
 
     def _screen(self) -> tuple[DisplayMode, bool, int]:
-        """The label, whether to mark the axes because soft limits are off, and the F: number."""
+        """Work out what the screen should show, apart from the coordinates.
+
+        Returns:
+            Tuple of the label, whether soft limits are off (shown by rows X1, Y1 and
+            Z1), and the feed value, which is 0 while the wheel is off.
+        """
         if self._rig.halted in (STOP, ESTOP):
             label = DisplayMode.RESET
         elif not self.manual:

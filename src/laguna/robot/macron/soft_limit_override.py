@@ -1,13 +1,11 @@
-"""Temporarily widens the controller's soft travel limits (NLT/PLT), and puts them back.
+"""Switches the gantry's soft limits off for a while, and reliably back on.
 
-The danger is not the widening but forgetting it: the limits live in the
-controller, so a crash with the override on leaves the gantry unprotected for
-whoever connects next. The real values are therefore written to a file before
-anything is changed, and that file is deleted only once every limit has been
-restored *and read back*. If the file exists, limits are not to be trusted.
+The limits are stored in the controller, so they would stay off after this program
+crashes. The real limits are therefore saved to a file first, and the file is
+deleted only once they are back and confirmed. While the file exists, the limits
+count as off.
 
-Values are saved in raw controller units, not mm, so a changed
-``coordinate_offset`` or scale in config cannot shift them on restore.
+"Off" means set to 100 m either way.
 """
 
 from __future__ import annotations
@@ -31,26 +29,26 @@ WIDE_LIMIT_MM = 1e5
 
 
 class SoftLimitOverride:
-    """Saves, widens and restores the soft limits of the linear axes.
+    """Widens the soft limits of the linear axes, and restores them.
 
-    Theta is left alone: it has no position limits and reading them times out.
+    Use `GantryController.override_soft_limits()` and `restore_soft_limits()`, which
+    also check that nothing is moving.
     """
 
     def __init__(
         self, cmd: MMCCommands, axes: Tuple[Axis, ...], backup_file: Optional[str]
     ) -> None:
-        """Set up without touching the controller.
+        """Prepare without changing anything.
 
         Args:
-            cmd: Command wrapper for the controller.
-            axes: Configured axes; the rotary one is skipped.
-            backup_file: Where the real limits are kept while widened. None
-                disables the override.
+            cmd: Command interface to the controller.
+            axes: The gantry's axes. Theta has no soft limits and is left out.
+            backup_file: Absolute path of the file that keeps the real limits. With None,
+                the limits cannot be switched off.
 
         Raises:
-            ValueError: ``backup_file`` is a relative path. After a crash, a
-                session started from another folder would not find it, and the
-                limits would stay off with nothing to say so.
+            ValueError: If the path is not absolute. A relative one would not be found
+                again from another working directory.
         """
         path = Path(backup_file).expanduser() if backup_file else None
         if path is not None and not path.is_absolute():
@@ -62,18 +60,19 @@ class SoftLimitOverride:
 
     @property
     def active(self) -> bool:
-        """True while limits are widened, or were left so by an earlier process."""
+        """True while the limits are off, or not confirmed to be back on."""
         return self._path is not None and self._path.exists()
 
     def activate(self) -> None:
-        """Save every limit, then widen them all. A no-op if already active.
+        """Save the real limits, then switch them off. Does nothing if they already are.
+
+        If this fails partway, it puts the limits back.
 
         Raises:
-            SnapMotionError: No backup file is configured, or the controller
-                refused a command. Whatever had been widened is put back.
-                Also if a limit is already wide: saving that as the real
-                value would lose the real one for good.
-            OSError: The backup could not be written; nothing was changed.
+            SnapMotionError: If no backup file is configured, a limit is already so wide
+                that it cannot be the real one, or the controller does not confirm a
+                change.
+            OSError: If the backup file cannot be written. Nothing has changed then.
         """
         if self._path is None:
             raise SnapMotionError(
@@ -108,11 +107,11 @@ class SoftLimitOverride:
                 raise
 
     def restore(self) -> bool:
-        """Put the saved limits back and confirm them. Never raises.
+        """Put the real limits back and confirm each one. Never raises.
 
         Returns:
-            True if the limits are the real ones. False leaves the backup file
-            in place, so the next attempt can finish the job.
+            True if the real limits are in force. If False, the log says what to do, and
+            the backup file is kept.
         """
         with self._lock:
             if not self.active:
@@ -146,7 +145,16 @@ class SoftLimitOverride:
             return True
 
     def _write(self, axis: Axis, negative_raw: float, positive_raw: float) -> None:
-        """Set both limits of one axis and read them back."""
+        """Set one axis's limits and read them back.
+
+        Args:
+            axis: The axis.
+            negative_raw: Lower limit, in controller units.
+            positive_raw: Upper limit, in controller units.
+
+        Raises:
+            SnapMotionError: If a limit does not read back as written.
+        """
         cmd = self._cmd
         for value, setter, getter, label in (
             (negative_raw, cmd.set_negative_limit, cmd.get_negative_limit, "NLT"),
@@ -159,6 +167,11 @@ class SoftLimitOverride:
                 raise SnapMotionError(0, f"{label} reads back {actual:g}, expected {value:g}")
 
     def _save(self, saved: Dict[str, Tuple[float, float]]) -> None:
+        """Write the backup file in one step, and make sure it is on disk.
+
+        Args:
+            saved: Lower and upper limit by axis name, in controller units.
+        """
         assert self._path is not None
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_name(self._path.name + ".tmp")
@@ -169,6 +182,11 @@ class SoftLimitOverride:
         os.replace(tmp, self._path)
 
     def _load(self) -> Dict[str, Tuple[float, float]]:
+        """Read the backup file.
+
+        Returns:
+            Lower and upper limit by axis name, in controller units.
+        """
         assert self._path is not None
         limits = json.loads(self._path.read_text())["raw_limits"]
         return {name: (float(neg), float(pos)) for name, (neg, pos) in limits.items()}

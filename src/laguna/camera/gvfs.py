@@ -1,9 +1,7 @@
-"""Release USB cameras from GNOME gvfs before libgphoto2 access.
+"""Free USB cameras for laguna on a Linux desktop.
 
-Two helpers are provided and are typically called together:
-
-    release_gphoto_usb()  # kill gvfsd-gphoto2 so it can't re-claim
-    reset_usb_cameras()   # USB bus-reset each camera to clear stale PTP sessions
+GNOME mounts a camera as soon as it is plugged in, and then no other program
+can open it.
 """
 
 from __future__ import annotations
@@ -24,18 +22,12 @@ CANON_VENDOR_ID = "04a9"         # Canon Inc.
 
 
 def release_gphoto_usb() -> int:
-    """Release Canon cameras from gvfs and stop gvfsd-gphoto2.
+    """Make the desktop let go of any camera it has mounted.
 
-    If gvfsd-gphoto2 is simply killed with SIGTERM, it exits without calling
-    camera.exit(), which leaves the camera in a dangling PTP session and causes
-    the next gphoto2 connection to fail with [-105] or [-1].
+    Unmounts the cameras, then ends the current user's `gvfsd-gphoto2` processes.
 
-    This function first asks gvfs to unmount gphoto2 mounts cleanly via ``gio``
-    (which triggers a proper camera.exit()), then kills any remaining process.
-    A short settle wait lets the camera close its PTP session before the caller
-    attempts to open a new one.
-
-    Returns the number of gvfsd-gphoto2 processes that were stopped.
+    Returns:
+        Number of processes that were told to stop.
     """
     # Step 1: clean unmount via gio so gvfsd calls camera.exit() before dying
     try:
@@ -80,19 +72,18 @@ def release_gphoto_usb() -> int:
 
 
 def reset_usb_cameras(vendor_id: str = CANON_VENDOR_ID, settle_s: float = 5.0) -> list[str]:
-    """Send a USB bus-reset to every camera from the given vendor.
+    """Reset every USB device from one vendor.
 
-    This is the heavier second-level recovery: it clears stale PTP sessions
-    that survive a gvfs release (e.g. from a previous crashed connection).
-    After reset the camera re-enumerates and gets a new device number, so
-    callers should re-run gphoto2 auto-detect to find the new ports.
+    Use this for a camera left in a bad state by a crashed connection. Cameras get
+    new USB ports afterwards, so connect again by serial number. Devices that
+    cannot be reset are logged and skipped.
 
     Args:
-        vendor_id:  USB vendor ID to match (default: Canon ``04a9``).
-        settle_s:   Seconds to wait after reset for re-enumeration.
+        vendor_id: USB vendor ID in hex. Defaults to Canon.
+        settle_s: Time to wait for the devices to come back, in seconds.
 
     Returns:
-        List of device paths that were successfully reset.
+        Device paths that were reset.
     """
     reset_devs: list[str] = []
 
@@ -135,12 +126,11 @@ def reset_usb_cameras(vendor_id: str = CANON_VENDOR_ID, settle_s: float = 5.0) -
 
 
 def detect_camera_ports() -> list[str]:
-    """Return gphoto2 USB port strings for all currently detected cameras.
+    """List the ports of attached cameras.
 
-    Example return value: ['usb:001,057', 'usb:001,058']
-
-    Call this after reset_usb_cameras() to get the freshly assigned ports
-    before reconnecting.
+    Returns:
+        gphoto2 port names, such as `usb:001,005`. Empty if gphoto2 is not
+        installed.
     """
     try:
         import gphoto2 as gp

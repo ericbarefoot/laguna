@@ -1,50 +1,14 @@
-"""Affine reference frames: put every instrument's data in one coordinate system.
+"""Convert between gantry, instrument and experiment coordinates.
 
-Each instrument sees the world from where it is bolted. The Gocator's laser
-line, the OD2000's dot and the WTT12L's dot are at three different places on
-the carriage, and the Gocator's own axes are rotated relative to the gantry's
-(see :mod:`laguna.scanner.mounting`). Without a common frame, "the same spot"
-means three different gantry positions and three incomparable coordinates.
+All lengths are in mm. Two kinds of transform are kept apart:
 
-Two kinds of transform, deliberately kept separate
---------------------------------------------------
-**Mount** (per instrument, fixed by the hardware): where that instrument's
-measurement point sits relative to the gantry's commanded origin, and how its
-axes are turned. Measured once when the rig is built or an instrument moves.
+- A mount belongs to one instrument. It gives the position of its measuring
+  point relative to the gantry's commanded point, and how its axes are turned.
+- The experiment frame places the origin and axes that you plan in, relative to
+  the gantry's axes.
 
-**Experiment frame** (per project, chosen by you): a rigid transform from
-gantry coordinates to whatever origin and orientation the experiment wants —
-typically a corner of the flume, so every coordinate comes out positive.
-Changing it re-labels all output without touching any mount.
-
-They compose in one direction::
-
-    experiment_point = experiment_from_gantry @ translate(gantry_position)
-                                             @ mount_i @ sensor_reading
-
-and invert for positioning — "put the OD2000's dot at experiment (x, y, z),
-what do I command?" — which is what makes it possible to re-scan a transect
-with a *different* instrument by naming the transect, not the robot position.
-
-Everything is millimetres, and every transform is rigid (rotation plus
-translation). Non-rigid matrices are rejected: a scale or shear would
-silently distort real geometry, and nothing here has a legitimate use for one.
-
-Config::
-
-    frames:
-      experiment:                     # gantry -> experiment
-        translation: [500, 300, 0]    # move the origin to a flume corner
-        rotation_deg: 0               # about Z, optional
-      instruments:
-        gocator:
-          axes: {scan_x: -Y, scan_y: +X, scan_z: +Z}   # see scanner.mounting
-          translation: [0, 0, -325]                    # standoff below the carriage
-          carried_by: [X, Y]                           # not on the Z axis: its height is fixed
-        od2000:
-          translation: [52.0, -18.0, 0]
-        wtt12l:
-          translation: [52.0, 31.0, 0]
+Only rotations and translations are allowed, because a scale or a mirror would
+distort the measured shape.
 """
 
 from __future__ import annotations
@@ -67,7 +31,17 @@ _RIGID_TOL = 1e-6
 
 
 def _axis_index(name: str) -> int:
-    """Index of a Cartesian axis name, with a clear error for anything else."""
+    """Return the column number of an axis.
+
+    Args:
+        name: `"X"`, `"Y"` or `"Z"`.
+
+    Returns:
+        0, 1 or 2.
+
+    Raises:
+        ValueError: If the name is anything else.
+    """
     try:
         return "XYZ".index(name)
     except ValueError:
@@ -75,28 +49,23 @@ def _axis_index(name: str) -> int:
 
 
 class AffineTransform:
-    """A rigid 4x4 homogeneous transform, mapping points from one frame to another.
+    """Rotation and translation in 3-D, held as a 4x4 matrix.
 
-    Read a transform's name as *target*_from_*source*: ``apply()`` takes
-    points in the source frame and returns them in the target frame.
+    `a @ b` applies `b` first, then `a`.
 
-    Args:
-        matrix: 4x4 homogeneous matrix. Defaults to the identity.
-
-    Raises:
-        ValueError: If the matrix isn't 4x4, isn't a proper rigid transform
-            (rotation must be orthonormal with determinant +1), or has a
-            bottom row other than ``[0, 0, 0, 1]``.
+    Attributes:
+        matrix: The 4x4 homogeneous matrix. The translation is in mm.
     """
 
     def __init__(self, matrix: Optional[np.ndarray] = None) -> None:
-        """Initialize an affine transform.
+        """Wrap a matrix after checking that it is a rigid transform.
 
         Args:
-            matrix: 4x4 homogeneous matrix. Defaults to identity.
+            matrix: 4x4 homogeneous matrix. Identity if omitted.
 
         Raises:
-            ValueError: If matrix is not 4x4, not rigid, or invalid.
+            ValueError: If the matrix has the wrong shape or bottom row, or if it
+                scales, shears or mirrors.
         """
         m = np.eye(4) if matrix is None else np.asarray(matrix, dtype=float)
         if m.shape != (4, 4):
@@ -126,25 +95,25 @@ class AffineTransform:
 
     @classmethod
     def identity(cls) -> "AffineTransform":
-        """Return the identity transform.
+        """Return the transform that changes nothing.
 
         Returns:
-            Identity transform that leaves points unchanged.
+            The identity transform.
         """
         return cls()
 
     @classmethod
     def from_translation(cls, xyz: Sequence[float]) -> "AffineTransform":
-        """Create a pure translation transform.
+        """Build a pure translation.
 
         Args:
-            xyz: [x, y, z] offset in mm.
+            xyz: Offset in mm.
 
         Returns:
-            Translation transform.
+            The transform.
 
         Raises:
-            ValueError: If xyz does not have 3 values.
+            ValueError: If there are not exactly three values.
         """
         vec = np.asarray(xyz, dtype=float).ravel()
         if vec.size != 3:
@@ -155,13 +124,13 @@ class AffineTransform:
 
     @classmethod
     def from_rotation_z(cls, degrees: float) -> "AffineTransform":
-        """Create a rotation about Z.
+        """Build a rotation about the Z axis.
 
         Args:
-            degrees: Rotation angle in degrees.
+            degrees: Angle, counter-clockwise when seen from +Z.
 
         Returns:
-            Rotation transform about Z axis.
+            The transform.
         """
         c, s = np.cos(np.radians(degrees)), np.sin(np.radians(degrees))
         m = np.eye(4)
@@ -170,17 +139,17 @@ class AffineTransform:
 
     @classmethod
     def from_axis_map(cls, **axes: str) -> "AffineTransform":
-        """Build from a sensor axis map.
+        """Build a rotation from a map of sensor axes to gantry axes.
 
         Args:
-            **axes: Axis map in the form e.g. ``scan_x="-Y", scan_y="+X"``.
-                Shares parsing with laguna.scanner.mounting.SensorMounting.
+            **axes: `scan_x`, `scan_y` and `scan_z`, each a signed axis name such as
+                `"-X"`. See `SensorMounting`.
 
         Returns:
-            Transform with the specified axis mapping.
+            The transform.
 
         Raises:
-            ValueError: If the axis map is invalid or mirrored.
+            ValueError: If the map is invalid or mirrors the data.
         """
         from .scanner.mounting import SensorMounting
 
@@ -191,25 +160,29 @@ class AffineTransform:
 
     @classmethod
     def from_config(cls, config: Optional[Dict[str, Any]]) -> "AffineTransform":
-        """Build from a config dictionary.
+        """Build a transform from a config section.
+
+        The parts are applied in this order: `axes`, `rotation_deg`, then the
+        translation.
 
         Args:
-            config: Config block with recognized keys applied in this order:
-                matrix (4x4, overrides all), axes (sensor map), rotation_deg
-                (about Z), then either translation or origin ([x, y, z] in
-                mm). Rotation is applied first, then translation, so
-                translation is read in the *target* frame: it is where the
-                source frame's origin lands, and it changes whenever the
-                rotation does. ``origin`` states the same offset the other
-                way round — the *source-frame* point that becomes the target
-                origin (translation = -rotation @ origin) — so changing
-                rotation_deg leaves that physical point where it was.
+            config: Any of these keys. Empty or None gives the identity.
+
+                - `matrix`: full 4x4 matrix. The other keys are then ignored.
+                - `axes`: axis map, as in `from_axis_map()`.
+                - `rotation_deg`: rotation about Z in degrees.
+                - `translation`: where the source origin lands in the target frame,
+                  in mm.
+                - `origin`: the source-frame point that becomes the target origin, in
+                  mm. Unlike `translation`, it keeps its meaning when the rotation
+                  changes.
 
         Returns:
-            Transform from the config.
+            The transform.
 
         Raises:
-            ValueError: If config contains unknown keys or invalid values.
+            ValueError: If a key is unknown, if both `translation` and `origin` are
+                given, or if a value is invalid.
         """
         if not config:
             return cls.identity()
@@ -244,18 +217,21 @@ class AffineTransform:
     # -- algebra --------------------------------------------------------
 
     def __matmul__(self, other: "AffineTransform") -> "AffineTransform":
-        """Compose two transforms.
+        """Combine two transforms.
+
+        Args:
+            other: Transform to apply first.
 
         Returns:
-            Composed transform such that (a @ b).apply(p) == a.apply(b.apply(p)).
+            The combined transform.
         """
         return AffineTransform(self.matrix @ other.matrix)
 
     def inverse(self) -> "AffineTransform":
-        """Compute the reverse mapping.
+        """Return the transform that undoes this one.
 
         Returns:
-            Transform mapping from target frame back to source frame.
+            The inverse transform.
         """
         rot = self.matrix[:3, :3]
         inv = np.eye(4)
@@ -265,33 +241,25 @@ class AffineTransform:
 
     @property
     def translation(self) -> np.ndarray:
-        """The offset component in mm.
-
-        Returns:
-            [x, y, z] translation vector.
-        """
+        """Copy of the translation, as `[x, y, z]` in mm."""
         return self.matrix[:3, 3].copy()
 
     @property
     def is_identity(self) -> bool:
-        """Check if this is the identity transform.
-
-        Returns:
-            True if this transform leaves points untouched.
-        """
+        """Whether this transform changes nothing."""
         return bool(np.allclose(self.matrix, np.eye(4), atol=_RIGID_TOL))
 
     def apply(self, points: np.ndarray) -> np.ndarray:
-        """Map points into the target frame.
+        """Transform one or more points.
 
         Args:
-            points: (3,) single point or (N, 3) array of points.
+            points: Array of shape (3,) or (N, 3), in mm.
 
         Returns:
-            Transformed point(s) in the target frame, same shape as input.
+            New array of the same shape.
 
         Raises:
-            ValueError: If points is not (3,) or (N, 3).
+            ValueError: If the shape is anything else.
         """
         pts = np.asarray(points, dtype=float)
         single = pts.ndim == 1
@@ -304,19 +272,15 @@ class AffineTransform:
         return out[0] if single else out
 
     def to_dict(self) -> Dict[str, Any]:
-        """Export to round-trippable config form.
+        """Return a form that `from_config()` can read.
 
         Returns:
-            Dict with 'matrix' key containing the 4x4 matrix as a nested list.
+            Dict with the key `matrix`.
         """
         return {"matrix": self.matrix.tolist()}
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        """Return a string representation of the transform.
-
-        Returns:
-            Debugging representation showing translation.
-        """
+        """Return a short description that shows the translation only."""
         t = self.translation
         return f"AffineTransform(translation=[{t[0]:.3f}, {t[1]:.3f}, {t[2]:.3f}])"
 
@@ -324,17 +288,12 @@ class AffineTransform:
 class InstrumentFrame:
     """Where one instrument measures, relative to the gantry's commanded point.
 
-    Args:
-        name: Instrument key, matching its config/subsystem name.
-        mount: Transform from the instrument's own frame to the gantry frame,
-            with the gantry at its origin.
-        reference_point: The point *in the instrument's own frame* that
-            "where it measures" refers to — the laser dot for a rangefinder.
-            Defaults to that frame's origin.
-        carried_by: The gantry axes that move this instrument. Defaults to
-            all of X, Y and Z. An instrument that isn't on an axis (e.g. a
-            Gocator bolted to the carriage beside the Z axis) ignores that
-            axis's position when its readings are placed.
+    Attributes:
+        name: Instrument name.
+        mount: Transform from instrument coordinates to gantry-aligned axes.
+        reference_point: The point in instrument coordinates that should land on
+            a target, in mm.
+        carried_by: Gantry axes that move this instrument.
     """
 
     def __init__(
@@ -344,20 +303,19 @@ class InstrumentFrame:
         reference_point: Sequence[float] = (0.0, 0.0, 0.0),
         carried_by: Sequence[str] = ("X", "Y", "Z"),
     ) -> None:
-        """Initialize an instrument frame.
+        """Describe an instrument's mount.
 
         Args:
-            name: Instrument key matching its config/subsystem name.
-            mount: Transform from instrument frame to gantry frame.
-                Defaults to identity.
-            reference_point: The point in the instrument's frame that
-                represents "where it measures" (e.g., laser dot). Defaults
-                to origin (0, 0, 0).
-            carried_by: Gantry axes ("X", "Y", "Z") that move the instrument.
+            name: Instrument name, such as `"gocator"`.
+            mount: Transform from instrument coordinates to gantry-aligned axes.
+                Identity if omitted.
+            reference_point: Measuring point in instrument coordinates, in mm.
+            carried_by: Gantry axes that move the instrument. Leave out Z, for
+                example, for an instrument that is not on the Z arm.
 
         Raises:
-            ValueError: If reference_point does not have 3 values, or
-                carried_by names something other than X, Y or Z.
+            ValueError: If `reference_point` does not have three values, or if an axis
+                name is not X, Y or Z.
         """
         self.name = name
         self.mount = mount or AffineTransform.identity()
@@ -373,14 +331,13 @@ class InstrumentFrame:
         self._carried_mask = np.array([a in self.carried_by for a in "XYZ"], dtype=float)
 
     def carried_position(self, gantry_position: Sequence[float]) -> np.ndarray:
-        """Return the part of a gantry position that actually moves this instrument.
+        """Keep the parts of a gantry position that move this instrument.
 
         Args:
-            gantry_position: ``(3,)`` or ``(N, 3)`` gantry X/Y/Z positions.
+            gantry_position: Gantry X, Y, Z in mm.
 
         Returns:
-            The same shape, with axes not in ``carried_by`` set to 0 (including
-            any that were NaN).
+            The position, with 0 for the axes that do not carry it.
         """
         # where(), not a multiply: a NaN in a non-carried axis (what
         # gantry_target_for() returns there) must become 0, not stay NaN.
@@ -388,27 +345,23 @@ class InstrumentFrame:
 
     @property
     def offset(self) -> np.ndarray:
-        """Get the gantry-frame offset to where this instrument measures.
-
-        Returns:
-            [x, y, z] offset from the gantry's commanded point to the
-            measurement point.
-        """
+        """Measuring point relative to the gantry's commanded point, in mm."""
         return self.mount.apply(self.reference_point)
 
     @classmethod
     def from_config(cls, name: str, config: Optional[Dict[str, Any]]) -> "InstrumentFrame":
-        """Build from a frames.instruments config block.
+        """Build a frame from one entry under `frames.instruments`.
 
         Args:
-            name: Instrument key.
-            config: Config dict: the transform keys of
-                AffineTransform.from_config(), plus optional
-                ``reference_point`` and ``carried_by`` (e.g. ``[X, Y]``).
+            name: Instrument name.
+            config: `reference_point`, `carried_by` and the keys that
+                `AffineTransform.from_config()` takes.
 
         Returns:
-            InstrumentFrame with the specified mount, reference point and
-            carrying axes.
+            The frame.
+
+        Raises:
+            ValueError: If a key or value is invalid.
         """
         config = dict(config or {})
         reference_point = config.pop("reference_point", (0.0, 0.0, 0.0))
@@ -421,21 +374,19 @@ class InstrumentFrame:
         )
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        """Return a string representation of the instrument frame.
-
-        Returns:
-            Debugging representation showing name and offset.
-        """
+        """Return a short description that shows the offset."""
         o = self.offset
         return f"InstrumentFrame({self.name!r}, offset=[{o[0]:.3f}, {o[1]:.3f}, {o[2]:.3f}])"
 
 
 class FrameRegistry:
-    """Every instrument's mount plus the experiment frame, in one place.
+    """The experiment frame and every instrument's mount.
 
-    Build from the ``frames:`` config section via :meth:`from_config`, or
-    reach it as ``lab.frames`` once a :class:`~laguna.core.FlumeLab` is
-    constructed.
+    `FlumeLab` exposes one as `lab.frames`.
+
+    Attributes:
+        experiment_from_gantry: Transform from gantry to experiment coordinates.
+        instruments: `InstrumentFrame` by name.
     """
 
     def __init__(
@@ -443,30 +394,28 @@ class FrameRegistry:
         experiment_from_gantry: Optional[AffineTransform] = None,
         instruments: Optional[Dict[str, InstrumentFrame]] = None,
     ) -> None:
-        """Initialize a frame registry.
+        """Create a registry.
 
         Args:
-            experiment_from_gantry: Transform from gantry to experiment frame.
-                Defaults to identity.
-            instruments: Dict mapping instrument keys to InstrumentFrame objects.
-                Defaults to empty.
+            experiment_from_gantry: Transform from gantry to experiment coordinates.
+                Identity if omitted.
+            instruments: `InstrumentFrame` by name.
         """
         self.experiment_from_gantry = experiment_from_gantry or AffineTransform.identity()
         self.instruments: Dict[str, InstrumentFrame] = dict(instruments or {})
 
     @classmethod
     def from_config(cls, config: Optional[Dict[str, Any]]) -> "FrameRegistry":
-        """Build from the ``frames:`` config section.
+        """Build a registry from the `frames` config section.
 
         Args:
-            config: Config dict with optional 'experiment' and 'instruments'
-                keys. Missing or None yields identity transforms.
+            config: Section with optional `experiment` and `instruments` keys.
 
         Returns:
-            FrameRegistry with experiment frame and all instrument frames.
+            The registry.
 
         Raises:
-            ValueError: If config contains unknown keys.
+            ValueError: If a key or value is invalid.
         """
         config = config or {}
         unknown = set(config) - {"experiment", "instruments"}
@@ -487,30 +436,29 @@ class FrameRegistry:
     # ------------------------------------------------------------------
 
     def add(self, frame: InstrumentFrame) -> "FrameRegistry":
-        """Register an instrument's mount.
+        """Add or replace an instrument.
 
         Args:
-            frame: InstrumentFrame to register.
+            frame: The instrument's frame.
 
         Returns:
-            self, for method chaining.
+            This registry, so calls can be chained.
         """
         self.instruments[frame.name] = frame
         return self
 
     def frame_for(self, instrument: str) -> InstrumentFrame:
-        """Look up an instrument, defaulting to a zero-offset frame.
+        """Look up an instrument's frame.
 
-        An unconfigured instrument is treated as measuring at the gantry's
-        commanded point (the default), keeping unconfigured rigs behaving as
-        before.
+        Warning:
+            An instrument with no entry gets a zero offset. This is logged only at
+            DEBUG level, so a misspelled name can go unnoticed.
 
         Args:
-            instrument: Instrument key.
+            instrument: Instrument name.
 
         Returns:
-            InstrumentFrame for the instrument, or a zero-offset frame if
-            unconfigured.
+            Its frame, or a new one with a zero offset.
         """
         frame = self.instruments.get(instrument)
         if frame is None:
@@ -530,57 +478,53 @@ class FrameRegistry:
         points: np.ndarray,
         gantry_position: Sequence[float] = (0.0, 0.0, 0.0),
     ) -> np.ndarray:
-        """Map an instrument's readings into the experiment frame.
+        """Convert an instrument's measurements to experiment coordinates.
 
         Args:
-            instrument: Instrument key, e.g. ``"gocator"``.
-            points: ``(3,)`` or ``(N, 3)`` in the *instrument's own* frame.
-            gantry_position: Where the gantry was when the reading was taken,
-                in gantry coordinates. Axes the instrument isn't carried by
-                are ignored (see ``InstrumentFrame.carried_by``).
+            instrument: Instrument that made them.
+            points: Points in instrument coordinates, (3,) or (N, 3), in mm.
+            gantry_position: Gantry X, Y, Z when they were measured, in mm.
 
         Returns:
-            The same shape, in experiment coordinates.
+            Points in experiment coordinates, in the same shape.
         """
         frame = self.frame_for(instrument)
         gantry_points = frame.mount.apply(points) + frame.carried_position(gantry_position)
         return self.experiment_from_gantry.apply(gantry_points)
 
     def gantry_axis_for(self, experiment_axis: str) -> str:
-        """Get the gantry axis that moves along an experiment axis.
+        """Find the gantry axis that runs along an experiment axis.
 
-        They coincide when the experiment frame is rotated 0 or 180 degrees
-        about Z, and swap at 90 or 270 (experiment X is then gantry Y).
+        The direction may be reversed; only the axis is returned.
 
         Args:
-            experiment_axis: ``"X"``, ``"Y"`` or ``"Z"``.
+            experiment_axis: `"X"`, `"Y"` or `"Z"`.
 
         Returns:
             The gantry axis name.
 
         Raises:
-            ValueError: If the experiment axis is diagonal in gantry axes,
-                so no single gantry axis follows it.
+            ValueError: If the experiment frame is not rotated by a multiple of 90
+                degrees, so that no single axis matches.
         """
         i = _axis_index(experiment_axis)
         # experiment = R @ gantry + t: experiment axis i's gantry direction is row i of R.
         return "XYZ"[self._axis_of(self.experiment_from_gantry.matrix[i, :3], f"experiment {experiment_axis}")]
 
     def experiment_axis_for(self, gantry_axis: str) -> str:
-        """Get the experiment axis a gantry axis moves along.
+        """Find the experiment axis that runs along a gantry axis.
 
-        The inverse of :meth:`gantry_axis_for`; use it to plan a survey that
-        always scans on a chosen gantry axis, whatever the experiment frame's
-        rotation.
+        The direction may be reversed; only the axis is returned.
 
         Args:
-            gantry_axis: ``"X"``, ``"Y"`` or ``"Z"``.
+            gantry_axis: `"X"`, `"Y"` or `"Z"`.
 
         Returns:
             The experiment axis name.
 
         Raises:
-            ValueError: If the gantry axis is diagonal in experiment axes.
+            ValueError: If the experiment frame is not rotated by a multiple of 90
+                degrees, so that no single axis matches.
         """
         j = _axis_index(gantry_axis)
         # gantry axis j moves along column j of R in experiment coordinates.
@@ -598,24 +542,28 @@ class FrameRegistry:
         return idx
 
     def gantry_to_experiment(self, points: np.ndarray) -> np.ndarray:
-        """Map points from gantry coordinates to experiment frame.
+        """Convert gantry coordinates to experiment coordinates.
+
+        Instrument offsets are not applied.
 
         Args:
-            points: (3,) or (N, 3) points in gantry coordinates.
+            points: Points of shape (3,) or (N, 3), in mm.
 
         Returns:
-            Points in experiment frame, same shape as input.
+            Converted points in the same shape.
         """
         return self.experiment_from_gantry.apply(points)
 
     def experiment_to_gantry(self, points: np.ndarray) -> np.ndarray:
-        """Map points from experiment frame to gantry coordinates.
+        """Convert experiment coordinates to gantry coordinates.
+
+        Instrument offsets are not applied.
 
         Args:
-            points: (3,) or (N, 3) points in experiment coordinates.
+            points: Points of shape (3,) or (N, 3), in mm.
 
         Returns:
-            Points in gantry coordinates, same shape as input.
+            Converted points in the same shape.
         """
         return self.experiment_from_gantry.inverse().apply(points)
 
@@ -627,30 +575,20 @@ class FrameRegistry:
         experiment_point: Sequence[float],
         reference_point: Optional[Sequence[float]] = None,
     ) -> np.ndarray:
-        """Gantry position that puts `instrument`'s measurement point on a target.
+        """Find the gantry position that puts an instrument on an experiment point.
 
-        This is what lets you name a *place* instead of a robot position:
-        ask for the OD2000 at experiment (x, y, z), scan, then ask for the
-        WTT12L at the same (x, y, z) and get a different gantry command that
-        lands its dot in the same physical spot.
+        Warning:
+            The result holds NaN for each axis that does not carry the instrument.
+            Never send NaN to a move. `lab.place()` leaves those axes alone.
 
         Args:
-            instrument: Instrument key.
-            experiment_point: Desired measurement location, experiment frame.
-            reference_point: Override the instrument's configured
-                reference point, in its own frame, for a one-off target
-                other than its usual measurement point — e.g. a Gocator
-                swath edge rather than its centerline (see
-                ``laguna.survey.SurveyRunner``). Defaults to the
-                instrument's configured reference point.
+            instrument: Instrument to position.
+            experiment_point: Target in experiment coordinates, in mm.
+            reference_point: Point in instrument coordinates to put on the target, in
+                place of the instrument's own.
 
         Returns:
-            ``(3,)`` gantry position to command. Axes the instrument is not
-            carried by (``InstrumentFrame.carried_by``) are NaN: moving them
-            would not change where the instrument measures, so there is
-            nothing to command. Never pass the NaNs to a move; use
-            ``lab.place()``, which skips them, or drop them with
-            ``np.isfinite``.
+            Gantry X, Y, Z in mm.
         """
         target_gantry = self.experiment_to_gantry(
             np.asarray(experiment_point, dtype=float)
@@ -670,23 +608,16 @@ class FrameRegistry:
         instrument: str,
         gantry_position: Sequence[float],
     ) -> np.ndarray:
-        """Experiment-frame point `instrument` is measuring at a commanded gantry position.
+        """Find the experiment point an instrument is measuring.
 
-        Inverse of :meth:`gantry_target_for`: that method answers "what do I
-        command to put this instrument on this experiment point"; this
-        answers "given wherever the gantry actually is, what experiment
-        point is this instrument measuring right now." Useful for
-        translating a paused/aborted pass's last commanded position back
-        into experiment coordinates, or for logging what a pass actually
-        covered rather than what it was asked to.
+        This reverses `gantry_target_for()`.
 
         Args:
-            instrument: Instrument key.
-            gantry_position: Commanded gantry position, gantry frame. Axes the
-                instrument isn't carried by are ignored.
+            instrument: Instrument name.
+            gantry_position: Gantry X, Y, Z in mm.
 
         Returns:
-            ``(3,)`` point in experiment coordinates.
+            Experiment X, Y, Z in mm.
         """
         frame = self.frame_for(instrument)
         measured_gantry = frame.carried_position(gantry_position) + frame.offset
@@ -698,21 +629,17 @@ class FrameRegistry:
         to_instrument: str,
         gantry_position: Sequence[float],
     ) -> np.ndarray:
-        """Compute gantry position to put to_instrument where from_instrument was.
-
-        Direct form of "re-scan with the other sensor" when you have the
-        original gantry position. Independent of the experiment frame.
+        """Find the gantry position that puts a second instrument where the first is.
 
         Args:
-            from_instrument: Source instrument key.
-            to_instrument: Target instrument key.
-            gantry_position: [x, y, z, ...] original gantry position. Axes
-                ``from_instrument`` is not carried by are ignored.
+            from_instrument: Instrument that is on the point now.
+            to_instrument: Instrument to put there instead.
+            gantry_position: Current gantry position in mm. Values after X, Y, Z are
+                copied unchanged.
 
         Returns:
-            [x, y, z, ...] gantry position for the target instrument. Axes
-            ``to_instrument`` is not carried by are NaN (nothing to command
-            there); see :meth:`gantry_target_for`.
+            Gantry position in mm, with NaN for X, Y or Z axes that do not carry the
+            second instrument.
         """
         src, dst = self.frame_for(from_instrument), self.frame_for(to_instrument)
         out = np.asarray(gantry_position, dtype=float).copy()
@@ -721,10 +648,11 @@ class FrameRegistry:
         return out
 
     def describe(self) -> Dict[str, Any]:
-        """Human-readable summary for logs and get_status().
+        """Summarise the registry for logging.
 
         Returns:
-            Dict with experiment frame translation and instrument offsets.
+            Dict with `experiment_translation_mm`, `experiment_is_identity` and
+            `instruments`, which holds each instrument's offset in mm.
         """
         return {
             "experiment_translation_mm": self.experiment_from_gantry.translation.tolist(),
@@ -745,68 +673,33 @@ def orient_scan(
     dtype: Any = np.float32,
     output: Optional[Union[str, Path]] = None,
 ) -> "SurfaceScan":
-    """Return a copy of `scan` with every point already in experiment coordinates.
+    """Place a Gocator surface scan in experiment coordinates.
 
-    Explicit and separate from acquisition, mirroring
-    :func:`~laguna.robot.macron.profiler.orient_profile` for the rangefinder
-    transect case — same purpose (place raw sensor data in the shared
-    experiment frame), same call shape (raw object in, same type out, an
-    optional file `output`), different sensor geometry underneath.
+    The sensor has no encoder, so its travel axis only says in what order rows
+    were captured. This puts the first captured row at the position where the
+    pass began and runs the rest in the direction that the gantry moved. It then
+    applies the instrument offset and the experiment frame.
 
-    A surface's own coordinates are relative to where the pass began — the
-    travel axis runs from roughly -length/2 to +length/2, not from the
-    gantry position. Orienting it therefore needs the pass's starting
-    gantry position, which ``scan_with_gantry()`` already records in
-    ``scan.metadata["gantry_start_mm"]`` (with the axis in
-    ``gantry_axis``); pass `gantry_start` explicitly to override.
-
-    **Travel direction.** The sensor is fully encoderless (software/time
-    triggered — see ``scan_with_gantry()``), so its own Y is just
-    acquisition order: row 0 is whatever was captured first, the last row
-    whatever was captured last, always centred symmetrically around 0
-    regardless of which real-world direction the gantry actually moved.
-    This anchors the *first-acquired* point to the pass's real starting
-    position and orients everything else by the recorded
-    ``gantry_start_mm -> gantry_end_mm`` direction (needs both — see
-    ``scan_with_gantry()``, which records them together). Skipping that
-    orientation step — i.e. just adding the starting position as a flat
-    offset — silently mirrors the travel axis for any pass that travels in
-    the negative direction along its axis, since acquisition order no
-    longer matches increasing position; see ``docs/subsystems/scanner.md``,
-    "Sensor axes are not gantry axes." The mounting's own sign on the travel
-    axis is deliberately *not* part of this: row order has no geometric
-    direction, so only the recorded start→end direction sets it.
-
-    **Returned shape.** The transform can rotate (the experiment frame's
-    ``rotation_deg``, or an instrument mount's ``axes``), which a uniform
-    grid's separate 1D `x_mm`/`y_mm` centre arrays can't represent once
-    every cell's X/Y no longer lines up with its row/column. The returned
-    scan is therefore always per-cell (``is_uniform=False``), same physical
-    row/column layout as `scan`, with `mounting` reset to identity — the
-    transform is now baked into the coordinates themselves, so
-    ``to_points()``/``grid_axes``/``gantry_*_mm`` on the *result* no longer
-    mean "apply the mount," just "read the stored values." Every cell is
-    kept (not just valid ones), so ``save_npz()`` on the result still
-    reflects the original grid, NaNs included.
+    The input scan is not changed.
 
     Args:
-        scan: The scan to orient.
-        instrument: Which instrument frame to use.
-        frames: The lab's FrameRegistry.
-        gantry_start: Full [x, y, z] gantry position at the start of the
-            pass. Reconstructed from the scan's metadata when omitted. Axes
-            not in the instrument's ``carried_by`` are ignored.
-        dtype: Output dtype for the transformed grid.
-        output: Optional path to also write the oriented scan to — format
-            inferred from the suffix (.csv/.las/.laz/.ply/.npz).
+        scan: Scan from `GocatorScanner`, with its travel metadata.
+        instrument: Instrument name in `frames`.
+        frames: Registry with the mounts and the experiment frame.
+        gantry_start: Gantry X, Y, Z where the pass began, in mm. Read from the
+            scan's metadata if omitted.
+        dtype: Type of the output arrays.
+        output: File to write the result to. The suffix sets the format: `.csv`,
+            `.las`, `.laz`, `.ply` or `.npz`.
 
     Returns:
-        A new SurfaceScan, in experiment coordinates.
+        New scan with x, y and z stored for every cell. Invalid cells are kept as
+        NaN.
 
     Raises:
-        ValueError: If no starting position is given and the metadata
-            doesn't carry one, the pass's travel axis isn't one that carries
-            the instrument, or `output`'s suffix isn't recognized.
+        ValueError: If the starting position is unknown, if the travel axis does
+            not carry the instrument, if the scan's mounting and the frame both
+            rotate the data, or if the output suffix is unknown.
     """
     from .scanner.pointcloud import SensorMounting, SurfaceScan
 
@@ -960,39 +853,23 @@ def orient_gocator_profile(
     dtype: Any = np.float64,
     output: Optional[Union[str, Path]] = None,
 ) -> np.ndarray:
-    """Return `profile`'s points in experiment coordinates, (N, 3) XYZ mm.
-
-    A stationary single-exposure sibling of :func:`orient_scan`: a profile
-    has no travel axis to reconstruct — the sensor never moved during the
-    exposure, so there's no start/end/direction bookkeeping like
-    ``scan_with_gantry()``'s. All this needs is the gantry position the
-    profile was captured *at*, the sensor's own mounting rotation
-    (``profile.mounting`` — already applied by
-    :meth:`~laguna.scanner.profile.GocatorProfile.to_points`), the
-    instrument's frame translation, and the experiment frame.
+    """Place a single Gocator profile in experiment coordinates.
 
     Args:
-        profile: The GocatorProfile to orient.
-        instrument: Which instrument frame to use (``frames.instruments.<name>``).
-        frames: The lab's FrameRegistry.
-        gantry_position: ``[x, y, z]`` gantry position when the profile was
-            captured. Falls back to ``profile.metadata["gantry_position"]``
-            (an ``{"X": .., "Y": .., "Z": ..}``-style dict, as
-            ``scan_profile(metadata={"gantry_position": ...})`` can stamp in
-            at capture time) when omitted.
-        dtype: Output dtype.
-        output: Optional path to also write the oriented points to
-            (``.csv`` or ``.npz``).
+        profile: Profile from `GocatorScanner.scan_profile()`.
+        instrument: Instrument name in `frames`.
+        frames: Registry with the mounts and the experiment frame.
+        gantry_position: Gantry X, Y, Z at capture, in mm. Read from
+            `profile.metadata["gantry_position"]` if omitted.
+        dtype: Type of the returned array.
+        output: File to write, `.csv` or `.npz`.
 
     Returns:
-        (N, 3) array of [x, y, z] in experiment-frame mm.
+        Valid points only, of shape (N, 3), in mm.
 
     Raises:
-        ValueError: If no gantry position is available (neither passed nor
-            in metadata), the instrument frame and the profile's own
-            mounting both carry a rotation (would double-rotate — same
-            guard as :func:`orient_scan`), or `output`'s suffix isn't
-            recognized.
+        ValueError: If the position is unknown, if the profile's mounting and the
+            frame both rotate the data, or if the output suffix is unknown.
     """
     if gantry_position is None:
         stamped = profile.metadata.get("gantry_position")

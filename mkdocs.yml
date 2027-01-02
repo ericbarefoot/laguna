@@ -1,5 +1,5 @@
 site_name: laguna docs
-site_description: Hydraulic flume lab control framework — manual, guides, tutorials and API reference
+site_description: Flume lab control framework — manual, guides, tutorials and API reference
 docs_dir: docs
 repo_url: https://github.com/ericbarefoot/laguna
 
@@ -70,15 +70,46 @@ nav:
   - Home: index.md
   - Getting started:
       - getting-started/index.md
+      - Installation: getting-started/installation.md
+      - Quick start: getting-started/quickstart.md
   - Tutorials:
       - tutorials/index.md
+      - 1. Follow a schedule: tutorials/01-follow-a-schedule.md
+      - 2. Pause, stop and recover: tutorials/02-pause-stop-and-recover.md
+      - 3. Move the gantry: tutorials/03-move-the-gantry.md
+      - 4. Scan a surface: tutorials/04-scan-a-surface.md
+      - 5. Schedule your own action: tutorials/05-schedule-your-own-action.md
+      - 6. From rehearsal to the rig: tutorials/06-from-rehearsal-to-rig.md
   - Guides:
       - guides/index.md
+      - Configure the rig: guides/configure-the-rig.md
+      - Rehearse an experiment: guides/rehearse-an-experiment.md
+      - Bench-test the instruments: guides/bench-test.md
+      - Position the gantry: guides/position-the-gantry.md
+      - Schedule a run: guides/schedule-a-run.md
+      - Pause and recover: guides/pause-and-recover.md
+      - Scan the bed: guides/scan-the-bed.md
+      - Process scans: guides/process-scans.md
       - Add a subsystem: guides/add-a-subsystem.md
   - Manual:
       - manual/index.md
+      - Safety: manual/safety.md
+      - Operations: manual/operations.md
+      - Recovery: manual/recovery.md
+      - Gantry: manual/gantry.md
+      - Flow, weir and gauge: manual/flow-and-level.md
+      - Scanning: manual/scanning.md
+      - Cameras: manual/cameras.md
+      - Configuration: manual/configuration.md
+      - Schedules: manual/schedules.md
+      - Data and logs: manual/data.md
+      - Rig checks: manual/rig-checks.md
   - Cheatsheets:
       - cheatsheets/index.md
+      - Safety and operations: cheatsheets/safety-and-operations.md
+      - Gantry: cheatsheets/gantry.md
+      - Config and schedule: cheatsheets/config-and-schedule.md
+      - Scanning: cheatsheets/scanning.md
   - API reference:
       - reference/index.md
       - Lab and config: reference/core.md

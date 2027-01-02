@@ -1,6 +1,6 @@
 # Laguna — Guidance for Claude
 
-Control software for robotic systems in hydraulic flume experiments. `FlumeLab`
+Control software for robotic systems in flume experiments. `FlumeLab`
 coordinates opt-in hardware subsystems (gantry, weir, gauge, flow, cameras,
 Gocator scanner) under a shared clock, scheduler, and event log. Real
 apparatus, real motors, and irreplaceable experimental data are on the other

@@ -1,4 +1,4 @@
-"""Storage backend implementations for RemoteStorage."""
+"""Storage backends. Only the interface exists; none of them copies files yet."""
 
 import logging
 from typing import Any, Dict
@@ -7,217 +7,221 @@ logger = logging.getLogger(__name__)
 
 
 class StorageBackend:
-    """Abstract base class for storage backends."""
+    """Interface of a storage backend.
+
+    Attributes:
+        config: The settings.
+    """
 
     def __init__(self, config: Dict[str, Any]):
-        """Initialize storage backend.
+        """Store the settings.
 
         Args:
-            config: Backend configuration
+            config: Settings for the backend.
         """
         self.config = config
 
     def connect(self) -> bool:
-        """Establish connection to storage.
+        """Connect to the storage.
 
         Returns:
-            True if connection successful, False otherwise.
+            True if it worked.
 
         Raises:
-            NotImplementedError: Subclasses must implement.
+            NotImplementedError: Always, in this base class.
         """
         raise NotImplementedError
 
     def disconnect(self) -> None:
-        """Close connection to storage.
+        """Disconnect from the storage.
 
         Raises:
-            NotImplementedError: Subclasses must implement.
+            NotImplementedError: Always, in this base class.
         """
         raise NotImplementedError
 
     def upload_file(self, local_path: str, remote_path: str) -> None:
-        """Upload file to remote storage.
+        """Upload one file.
 
         Args:
-            local_path: Path to local file.
-            remote_path: Remote destination path.
+            local_path: File on this computer.
+            remote_path: Destination in the storage.
 
         Raises:
-            NotImplementedError: Subclasses must implement.
+            NotImplementedError: Always, in this base class.
         """
         raise NotImplementedError
 
     def download_file(self, remote_path: str, local_path: str) -> None:
-        """Download file from remote storage.
+        """Download one file.
 
         Args:
-            remote_path: Path on remote storage.
-            local_path: Local destination path.
+            remote_path: File in the storage.
+            local_path: Destination on this computer.
 
         Raises:
-            NotImplementedError: Subclasses must implement.
+            NotImplementedError: Always, in this base class.
         """
         raise NotImplementedError
 
     def list_files(self, remote_path: str) -> list:
-        """List files in remote storage.
+        """List files.
 
         Args:
-            remote_path: Path to list on remote storage.
+            remote_path: Folder to list.
 
         Returns:
-            List of filenames at the given path.
+            The files.
 
         Raises:
-            NotImplementedError: Subclasses must implement.
+            NotImplementedError: Always, in this base class.
         """
         raise NotImplementedError
 
 
 class S3Backend(StorageBackend):
-    """AWS S3 storage backend."""
+    """Placeholder for storage on Amazon S3. Copies nothing yet."""
 
     def connect(self) -> bool:
-        """Establish connection to S3 bucket.
+        """Do nothing yet.
 
         Returns:
-            True if connection successful, False otherwise.
+            Always True.
         """
         # TODO: Implement S3 connection using boto3
         logger.info("S3 backend initialized (stub)")
         return True
 
     def disconnect(self) -> None:
-        """Close S3 connection."""
+        """Do nothing yet."""
         pass
 
     def upload_file(self, local_path: str, remote_path: str) -> None:
-        """Upload file to S3 bucket.
+        """Do nothing yet. The file is not copied, and no error is raised.
 
         Args:
-            local_path: Path to local file.
-            remote_path: S3 object key (destination path).
+            local_path: File on this computer.
+            remote_path: Destination in the storage.
         """
         # TODO: Implement S3 upload
         pass
 
     def download_file(self, remote_path: str, local_path: str) -> None:
-        """Download file from S3 bucket.
+        """Do nothing yet. The file is not copied, and no error is raised.
 
         Args:
-            remote_path: S3 object key to download.
-            local_path: Local destination path.
+            remote_path: File in the storage.
+            local_path: Destination on this computer.
         """
         # TODO: Implement S3 download
         pass
 
     def list_files(self, remote_path: str) -> list:
-        """List objects in S3 bucket at prefix.
+        """Do nothing yet.
 
         Args:
-            remote_path: S3 prefix (directory-like path).
+            remote_path: Folder to list.
 
         Returns:
-            List of object keys at the given prefix.
+            Always an empty list.
         """
         # TODO: Implement S3 list
         return []
 
 
 class SFTPBackend(StorageBackend):
-    """SFTP remote storage backend."""
+    """Placeholder for storage on SFTP. Copies nothing yet."""
 
     def connect(self) -> bool:
-        """Establish SFTP connection to remote server.
+        """Do nothing yet.
 
         Returns:
-            True if connection successful, False otherwise.
+            Always True.
         """
         # TODO: Implement SFTP connection using paramiko
         logger.info("SFTP backend initialized (stub)")
         return True
 
     def disconnect(self) -> None:
-        """Close SFTP connection to remote server."""
+        """Do nothing yet."""
         pass
 
     def upload_file(self, local_path: str, remote_path: str) -> None:
-        """Upload file via SFTP.
+        """Do nothing yet. The file is not copied, and no error is raised.
 
         Args:
-            local_path: Path to local file.
-            remote_path: Remote destination path on SFTP server.
+            local_path: File on this computer.
+            remote_path: Destination in the storage.
         """
         # TODO: Implement SFTP upload
         pass
 
     def download_file(self, remote_path: str, local_path: str) -> None:
-        """Download file via SFTP.
+        """Do nothing yet. The file is not copied, and no error is raised.
 
         Args:
-            remote_path: Path on remote SFTP server.
-            local_path: Local destination path.
+            remote_path: File in the storage.
+            local_path: Destination on this computer.
         """
         # TODO: Implement SFTP download
         pass
 
     def list_files(self, remote_path: str) -> list:
-        """List files on remote SFTP server.
+        """Do nothing yet.
 
         Args:
-            remote_path: Path on remote SFTP server to list.
+            remote_path: Folder to list.
 
         Returns:
-            List of filenames at the given remote path.
+            Always an empty list.
         """
         # TODO: Implement SFTP list
         return []
 
 
 class LocalBackend(StorageBackend):
-    """Local filesystem storage backend."""
+    """Placeholder for storage on a local folder. Copies nothing yet."""
 
     def connect(self) -> bool:
-        """Establish connection to local storage.
+        """Do nothing yet.
 
         Returns:
-            True (local storage is always available).
+            Always True.
         """
         return True
 
     def disconnect(self) -> None:
-        """Close local storage connection."""
+        """Do nothing yet."""
         pass
 
     def upload_file(self, local_path: str, remote_path: str) -> None:
-        """Copy file to local storage location.
+        """Do nothing yet. The file is not copied, and no error is raised.
 
         Args:
-            local_path: Source file path.
-            remote_path: Local destination path.
+            local_path: File on this computer.
+            remote_path: Destination in the storage.
         """
         # TODO: Implement local file copy
         pass
 
     def download_file(self, remote_path: str, local_path: str) -> None:
-        """Copy file from local storage location.
+        """Do nothing yet. The file is not copied, and no error is raised.
 
         Args:
-            remote_path: Source path in local storage.
-            local_path: Local destination path.
+            remote_path: File in the storage.
+            local_path: Destination on this computer.
         """
         # TODO: Implement local file copy
         pass
 
     def list_files(self, remote_path: str) -> list:
-        """List files in local directory.
+        """Do nothing yet.
 
         Args:
-            remote_path: Local directory path to list.
+            remote_path: Folder to list.
 
         Returns:
-            List of filenames in the directory.
+            Always an empty list.
         """
         # TODO: Implement local directory listing
         return []

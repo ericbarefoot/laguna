@@ -1,9 +1,7 @@
-"""Core orchestrator module for FlumeLab.
+"""`FlumeLab`, the object that ties the whole rig together.
 
-FlumeLab uses an opt-in model: subsystems are attached with lab.add(subsystem),
-lab.add("name") (looks up laguna.registry and builds it from config), or
-lab.add_all() (every subsystem whose section is present in the loaded config).
-This avoids hardcoding hardware assumptions in the core.
+It owns the experiment clock, scheduler, event log, run directory and safety
+state, and it holds the hardware subsystems you choose to add.
 """
 from contextlib import contextmanager
 from pathlib import Path
@@ -52,18 +50,38 @@ _OPERATIONAL_LOG_HANDLER_ATTR = "_laguna_operational_log"
 
 
 class FlumeLab:
-    """Main orchestrator for the flume lab robotic system.
+    """The rig: its subsystems, a shared clock and schedule, and the safety verbs.
 
-    Creates a timing backbone immediately; hardware subsystems are registered
-    explicitly via ``lab.add(subsystem)``.
+    Creating one contacts no hardware. Add the subsystems you need, connect, then
+    either run a schedule in the background with `start()` or write your own loop
+    inside `experiment()`. An added subsystem is available as an attribute, such as
+    `lab.gantry` or `lab.flow`.
+
+    One `FlumeLab` records one run. Make a new one for the next run.
+
+    Example:
+        >>> lab = FlumeLab("config/my_experiment.yaml")
+        >>> lab.add("flow").add("weir")
+        >>> lab.connect_all()
+        >>> lab.scheduler.at(0.0, lab.flow.start, subsystem="flow")
+        >>> lab.start(duration=3600)
+        >>> lab.pause()
+        >>> lab.resume()
+        >>> lab.disconnect_all()
 
     Attributes:
-        clock: Experiment clock (wall time + runtime).
-        scheduler: Action scheduler tied to the experiment clock.
-        event_log: Append-only CSV event log.
-        gantry: Registered gantry controller when present.
-        od2000: Registered OD2000 rangefinder when present.
-        wtt12l: Registered WTT12L rangefinder when present.
+        config: The loaded `Config`.
+        clock: The `ExperimentClock`, which gives runtime in seconds.
+        scheduler: The `Scheduler` that fires timed actions.
+        event_log: The `EventLog` that records what happened.
+        run: The `RunContext`, with the run's ID, directory and manifest.
+        frames: The `FrameRegistry`, with instrument mounts and coordinate frames.
+        safety_monitor: The `SafetyMonitor`. Idle until `watch_for_safety()`.
+        checkpoint: The `CheckpointStore` opened by `experiment()`, else None.
+        simulate: Whether this is a rehearsal without hardware.
+        speed_factor: Experiment seconds per real second.
+        debug: Whether debug logging is on.
+        is_running: Set to False by `disconnect_all()`. Nothing sets it to True.
     """
 
     gantry: "GantryController"
@@ -77,19 +95,25 @@ class FlumeLab:
         speed_factor: Optional[float] = None,
         debug: bool = False,
     ) -> None:
-        """Initialize FlumeLab.
+        """Load the configuration and set up everything except hardware.
+
+        This creates the run directory with its log file, unless `timing.run_dir` is
+        null, and opens the event log for appending.
 
         Args:
-            config_file: Path to YAML configuration file.
-            simulate: If True, rehearse with no hardware attached (see
-                laguna.simulation for details on what is and is not simulated).
-            speed_factor: Experiment seconds per real second. Only applies when
-                simulate=True; accelerating live hardware is not supported.
-            debug: If True, set all laguna loggers to DEBUG level, overriding
-                individual subsystem log_level config.
+            config_file: YAML file to load over the built-in defaults. None uses only
+                the defaults.
+            simulate: Rehearse without hardware. Subsystems that have no simulated
+                version are dropped from the configuration, and events go to a
+                separate file ending in `_simulated`. See `laguna.simulation`.
+            speed_factor: Experiment seconds per real second. Only allowed with
+                `simulate`.
+            debug: Print debug messages from every `laguna` module, overriding each
+                subsystem's own `log_level`.
 
         Raises:
-            ValueError: If speed_factor is provided without simulate=True.
+            FileNotFoundError: If `config_file` does not exist.
+            ValueError: If `speed_factor` is given without `simulate`.
         """
         logger.info("Initializing FlumeLab system...")
 
@@ -244,12 +268,9 @@ class FlumeLab:
         logger.info("FlumeLab timing backbone ready — add subsystems via lab.add()")
 
     def _configure_operational_log(self) -> None:
-        """Configure the operational log tier for this run.
+        """Set the `laguna` log level and write the log to the run directory.
 
-        Wires up connections and broad motion at INFO, low-level detail at
-        DEBUG. Persisted under the run directory (run.root/run.run_id/laguna.log)
-        when configured, terminal-only otherwise. Distinct from the terse,
-        archival event_log CSV (see laguna.subsystem_logging for details).
+        Replaces the log file handler left by an earlier `FlumeLab` in this process.
         """
         from .subsystem_logging import set_global_debug
 
@@ -288,7 +309,17 @@ class FlumeLab:
     # ------------------------------------------------------------------
 
     def __getattr__(self, name: str) -> Any:
-        """Return a registered subsystem by name when accessed as an attribute."""
+        """Look up a registered subsystem by name.
+
+        Args:
+            name: The attribute that was not found in the usual way.
+
+        Returns:
+            The subsystem registered under that name.
+
+        Raises:
+            AttributeError: If there is none.
+        """
         if name.startswith("_"):
             raise AttributeError(name)
         subsystem = self._subsystems.get(name)
@@ -297,38 +328,24 @@ class FlumeLab:
         return subsystem
 
     def add(self, subsystem: Any) -> "FlumeLab":
-        """Register a hardware subsystem by its ``subsystem_name`` attribute.
+        """Register a subsystem, by name or as an object, without connecting it.
 
-        The subsystem is stored both in ``self._subsystems`` (keyed by name)
-        and as a direct attribute (``self.<subsystem_name>``), making
-        ``lab.cameras``, ``lab.gantry``, etc. work naturally. Subsystems
-        exposing ``attach_event_log()`` (see laguna.subsystem_logging) are
-        wired to this lab's event_log/clock automatically, so they can log
-        their own key actions without the caller doing it by hand. Those
-        exposing ``attach_lab()`` (the joystick, which halts the whole rig)
-        are handed this lab.
+        The subsystem becomes the attribute named by its `subsystem_name`, and starts
+        logging to this lab's event log.
 
         Args:
-            subsystem: Either a built object with a ``subsystem_name`` class
-                       or instance attribute (e.g. CameraManager,
-                       GantryController), or a registry name (e.g.
-                       ``"gantry"``, see laguna.registry.SUBSYSTEM_REGISTRY)
-                       to build via that class's ``from_config(self.config)``.
-
-        Idempotent: re-adding the same instance, or a registry name that is
-        already registered, is a no-op. Registering a *different* instance
-        under a taken name raises rather than replacing — the replacement
-        would be a fresh, unconnected handle to hardware the old one may
-        still hold (e.g. the gantry's exclusive serial port), orphaning the
-        live one and making a second ``connect()`` possible.
+            subsystem: A name from `laguna.registry.SUBSYSTEM_REGISTRY`, such as
+                `"gantry"`, which is then built from the configuration. Or an object
+                that has a `subsystem_name`.
 
         Returns:
-            self — so calls can be chained: ``lab.add(cam).add("gantry")``
+            This lab, so that calls can be chained. Adding the same object or name
+            again changes nothing.
 
         Raises:
-            ValueError: If the subsystem has no ``subsystem_name``, is an
-                unknown registry name, or a different subsystem is already
-                registered under the same name.
+            ValueError: If the name is unknown, the object has no `subsystem_name`, a
+                different object already has that name, or its `resume_lag_s` is not a
+                finite number of at least 0.
         """
         if isinstance(subsystem, str):
             from .registry import SUBSYSTEM_REGISTRY
@@ -374,20 +391,23 @@ class FlumeLab:
         return self
 
     def get_subsystem(self, name: str) -> Any:
-        """Return the subsystem registered as ``name``, or None."""
+        """Look up a subsystem without raising if it is missing.
+
+        Args:
+            name: The subsystem's name, such as `"gantry"`.
+
+        Returns:
+            The subsystem, or None.
+        """
         return self._subsystems.get(name)
 
     def add_all(self) -> "FlumeLab":
-        """Add every subsystem whose config section was explicitly present in the YAML.
+        """Add every known subsystem that has its own section in the configuration file.
 
-        Opt-in follows ``self.config.explicit_sections`` (set by
-        ``Config.load_from_file()``), not ``config_dict`` — ``_get_defaults()``
-        populates every section unconditionally, so config_dict alone can't
-        tell "explicitly configured" from "just the default." Section names
-        with no registry entry (e.g. ``timing``, ``frames``) are skipped.
+        Built-in defaults do not count: only sections that are written in the file.
 
         Returns:
-            self — so calls can be chained: ``lab.add_all().connect_all()``
+            This lab, so that calls can be chained.
         """
         from .registry import SUBSYSTEM_REGISTRY
 
@@ -401,13 +421,13 @@ class FlumeLab:
     # ------------------------------------------------------------------
 
     def connect_all(self) -> bool:
-        """Establish connections to all registered subsystems.
+        """Connect every registered subsystem, in the order they were added.
 
-        Calls ``connect()`` or ``start()`` on each subsystem if the method
-        exists, and collects failures.
+        A subsystem without `connect()` has its `start()` called instead. One that fails
+        does not keep the others from being tried, unless it raises.
 
         Returns:
-            True if all connections successful, False if any failed.
+            True if every subsystem connected.
         """
         logger.info("Connecting to all subsystems...")
         ok = True
@@ -426,13 +446,14 @@ class FlumeLab:
         return ok
 
     def disconnect_all(self) -> None:
-        """Disconnect all registered subsystems.
+        """Disconnect every subsystem and mark the run as ended.
 
-        Also closes out the run manifest if one was opened by start() and
-        not already closed — this is the guaranteed conclusion point for
-        the start()/resume() REPL flow and for run_blocking() (which calls
-        this in a finally block), unlike experiment(), which closes its own
-        run in the context manager's exit.
+        The joystick goes first, because giving back the gantry needs the gantry's
+        connection. A subsystem without `disconnect()` has its `stop()` called instead.
+
+        Warning:
+            Disconnecting is not stopping. A pump that is running keeps running. Call
+            `end_run()` first.
         """
         logger.info("Disconnecting all subsystems...")
         # The pendant first: it stops a step in progress and restores soft
@@ -456,35 +477,35 @@ class FlumeLab:
         resume: bool = False,
         checkpoint_file: Optional[str] = None,
     ) -> Iterator[ExperimentClock]:
-        """Context manager that starts and stops the clock and logs experiment boundaries.
+        """Run the clock for the length of a `with` block.
 
-        Yields the ExperimentClock so the caller can call clock.wait_until(),
-        clock.elapsed(), etc. directly inside the with-block. A CheckpointStore
-        is created automatically.
+        Use this when your own code decides what happens when. It starts the clock and
+        the run record, and opens the checkpoint. It does not run the scheduler. On exit
+        it stops the clock and closes the event log. It does not stop or disconnect any
+        hardware, even if the block raised.
 
-        Refuses unless the rig is RUNNING, for the same reason as
-        :meth:`start`: the clock would run while every scheduled action was
-        refused. A refusal starts nothing and leaves an existing checkpoint
-        file where it is, unless the halt lands while the checkpoint is being
-        opened: with ``resume=False`` the old file is then already renamed to
-        ``.bak`` (never deleted). Like start(), it also refuses once a run
-        has begun on this FlumeLab, even a finished one.
+        Starting ends any manual control from the joystick.
+
+        Example:
+            >>> with lab.experiment() as clock:
+            ...     for i, t in enumerate([0, 600, 1200]):
+            ...         clock.wait_until(t)
+            ...         lab.pi_cameras.capture()
+            ...         lab.checkpoint.mark_complete(i, clock.elapsed(), clock.wall_time())
 
         Args:
-            resume: If True, reload a previous checkpoint file rather than
-                starting fresh.
-            checkpoint_file: Override the path from config
-                (timing.checkpoint_file).
+            resume: Keep the events in an existing checkpoint file. Otherwise an
+                existing file is renamed to `.bak` and a new one begins.
+            checkpoint_file: Checkpoint file to use instead of
+                `timing.checkpoint_file`.
 
         Yields:
-            ExperimentClock: The experiment's clock for this run. The
-            checkpoint store is ``lab.checkpoint`` — it used to be created
-            and then dropped, so nothing could ever record into it.
+            The running clock.
 
         Raises:
-            RuntimeError: If the rig is PAUSED, STOPPED or ESTOPPED, a run has
-                already begun on this FlumeLab, or the gantry could not be
-                taken back from the pendant (see :meth:`resume`).
+            RuntimeError: If the rig is halted, a run has already begun on this lab, or
+                the joystick or the gantry's soft limits could not be restored.
+            CheckpointCorruptError: If `resume` is set and the file cannot be read.
         """
         # Everything that can refuse comes before the CheckpointStore, which
         # moves an existing checkpoint aside.
@@ -524,11 +545,10 @@ class FlumeLab:
     # ------------------------------------------------------------------
 
     def get_system_status(self) -> Dict[str, Any]:
-        """Return a snapshot of all subsystem states.
+        """Collect the clock's state and each subsystem's `get_status()`.
 
-        Each registered subsystem is queried via ``get_status()`` if available;
-        otherwise a minimal ``{'registered': True}`` placeholder is used.
-        The timing backbone is always included.
+        Returns:
+            A dict with a `timing` entry and one entry per subsystem name.
         """
         wall, runtime = self.clock.now()
         status: Dict[str, Any] = {
@@ -545,41 +565,27 @@ class FlumeLab:
         return status
 
     def start(self, duration: float) -> threading.Thread:
-        """Start the experiment clock and scheduler in a background thread.
+        """Start the clock and run the schedule in a background thread.
 
-        If any subsystem has a ``resume_lag_s`` (see :meth:`resume`), the
-        clock starts frozen at T=0. The scheduler thread first fires those
-        subsystems' T=0 actions (the pump's setpoint), waits out the longest
-        lag, and only then releases the clock, so runtime 0 is when the
-        slowest subsystem is up. A pause/stop/estop during the wait ends it
-        with the clock still frozen at 0; :meth:`resume` carries on from there.
+        The Python prompt stays free, so you can still call `pause()`, `end_run()` or
+        `estop()`. When the duration is over, the run ends with `end_run()` and a
+        summary is printed.
 
-        Refuses unless the rig is RUNNING. On a halted rig every scheduled
-        action is refused, so a run started there would let experiment time
-        pass and collect nothing. It never resumes the rig itself: that stays
-        a human's explicit call. Nothing is started or written by a refusal,
-        so start() can be called again once the rig is resumed.
+        If any subsystem has a `resume_lag_s`, the actions scheduled for time 0 on those
+        subsystems run first. The clock then waits at 0 for the longest lag, so that the
+        flow is established when the experiment begins.
 
-        A FlumeLab holds one run (one run_id, one clock, one schedule), so
-        this also refuses once a run has begun on it, even a finished one.
-        For the next run, disconnect_all() and create a new FlumeLab.
+        Starting ends any manual control from the joystick.
 
         Args:
-            duration: How long to run the scheduler, in experiment-time seconds.
-                Stored so that resume() with no arguments continues for the
-                remaining time.
+            duration: Length of the run, in experiment seconds.
 
         Returns:
-            The scheduler thread (daemon). Call lab.stop() to pause early.
-            When the duration expires the scheduler first waits for actions still
-            in flight (a scan, a capture) to finish, then the run ends itself via
-            end_run() so the pump stops and the flow valves close without further
-            action. A pause/stop/estop during that wait cancels the auto-end.
+            The scheduler thread.
 
         Raises:
-            RuntimeError: If the rig is PAUSED, STOPPED or ESTOPPED, a run has
-                already begun on this FlumeLab, or the gantry could not be
-                taken back from the pendant (see :meth:`resume`).
+            RuntimeError: If the rig is halted, a run has already begun on this lab, or
+                the joystick or the gantry's soft limits could not be restored.
         """
         # Before the gantry is taken: a refusal must not end manual mode.
         refusal = self._start_refusal("lab.start()")
@@ -625,19 +631,18 @@ class FlumeLab:
 
     @property
     def taking_gantry(self) -> bool:
-        """True while start() or resume() is under way: the pendant must keep off."""
+        """True while a start or resume is taking the gantry back from the joystick."""
         return self._taking_gantry > 0
 
     @contextmanager
     def _gantry_from_pendant(self) -> Iterator[None]:
-        """End the pendant's manual mode, and keep it ended for the block.
+        """End joystick control of the gantry, and refuse it for the length of the block.
 
-        A pendant step still running when the schedule starts would make its
-        first gantry action fail as "busy", losing that scan.
+        Yields:
+            None.
 
         Raises:
-            RuntimeError: The step did not stop, or soft limits could not be
-                confirmed restored.
+            RuntimeError: If the joystick could not give the gantry back.
         """
         self._taking_gantry += 1
         try:
@@ -649,20 +654,23 @@ class FlumeLab:
             self._taking_gantry -= 1
 
     def _confirm_soft_limits(self) -> None:
-        """Put back soft limits switched off by anyone; scheduled moves are refused without.
+        """Restore the gantry's soft limits if something has switched them off.
 
         Raises:
-            RuntimeError: They could not be confirmed.
+            RuntimeError: If they are off and cannot be confirmed restored.
         """
         gantry = self._subsystems.get("gantry")
         if getattr(gantry, "soft_limits_overridden", False) is True and not gantry.restore_soft_limits():
             raise RuntimeError("soft limits are off and could not be confirmed restored")
 
     def _start_refusal(self, entry_point: str) -> Optional[str]:
-        """Why a run must not begin, with what to call instead; None if it may.
+        """Decide whether a run may start.
 
         Args:
-            entry_point: The call being refused, named in the recovery advice.
+            entry_point: Name of the call being made, to quote in the message.
+
+        Returns:
+            None if a run may start. Otherwise why not, and what to call instead.
         """
         state = self._safety_state
         # experiment() stops the clock on exit, so the clock alone would let a
@@ -691,13 +699,18 @@ class FlumeLab:
         )
 
     def _resume_lag_s(self, name: str, subsystem: Any) -> float:
-        """Spin-up time, in seconds, `subsystem` needs before runtime may count.
+        """Look up how long a subsystem needs to settle after it starts.
 
-        Read from the subsystem's own ``resume_lag_s`` attribute if it has
-        one, else from ``resume_lag_s`` in its config section; 0 if neither.
+        Args:
+            name: The subsystem's name.
+            subsystem: The subsystem. Its own `resume_lag_s` attribute is used ahead of
+                the one in its configuration section.
+
+        Returns:
+            The lag in real seconds, or 0 if none is set.
 
         Raises:
-            ValueError: If the value is not a finite number >= 0.
+            ValueError: If the lag is not a finite number of at least 0.
         """
         lag = getattr(subsystem, "resume_lag_s", None)
         if lag is None:
@@ -718,17 +731,21 @@ class FlumeLab:
         return value
 
     def _lagged_subsystems(self) -> Dict[str, float]:
-        """Subsystems with a nonzero ``resume_lag_s``, mapped to that lag."""
+        """Return the lag in seconds of each subsystem that has a nonzero one, by name."""
         lags = {n: self._resume_lag_s(n, s) for n, s in self._subsystems.items()}
         return {n: lag for n, lag in lags.items() if lag > 0}
 
     def _spin_up(self, lagged: Dict[str, float]) -> bool:
-        """Wait out the longest lag in `lagged`; False if a safety verb cut it short.
+        """Wait for the longest lag while the clock is frozen.
 
-        The wait is wall time, not runtime, by design: the clock is frozen
-        for it, and a pump takes as long to spin up in a fast rehearsal as in
-        a real run. Because the clock is paused, none of it counts as
-        experiment time.
+        The wait is in real seconds even in an accelerated rehearsal.
+
+        Args:
+            lagged: Lag in seconds by subsystem name. Must not be empty.
+
+        Returns:
+            True if the wait finished. False if a halt cut it short, in which case the
+            halt has been sent to those subsystems again.
         """
         lag = max(lagged.values())
         names = ", ".join(f"{n}={lagged[n]:g}s" for n in sorted(lagged))
@@ -742,13 +759,14 @@ class FlumeLab:
         return True
 
     def _abandon_spin_up(self, lagged: Dict[str, float]) -> None:
-        """Record an interrupted spin-up and re-quiesce what it had started.
+        """Repeat the current halt to subsystems that were being started up.
 
-        A pause/stop/estop landing while the lagged subsystems' resume() was
-        still running is only seen afterwards, so that verb may have reached
-        a subsystem before its resume() did. Re-sending the verb matching
-        the current state makes sure the pump is not left running under a
-        rig that reports itself halted.
+        A halt can arrive while a command to start the pump is still in flight, so it is
+        sent again once that command is over. Does nothing if a newer `resume()` has
+        taken over.
+
+        Args:
+            lagged: Lag in seconds by subsystem name.
         """
         with self._spinup_resend_lock:
             if self._spinup_owner not in (None, threading.current_thread()):
@@ -767,7 +785,7 @@ class FlumeLab:
             self._for_each_subsystem(verb, only=lagged)
 
     def _spin_up_halted(self) -> Optional[str]:
-        """Reason a spin-up must stop, or None; also the gate for resume()'s pre-roll."""
+        """Return why the spin-up must stop, or None if it may continue."""
         if self._spinup_abort.is_set():
             return "a pause/stop/estop arrived during spin-up"
         if self._safety_state.severity > SafetyState.PAUSED.severity:
@@ -775,15 +793,14 @@ class FlumeLab:
         return None
 
     def _release_clock(self, lagged: Dict[str, float]) -> bool:
-        """Restart the clock after a spin-up unless a safety verb has landed.
+        """Let the clock run after a spin-up, unless the rig has been halted.
 
-        The clock is restarted outside ``_state_lock`` (its resume hook
-        writes a file, and an estop must never queue behind that), so the
-        verdict is re-checked afterwards and the clock re-frozen if a verb
-        landed in between.
+        Args:
+            lagged: Lag in seconds by subsystem name.
 
         Returns:
-            True if the clock is running; False if the spin-up was abandoned.
+            True if the clock is running. False if a halt arrived, in which case the
+            clock is frozen and the halt has been sent to those subsystems again.
         """
         halted = self._spin_up_halted()
         if halted is None and self.clock.is_running and self.clock.is_paused:
@@ -797,17 +814,17 @@ class FlumeLab:
         return True
 
     def _resume_lagged(self, lagged: Dict[str, float]) -> bool:
-        """Bring the lagged subsystems up for resume(), then wait out the lag.
+        """Start the subsystems that need time to settle, then wait for them.
 
-        A lagged subsystem that never got its T=0 action (an aborted
-        start()) is given that action instead of resume(): it was never
-        running, so there is no setpoint for resume() to restore, and it
-        would otherwise start at whatever the drive last held.
+        One whose time 0 action never ran gets that action instead of `resume()`, since
+        it has no earlier state to go back to. If any of them reports a problem, all are
+        paused again and the clock stays frozen.
+
+        Args:
+            lagged: Lag in seconds by subsystem name.
 
         Returns:
-            True if the lag elapsed with every subsystem up; False if it was
-            abandoned or a subsystem failed, leaving the rig PAUSED with the
-            clock frozen.
+            True if all of them started and the wait finished without a halt.
         """
         now = self.clock.elapsed()
         due = self.scheduler.pending(lagged, up_to=now)
@@ -843,11 +860,16 @@ class FlumeLab:
         gen: int = 0,
         on_complete: Optional[Any] = None,
     ) -> None:
-        """Body of start()'s scheduler thread: spin-up first if any, then the schedule.
+        """Run the schedule. This is the body of the thread made by `start()`.
 
-        `gen` is ``_spinup_gen`` as start() saw it. If a safety verb has landed
-        since, whoever called it owns the way forward (resume() runs its own
-        spin-up and schedule), so this thread returns rather than race it.
+        An error pauses the rig, because nobody is watching this thread.
+
+        Args:
+            duration: Length of the run, in experiment seconds.
+            lagged: Lag in seconds by subsystem name. May be empty.
+            gen: Value of the halt counter when the run started. If the counter has
+                changed, a halt arrived and this thread gives up.
+            on_complete: Called when the schedule reaches its end.
         """
         try:
             if self._spinup_gen != gen:
@@ -876,11 +898,9 @@ class FlumeLab:
             self.escalate(f"scheduler thread failed: {exc}")
 
     def _on_run_complete(self) -> None:
-        """Scheduler callback when the duration expires naturally.
+        """End the run when its duration is over, then print the summary.
 
-        Ends the run so the pump stops and the gantry and weir are quiesced,
-        rather than leaving them running after the schedule has finished.
-        The summary prints regardless of whether end_run() succeeds.
+        If the orderly stop fails, this falls back to `estop()`.
         """
         try:
             try:
@@ -895,13 +915,9 @@ class FlumeLab:
             self.print_summary()
 
     def print_summary(self) -> None:
-        """Print a summary of the current run to stdout.
+        """Print the run's state, times, subsystems, event counts and captures.
 
-        Called automatically when the scheduled duration expires. Can also be
-        called manually at any point during or after a run. The header says
-        where the run stands (in progress, paused, ended, e-stopped), and
-        the event counts and captures cover only this run: the event log
-        appends across runs, so rows from before start() are left out.
+        The counts come from the rows that this run added to the event log.
         """
         import csv as _csv
         from datetime import datetime
@@ -994,58 +1010,39 @@ class FlumeLab:
         print("\n".join(lines), flush=True)
 
     def stop(self) -> None:
-        """Pause the experiment. Delegates to :meth:`pause`.
+        """Pause the experiment. This is the same as `pause()`.
 
-        This has always been a pause despite the name — it logs
-        experiment_pause, halts the scheduler, and leaves hardware connected.
-        It used to quiesce only the weir; it now quiesces every subsystem
-        that implements pause(), and pauses the clock. Kept as an alias
-        because existing scripts and run_blocking() call it.
+        Warning:
+            Despite its name this does not end the run. Use `end_run()` for that, or
+            `estop()` in an emergency.
         """
         self.pause(reason="lab.stop()")
 
     def resume(self, remaining_s: Optional[float] = None) -> Optional[threading.Thread]:
-        """Undo pause() — restart the clock, restore setpoints, resume the schedule.
+        """Continue after `pause()`, or after `estop()` followed by `rearm()`.
 
-        The one way back from a pause. Refuses from an estop (that needs
-        rearm()) or after end_run() (start a new run instead), and while any
-        safety trigger is still asserted — resuming into the condition that
-        tripped it is how a second incident happens. It used to restart the
-        scheduler unconditionally, which also restarted the clock, straight
-        out of an estop.
+        The gantry and the other subsystems resume, the clock runs on from where it
+        froze, and the schedule continues for the rest of its duration. During a run,
+        this also ends manual control from the joystick.
 
-        If a scheduled run (start()) was in progress, its scheduler restarts
-        for the remaining time, or for `remaining_s` if given.
+        If a subsystem has a `resume_lag_s`, it is started first. This call then blocks
+        for the longest lag with the clock still frozen, so the schedule does not
+        continue before the flow has recovered.
 
-        A subsystem with a nonzero ``resume_lag_s`` (a top-level key in its
-        config section, or an attribute on the object) is resumed *first*,
-        while the clock stays frozen and the rig stays PAUSED; resume() then
-        blocks for the longest such lag so e.g. a pump is at flow before any
-        experiment time passes. Everything else resumes with the clock,
-        as before. A pause/stop/estop during the wait abandons the resume
-        with the clock still frozen. The lag is wall seconds, unaffected by
-        the clock's speed factor.
-
-        If the pendant is in manual mode during an experiment, this ends it
-        first: a step in progress is stopped and soft limits are restored.
-        With no experiment, manual mode stays on: this is also how the
-        pendant's Start/Pause gives the wheel back.
-
-        A pause/stop/estop landing at any point while this runs wins: the rig
-        stays halted, and whatever had already resumed is halted again.
+        If anything fails or the rig is halted again meanwhile, the rig stays halted and
+        the log says why. Check `safety_state` if it matters.
 
         Args:
-            remaining_s: How long to run the schedule, experiment-seconds.
-                Defaults to whatever was left of start()'s duration.
+            remaining_s: How much longer to run, in experiment seconds. None uses what
+                is left of the duration given to `start()`.
 
         Returns:
-            The restarted scheduler thread, or None if there was no
-            schedule to restart or the resume was refused.
+            The new scheduler thread. None if there is no schedule to continue, or if
+            the resume was refused or abandoned.
 
         Raises:
-            RuntimeError: If the rig is ESTOPPED or STOPPED, or the gantry
-                could not be taken back from the pendant, or its soft limits
-                could not be restored; the rig then stays paused.
+            RuntimeError: If the rig is emergency stopped or its run has ended, or the
+                joystick or the gantry's soft limits could not be restored.
         """
         gen = self._spinup_gen  # any halt from here on voids this resume
         # First, so the state checks below still see a verb that lands during
@@ -1080,10 +1077,10 @@ class FlumeLab:
         return self._resume_from_pause(remaining_s, gen)
 
     def _resume_gantry(self) -> bool:
-        """Resume the gantry, before the clock: halted, it would fail every scheduled scan.
+        """Resume the gantry, and pause the whole rig again if that fails.
 
         Returns:
-            False if it did not resume; the lab is then paused again.
+            True if the gantry resumed, or if there is none.
         """
         notes: Dict[str, str] = {}
         failed = self._for_each_subsystem("resume", only={"gantry"}, notes=notes)
@@ -1098,10 +1095,9 @@ class FlumeLab:
         return False
 
     def _abandon_resume(self) -> None:
-        """Halt everything again after a halt landed while resume() was running.
+        """Halt everything again because a halt arrived during a resume.
 
-        That halt may have reached a subsystem before its resume() did, and
-        found the clock still frozen before resume() restarted it.
+        Does nothing if a newer `resume()` has taken over.
         """
         with self._spinup_resend_lock:
             if self._spinup_owner is not threading.current_thread():
@@ -1123,7 +1119,19 @@ class FlumeLab:
             self._for_each_subsystem(verb, order=self._ESTOP_ORDER, skip={"gantry"} if paused else ())
 
     def _resume_from_pause(self, remaining_s: Optional[float], gen: int) -> Optional[threading.Thread]:
-        """Body of resume(), once nothing forbids it. `gen` is ``_spinup_gen`` as resume() began."""
+        """Do the work of `resume()`, after its checks have passed.
+
+        Args:
+            remaining_s: How much longer to run, in experiment seconds, or None.
+            gen: Value of the halt counter when `resume()` was called. If it has
+                changed, a halt arrived and the resume is abandoned.
+
+        Returns:
+            The new scheduler thread, or None.
+
+        Raises:
+            RuntimeError: If the gantry's soft limits could not be restored.
+        """
         self._confirm_soft_limits()
         logger.info("Resuming from pause...")
         lagged = self._lagged_subsystems()
@@ -1202,7 +1210,7 @@ class FlumeLab:
         )
 
     def _scheduler_gate(self) -> Optional[str]:
-        """Scheduler.gate: refuse any firing unless the rig is RUNNING."""
+        """Return why scheduled actions may not fire now, or None if they may."""
         if self._safety_state is not SafetyState.RUNNING:
             return f"rig is {self._safety_state.name}"
         return None
@@ -1215,23 +1223,21 @@ class FlumeLab:
     # ------------------------------------------------------------------
 
     def move_to(self, vector: Optional[list] = None, **axes: Optional[float]) -> "MoveHandle":
-        """Move the gantry to an absolute position. Non-blocking.
+        """Move the gantry. This is a shortcut for `lab.gantry.move_to()`.
 
-        Thin delegate to ``self.gantry.move_to()``; see GantryController for
-        the full vector (``move_to([x, y, z, theta])``) vs. per-axis keyword
-        (``move_to(X=100)``) forms. Returns as soon as the move is checked
-        and started, so ``lab.pause()`` can be called right away; call
-        ``.wait()`` on the result to block until it finishes.
+        The gantry refuses to move in `safe_mode`, which is its default.
 
         Args:
-            vector: Optional [x, y, z, theta] position vector.
-            **axes: Keyword arguments for per-axis positioning (e.g., X=100).
+            vector: Target position, one value per configured axis.
+            **axes: Targets by axis name, such as `X=100.0`, and other options of
+                `GantryController.move_to()`.
 
         Returns:
-            A MoveHandle for the move in progress.
+            A handle for waiting on or cancelling the move.
 
         Raises:
-            RuntimeError: If no 'gantry' subsystem is registered.
+            RuntimeError: If no gantry has been added.
+            SnapMotionError: If the gantry is not connected, halted or in `safe_mode`.
         """
         gantry = self._subsystems.get("gantry")
         if gantry is None:
@@ -1245,32 +1251,28 @@ class FlumeLab:
         speed: Optional[float] = None,
         reference_point: Optional[list] = None,
     ) -> "MoveHandle":
-        """Move so `instrument` measures at a point in the experiment frame. Non-blocking.
+        """Move the gantry so that an instrument points at a place in the experiment.
 
-        Counterpart to move_to(): specifies the measurement target rather than
-        the robot position. Because each instrument is mounted somewhere
-        different, the same experiment point yields a different gantry command
-        per instrument, allowing the same scan to be re-run with a different
-        sensor. Offsets and the experiment frame come from ``lab.frames``.
+        The instrument's mounting offset comes from the `frames` section of the
+        configuration. Theta and any axis that does not carry the instrument stay where
+        they are.
 
-        Only the gantry axes that carry the instrument move (see
-        ``InstrumentFrame.carried_by``); an instrument on a fixed-height mount
-        has its Z, say, left alone, and that component of ``experiment_point``
-        is ignored.
+        The gantry refuses to move in `safe_mode`, which is its default.
 
         Args:
-            instrument: Instrument key, e.g. ``"od2000"``.
-            experiment_point: [x, y, z] in experiment coordinates.
-            speed: Optional feed rate in mm/s.
-            reference_point: Override the instrument's configured
-                reference point, in its own frame — see
-                ``FrameRegistry.gantry_target_for()``.
+            instrument: Name of the instrument in the `frames` section.
+            experiment_point: Target `[x, y, z]` in the experiment frame, in mm.
+            speed: Speed for the move, as in `GantryController.move_to()`.
+            reference_point: Point on the instrument to put at the target, if not its
+                usual one. See `FrameRegistry.gantry_target_for()`.
 
         Returns:
-            A MoveHandle for the move in progress — see move_to().
+            A handle for waiting on or cancelling the move.
 
         Raises:
-            RuntimeError: If no 'gantry' subsystem is registered.
+            RuntimeError: If no gantry has been added.
+            ValueError: If no gantry axis carries the instrument.
+            SnapMotionError: If the gantry is not connected, halted or in `safe_mode`.
         """
         target = self.frames.gantry_target_for(
             instrument, experiment_point, reference_point=reference_point
@@ -1297,47 +1299,37 @@ class FlumeLab:
         feed_rate_mm_s: Optional[float] = None,
         axis: Optional[str] = None,
     ) -> "ProfileResult":
-        """Move to `start` (if given) and scan to `end`, saving a topographic profile.
+        """Record a rangefinder profile while the gantry moves along one axis.
 
-        `start`/`end` are full position vectors, one value per configured
-        gantry axis (same order as move_to()'s vector form). A single scan
-        pass only moves one axis (see TopographicProfiler.scan()) — pass
-        `axis` to name it explicitly, which also skips inferring it from
-        `start`/`end`. Inference is fragile against real hardware: even a
-        nominally-unmoved axis can read back a few raw units off its prior
-        target (coarse mm_per_acp_unit quantization, in particular), which
-        inference sees as "differs" and raises on. Prefer `axis` whenever
-        the caller already knows it — as SurveyRunner does, from Pass.axis.
+        The gantry is reserved for the whole call, so nothing else can move it between
+        getting to `start` and finishing the pass. The axis and starting position are
+        saved with the data, in a `_meta.json` file next to the CSV.
+
+        Warning:
+            This moves the gantry. It refuses in `safe_mode`, the gantry's default.
 
         Args:
-            instrument: "od2000" or "wtt12l" (alias for "wtt12l_powerprox")
-                — selects which rangefinder feeds the scan, and whose
-                config section (al1342_host, pdin_port) is used.
-            start: Optional full position vector to move to before
-                scanning. If omitted, the scan starts from wherever the
-                gantry already is.
-            end: Full position vector marking where the scan axis should
-                stop. Required.
-            output: Optional CSV path for the result (renamed from the
-                profiler's default auto-timestamped path). If omitted, the
-                default output_dir/timestamped path is used.
-            feed_rate_mm_s: Scan speed in mm/s. Required — deliberately no
-                default, since this drives a real hardware move.
-            axis: Configured axis name to scan, e.g. "X". If omitted, it's
-                inferred as the single component where `start` and `end`
-                differ — see the fragility note above.
+            instrument: Rangefinder to record: `"od2000"`, or `"wtt12l"` (also
+                `"wtt12l_powerprox"`). This is also the name of the configuration
+                section with its `al1342_host` and `pdin_port`.
+            start: Position to move to first, in mm, one value per configured axis.
+                None starts from the current position.
+            end: End position, in mm, one value per configured axis. Required. Only the
+                scan axis is used.
+            output: CSV file to write. None keeps the name chosen by the profiler.
+            feed_rate_mm_s: Speed of the pass, in mm/s. Required.
+            axis: Name of the axis to scan along. None uses the one axis where `start`
+                and `end` differ. Name it when starting from the current position,
+                because small readback errors make other axes look different too.
 
         Returns:
-            ProfileResult: Path, metadata, and DataFrame; see
-                ``laguna.robot.macron.profiler.ProfileResult``.
+            The recorded profile.
 
         Raises:
-            RuntimeError: If no 'gantry' subsystem is registered.
-            ValueError: If `end` or `feed_rate_mm_s` is missing, `start`/
-                `end` don't match the configured axis count, `axis` isn't
-                configured, or (without `axis`) they don't differ on
-                exactly one axis.
-            KeyError: If no config section exists for `instrument`.
+            RuntimeError: If no gantry has been added.
+            KeyError: If the configuration has no section for `instrument`.
+            ValueError: If a required argument is missing, a position has the wrong
+                length, the axis is unknown or ambiguous, or a host setting is missing.
         """
         from laguna.robot.macron.profiler import TopographicProfiler
         from laguna.robot.motion_arbiter import DEFAULT_ARBITER
@@ -1467,7 +1459,7 @@ class FlumeLab:
 
     @property
     def safety_state(self) -> SafetyState:
-        """Where the rig is in the pause/stop/estop lifecycle."""
+        """The rig's current `SafetyState`."""
         return self._safety_state
 
     def _for_each_subsystem(
@@ -1478,21 +1470,19 @@ class FlumeLab:
         skip: Collection[str] = (),
         notes: Optional[Dict[str, str]] = None,
     ) -> List[str]:
-        """Call `verb` on every subsystem that has it, guarded individually.
+        """Call one safety verb on each subsystem, and keep going if one fails.
 
-        Notes returned by a subsystem go to the **event log**, not just the
-        Python logger — above all when data was discarded. Silently missing
-        scan data can invalidate an experiment as thoroughly as bad data can,
-        so it has to land in the one record an analyst reads afterwards.
+        Failures, returned notes and missing verbs are all written to the event log.
 
-        Returns the names that raised. Guarding each call individually is the
-        fix for the defect where emergency_stop() called stop() unguarded in
-        a loop: GocatorScanner.stop() raised when disconnected, aborting the
-        loop, so every subsystem registered after it was never stopped.
+        Args:
+            verb: `"pause"`, `"resume"`, `"stop"` or `"estop"`.
+            order: Subsystem names to do first. The rest follow in the order added.
+            only: If given, call only these.
+            skip: Do not call these.
+            notes: If given, filled with the returned notes by subsystem name.
 
-        `only` restricts the verb to those names; `skip` excludes some. If
-        `notes` is given, each returned note is also stored in it by name, for
-        a caller that must treat a note as a failure (see _resume_lagged).
+        Returns:
+            Names of the subsystems whose verb raised.
         """
         names = list(order) + [n for n in self._subsystems if n not in order]
         names = [n for n in names if (only is None or n in only) and n not in skip]
@@ -1530,7 +1520,13 @@ class FlumeLab:
         return failed
 
     def _escalate_state(self, state: SafetyState) -> None:
-        """Move to `state` unless the rig is already in a more severe one."""
+        """Raise the safety state, and interrupt any start or resume in progress.
+
+        The state never goes down here. The halt is counted either way.
+
+        Args:
+            state: The state to go to if it is at least as severe as the current one.
+        """
         with self._state_lock:
             if state.severity >= self._safety_state.severity:
                 self._safety_state = state
@@ -1545,32 +1541,30 @@ class FlumeLab:
 
     @property
     def halt_pending(self) -> bool:
-        """True from a pause/stop/estop until start() or resume() begins again.
-
-        A scheduled action that sends several commands checks this between
-        them. It is False during resume()'s spin-up, when the rig still reads
-        PAUSED but the T=0 actions are meant to run.
-        """
+        """True if the rig was halted since the last `start()` or `resume()` began."""
         return self._spinup_abort.is_set()
 
     @property
     def halt_count(self) -> int:
-        """Number of pauses, stops and estops so far. A change means one landed."""
+        """How many times the rig has been told to halt, in any tier.
+
+        Compare two readings to see whether a halt came in between.
+        """
         return self._spinup_gen
 
     @property
     def run_halt_count(self) -> int:
-        """Number of stops and estops so far, which rearm() does not reset."""
+        """How many times the rig has been stopped or emergency stopped. Pauses don't count."""
         return self._run_halt_count
 
     def reapply_halt(self, name: str) -> None:
-        """Send the current halt verb to subsystem `name` again.
+        """Send the halt now in force to one subsystem again.
 
-        For an action that was mid-command when the rig halted: that command
-        can take effect after the halt's own verb did. No-op on a RUNNING rig.
+        For an action that was still running when the rig was halted, and could have
+        restarted something afterwards. Does nothing if the rig is running.
 
         Args:
-            name: Registered subsystem name.
+            name: The subsystem's name.
         """
         verb = {
             SafetyState.PAUSED: "pause",
@@ -1586,9 +1580,12 @@ class FlumeLab:
         self._for_each_subsystem(verb, only={name})
 
     def _refused_by_estop(self) -> bool:
-        """True if ESTOPPED, which a lesser halt must not downgrade.
+        """Report whether an emergency stop is in force, so that a milder halt is refused.
 
-        The attempt still counts as a halt: a rearm() in progress is void.
+        The refused halt is still counted, so that a `rearm()` in progress notices it.
+
+        Returns:
+            True if the rig is emergency stopped.
         """
         with self._state_lock:
             if self._safety_state is not SafetyState.ESTOPPED:
@@ -1597,7 +1594,12 @@ class FlumeLab:
             return True
 
     def _on_safety_trigger(self, tier: SafetyTier, name: str) -> None:
-        """Dispatch a monitor trip to the matching verb."""
+        """Carry out the halt that a safety trigger demands.
+
+        Args:
+            tier: Which halt to carry out.
+            name: What demanded it, for the event log.
+        """
         {
             SafetyTier.PAUSE: lambda: self.pause(reason=f"trigger:{name}"),
             SafetyTier.STOP: lambda: self.end_run(reason=f"trigger:{name}"),
@@ -1605,34 +1607,30 @@ class FlumeLab:
         }[tier]()
 
     def log_note(self, text: str, refers_to: Optional[int] = None) -> int:
-        """Add a free-text note to the event log.
-
-        Allows recording context that automated subsystem actions cannot
-        express themselves: why a run was paused, what a sensor glitch
-        looked like, or a decision made mid-experiment. Can be called at
-        any time.
+        """Write an operator's note to the event log.
 
         Args:
-            text: The note content.
-            refers_to: Optional event_id (from this method or a subsystem's
-                log_event()) this note explains.
+            text: The note.
+            refers_to: ID of an earlier event that the note is about.
 
         Returns:
-            This note's own event_id for reference by later notes.
+            The ID of the new event.
         """
         return self.event_log.log(
             self.clock.elapsed(), "operator", "note", notes=text, refers_to=refers_to
         )
 
     def pause(self, reason: str = "manual") -> None:
-        """Pause the experiment — quiesces all subsystems without disconnecting.
+        """Halt the experiment in a state that `resume()` can continue from.
 
-        Halts the scheduler, pauses every subsystem, and pauses the experiment
-        clock. Discarded data is logged via the event log. Refuses to downgrade
-        an active ESTOPPED state; call rearm() first.
+        The schedule stops firing, every subsystem is paused, and the clock freezes.
+        What a pause means for each subsystem is described by its own `pause()`. For
+        example, the pump stops but the valves stay as they are.
+
+        Refused, with an error in the log, while the rig is emergency stopped.
 
         Args:
-            reason: Annotation for the event log.
+            reason: Why, for the event log.
         """
         if self._refused_by_estop():
             logger.error(
@@ -1650,14 +1648,16 @@ class FlumeLab:
             self.clock.pause()
 
     def end_run(self, reason: str = "manual") -> None:
-        """Stop cleanly — quiesce everything into a disconnectable state.
+        """End the run in an orderly way. It cannot be resumed.
 
-        Intermediate tier: harder than pause (not resumable), gentler than
-        estop (controlled deceleration). Refuses to downgrade an active
-        ESTOPPED state; call rearm() first.
+        The schedule stops, every subsystem is stopped (gantry, weir and flow first),
+        and the clock freezes. Subsystems stay connected. Call `disconnect_all()` when
+        you are done.
+
+        Refused, with an error in the log, while the rig is emergency stopped.
 
         Args:
-            reason: Annotation for the event log.
+            reason: Why, for the event log.
         """
         if self._refused_by_estop():
             logger.error(
@@ -1675,15 +1675,21 @@ class FlumeLab:
             self.clock.pause()
 
     def estop(self, reason: str = "manual") -> None:
-        """Emergency stop — bring everything to a halt as fast as possible.
+        """Make the whole rig safe immediately, whatever happens to the data.
 
-        Gantry abort with brakes engaged, pump off, both valves closed, and
-        any partial scan discarded. Each subsystem is guarded individually so
-        one failure cannot prevent others from being made safe. Leaves the rig
-        in SafetyState.ESTOPPED; call rearm() to recover.
+        Every subsystem is emergency stopped, with the gantry first, then the weir and
+        the flow. One that fails does not hold up the rest. Look at the hardware if the
+        log reports an error.
+
+        To recover, clear the cause, then call `rearm()`, switch the gantry's `safe_mode`
+        off if you need motion, and call `resume()`.
+
+        Warning:
+            This is a software stop and needs a working link to each device. Use the
+            physical emergency stop if people or equipment are in danger.
 
         Args:
-            reason: Annotation for the event log.
+            reason: Why, for the event log.
         """
         logger.critical("EMERGENCY STOP (%s)", reason)
         self._escalate_state(SafetyState.ESTOPPED)
@@ -1714,35 +1720,19 @@ class FlumeLab:
             )
 
     def rearm(self) -> bool:
-        """Clear an ESTOPPED (or STOPPED) rig to PAUSED if safe — with the gantry in safe_mode.
+        """Clear a stop or an emergency stop, without restarting anything.
 
-        Does nothing on a rig that isn't halted (RUNNING or PAUSED), so calling
-        it again is harmless. A gantry stopped or estopped on its own (e.g.
-        ``lab.gantry.estop()``) is still cleared there, without changing the
-        rig's state.
+        Afterwards the rig is `PAUSED` with the clock frozen. Call `resume()` when you
+        are ready for it to continue. The gantry comes back in `safe_mode`, so motion
+        needs a separate `lab.gantry.set_safe_mode(False)`.
 
-        Refuses while any trigger is still asserted (e.g., a sentinel file on
-        disk or the VFD's hardware e-stop still latched), ensuring the rig
-        cannot be brought back up into a live emergency.
-
-        Lands in PAUSED, not RUNNING. An estop freezes the clock and stops the
-        scheduler, and nothing here restarts either, so reporting RUNNING left
-        a rig that looked healthy while collecting nothing. Call
-        :meth:`resume` to continue: it restores the subsystems (running any
-        ``resume_lag_s`` spin-up with the clock frozen), restarts the clock,
-        and restarts the schedule. Until then scheduled actions stay refused.
-
-        Never re-enables gantry motion. It used to call
-        gantry.set_safe_mode(False), so a run started in safe_mode came out
-        of an estop able to move. Now the gantry is left in safe_mode;
-        enabling motion again is a separate, explicit
-        ``lab.gantry.set_safe_mode(False)`` — a human's "go", made after
-        checking the rig, not a side effect of clearing the fault.
+        If the rig itself is not stopped but the gantry is, only the gantry is re-armed
+        and the rig keeps its state.
 
         Returns:
-            True if re-arm succeeded, False if a trigger is still asserted,
-            the gantry could not be cleared, or anything halted the rig
-            again meanwhile; the rig then stays halted.
+            True if the rig is ready. False if a safety trigger is still tripped, the
+            gantry could not be re-armed, or another halt came in meanwhile. The log
+            says which.
         """
         halts_before = self._spinup_gen
         tripped = self.safety_monitor.tripped_by()
@@ -1814,15 +1804,11 @@ class FlumeLab:
         return ok
 
     def escalate(self, problem: str, tier: SafetyTier = SafetyTier.PAUSE) -> None:
-        """Bring the experiment down because something went wrong elsewhere.
-
-        Call when the scripted plan is no longer being followed (e.g., a failed
-        scan, an unreachable instrument, or the gantry unexpectedly busy).
-        Defaults to a pause, which is recoverable once the cause is fixed.
+        """Halt the rig because of a problem that the software found.
 
         Args:
-            problem: Description for the event log.
-            tier: SafetyTier level (PAUSE, STOP, or ESTOP).
+            problem: What went wrong, for the event log.
+            tier: How strong a halt to carry out.
         """
         logger.error("Escalating to %s: %s", tier.name, problem)
         self._on_safety_trigger(tier, problem)
@@ -1832,19 +1818,25 @@ class FlumeLab:
         sentinels: Optional[dict] = None,
         extra_triggers: Optional[list] = None,
     ) -> "FlumeLab":
-        """Start watching for externally-demanded pause/stop/estop on a background thread.
+        """Start watching for outside demands to halt the rig.
 
-        Monitors sentinel files (default: ./PAUSE, ./STOP, ./ESTOP) and any
-        additional triggers for all three tiers. Polling on a background thread
-        ensures external signals can interrupt blocking hardware calls.
+        By default, creating a file named `PAUSE`, `STOP` or `ESTOP` in the working
+        directory calls `pause()`, `end_run()` or `estop()`. The rig cannot resume or be
+        re-armed until the file is removed.
+
+        If a flow controller has been added, its `vfd_estop` status is watched as well.
+
+        Warning:
+            `SaflFlowController` always reports `vfd_estop` as None, so the pump
+            drive's own emergency stop is not detected.
 
         Args:
-            sentinels: Dict mapping tier names to paths; defaults to
-                PAUSE/STOP/ESTOP. Pass {} to skip file monitoring.
-            extra_triggers: Additional trigger objects (see laguna.safety).
+            sentinels: File path for each tier name (`"pause"`, `"stop"`, `"estop"`),
+                replacing the defaults. An empty dict watches no files.
+            extra_triggers: More triggers to watch, such as `CallableTrigger` objects.
 
         Returns:
-            self, for method chaining.
+            This lab, so that calls can be chained.
         """
         paths = DEFAULT_SENTINELS if sentinels is None else sentinels
         for tier_name, path in (paths or {}).items():
@@ -1868,15 +1860,18 @@ class FlumeLab:
         return self
 
     def emergency_stop(self) -> None:
-        """Deprecated alias for estop(), kept for backwards compatibility."""
+        """Make the whole rig safe immediately. This is the same as `estop()`."""
         self.estop(reason="emergency_stop() alias")
 
     def open_ocean_control_gui(self, gui_script_path: Optional[str] = None) -> None:
-        """Launch the OceanControl GUI as a subprocess.
+        """Open the OceanControl desktop program in a separate process.
+
+        Logs a warning and does nothing if the program is not found.
 
         Args:
-            gui_script_path: Optional path to the GUI script. Defaults to config
-                or a hardcoded path.
+            gui_script_path: The program's Python script. None uses
+                `ocean_control.gui_path` from the configuration, or else a built-in path
+                on the lab computer.
         """
         import subprocess
         import sys

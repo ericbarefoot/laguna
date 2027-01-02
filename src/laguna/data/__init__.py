@@ -1,4 +1,4 @@
-"""Data processing and packaging subsystem."""
+"""Collect and export experiment data. Not finished: nothing is written yet."""
 
 from .processor import DataProcessor
 

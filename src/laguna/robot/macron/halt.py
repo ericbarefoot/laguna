@@ -1,33 +1,13 @@
-"""The gantry's halt latch: once pause/stop/estop fires, motion stays refused.
+"""Keeps the gantry halted after a pause, stop or estop, until someone clears it.
 
-Two defects motivated this, both of the "motion commandable from a stop
-condition" kind CLAUDE.md puts first:
+Stopping the motors is not enough on its own: a move made of several steps would
+go on to its next step. `HaltLatch` remembers that the gantry was halted, and each
+move holds a `MotionGuard` that fails once any halt has happened since the move
+began.
 
-- Nothing at the controller level remembered a halt. ``estop()`` aborted
-  every axis, engaged the brakes and cut the motors, and the very next
-  ``move_to()`` sent ``BMT`` straight into them — a stall against an engaged
-  brake is what corrupted Y's encoder on 2026-07-30.
-- A halt didn't cancel a move already in flight. ``pause()`` sent ``BST``
-  from the caller's thread, but the thread executing a multi-leg move just
-  saw "move finished" and issued its next leg.
-
-:class:`HaltLatch` fixes both. Tripping it bumps a generation counter and
-records the most severe tier seen; it stays latched until explicitly
-cleared (``resume()`` for a pause, ``rearm()`` for stop/estop). A move
-snapshots the generation into a :class:`MotionGuard` when it starts and
-checks it before every command that starts motion and between every poll —
-if a halt fired since, it raises :class:`MotionHalted` instead.
-
-Why a lock, not just a counter: "check, then send ``BMT``" is two steps. A
-halt landing between them would bump the counter after the check passed,
-send ``BST`` before the ``BMT`` reached the wire, and the ``BMT`` would then
-start a fresh move that nothing stops. :meth:`MotionGuard.issuing` holds the
-latch's lock across both steps, and :meth:`HaltLatch.trip` takes the same
-lock to bump the counter — so a ``BMT`` either goes out before the trip (and
-the halt's own ``BST``/``ABT``, sent afterwards, stops it) or is refused.
-The lock is only ever held for one command's round trip, and ``trip()``
-gives up waiting after a bounded timeout rather than delay a halt behind a
-hung transport.
+The command that starts motion is sent while holding the latch's lock, which a
+halt also takes. So either the halt comes first and the command is never sent, or
+the command goes out first and the halt's own stop command follows it.
 """
 
 from __future__ import annotations
@@ -48,11 +28,17 @@ TRIP_LOCK_TIMEOUT_S = 1.0
 
 
 class MotionHalted(RuntimeError):
-    """Motion was refused or cancelled because the gantry is halted."""
+    """Raised when motion is refused or cancelled because the gantry was halted."""
 
 
 class HaltLevel(enum.IntEnum):
-    """Halt severity, ordered so a lesser trip never downgrades a greater one."""
+    """How the gantry was halted, in increasing order of severity.
+
+    Attributes:
+        PAUSE: Cleared by `GantryController.resume()`.
+        STOP: Cleared by `GantryController.rearm()`, or by a new `connect()`.
+        ESTOP: Cleared only by `GantryController.rearm()`.
+    """
 
     PAUSE = 1
     STOP = 2
@@ -60,10 +46,10 @@ class HaltLevel(enum.IntEnum):
 
 
 class HaltLatch:
-    """Remembers the most severe halt since the last clear, and invalidates in-flight moves."""
+    """Remembers the most severe halt since it was last cleared."""
 
     def __init__(self) -> None:
-        """Create an untripped latch."""
+        """Create a latch that allows motion."""
         self._lock = threading.Lock()
         self._generation = 0
         self._level: Optional[HaltLevel] = None
@@ -71,25 +57,29 @@ class HaltLatch:
 
     @property
     def level(self) -> Optional[HaltLevel]:
-        """The latched halt tier, or None if motion is allowed."""
+        """The halt in force, or None if motion is allowed."""
         return self._level
 
     @property
     def reason(self) -> Optional[str]:
-        """What tripped the latch, for error messages."""
+        """What caused the halt in force, or None if there is none."""
         return self._reason
 
     @property
     def generation(self) -> int:
-        """How many halts have ever fired. Unlike `level`, a clear does not undo it."""
+        """How many times the gantry has been halted. It never goes down."""
         return self._generation
 
     def trip(self, level: HaltLevel, reason: str) -> None:
-        """Latch `level` (or keep a more severe one) and cancel every in-flight move.
+        """Halt the gantry, and void every guard handed out so far.
+
+        A milder halt does not replace a more severe one. This waits up to
+        `TRIP_LOCK_TIMEOUT_S` for a motion command that is being sent, then goes ahead
+        regardless. It sends no stop command. The caller must do that afterwards.
 
         Args:
-            level: The halt tier being applied.
-            reason: Human-readable cause, surfaced by :class:`MotionHalted`.
+            level: How severe the halt is.
+            reason: What caused it, for error messages.
         """
         acquired = self._lock.acquire(timeout=TRIP_LOCK_TIMEOUT_S)
         if not acquired:
@@ -107,15 +97,15 @@ class HaltLatch:
                 self._lock.release()
 
     def clear(self, up_to: HaltLevel) -> bool:
-        """Clear the latch if it is no more severe than `up_to`.
+        """Allow motion again, unless the halt is too severe.
+
+        Moves that were under way when the halt came stay cancelled.
 
         Args:
-            up_to: The most severe tier this caller is allowed to clear —
-                ``resume()`` passes PAUSE, ``rearm()`` passes ESTOP.
+            up_to: The most severe halt that may be cleared.
 
         Returns:
-            True if the latch is now clear, False if a more severe halt is
-            still latched.
+            True if motion is now allowed, or False if a more severe halt is in force.
         """
         with self._lock:
             if self._level is not None and self._level > up_to:
@@ -125,12 +115,14 @@ class HaltLatch:
             return True
 
     def require_clear(self, description: str, allow_paused: bool = False) -> None:
-        """Raise :class:`MotionHalted` if the latch is tripped.
+        """Raise if the gantry is halted.
 
         Args:
-            description: The motion being attempted, for the error message.
-            allow_paused: Let this one through a PAUSE (never a stop or
-                estop). Only for GantryController's ``paused_permit``.
+            description: The refused action, for the error message.
+            allow_paused: Accept a pause, but not a stop or estop.
+
+        Raises:
+            MotionHalted: If a halt is in force. The message says how to clear it.
         """
         if self._level is not None and not (allow_paused and self._level is HaltLevel.PAUSE):
             raise MotionHalted(
@@ -144,14 +136,17 @@ class HaltLatch:
             )
 
     def guard(self, description: str, allow_paused: bool = False) -> "MotionGuard":
-        """Snapshot the current generation for a move that is about to start.
+        """Hand out a guard for a move that is about to begin.
 
         Args:
-            description: The motion being started, for error messages.
-            allow_paused: See require_clear().
+            description: The move, for error messages.
+            allow_paused: Accept a pause, but not a stop or estop.
+
+        Returns:
+            The guard. Any later halt voids it, including another pause.
 
         Raises:
-            MotionHalted: If the latch is already tripped.
+            MotionHalted: If a halt is in force.
         """
         generation = self._generation  # first: a halt landing after this must void the guard
         self.require_clear(description, allow_paused)
@@ -159,16 +154,29 @@ class HaltLatch:
 
 
 class MotionGuard:
-    """One move's view of the latch: raises once any halt has fired since it started."""
+    """One move's permission to continue. Any halt ends it for good.
+
+    Get one from `HaltLatch.guard()`.
+    """
 
     def __init__(self, latch: HaltLatch, generation: int, description: str) -> None:
-        """Bind to `latch` at `generation`. Use :meth:`HaltLatch.guard` instead."""
+        """Tie the guard to a latch.
+
+        Args:
+            latch: The latch to watch.
+            generation: The latch's `generation` when the move began.
+            description: The move, for error messages.
+        """
         self._latch = latch
         self._generation = generation
         self._description = description
 
     def check(self) -> None:
-        """Raise :class:`MotionHalted` if a halt has fired since this move started."""
+        """Raise if the gantry has been halted since the move began.
+
+        Raises:
+            MotionHalted: If it has, even if the halt has been cleared since.
+        """
         if self._latch._generation != self._generation:
             raise MotionHalted(
                 f"{self._description} cancelled: gantry was halted mid-move "
@@ -177,9 +185,15 @@ class MotionGuard:
 
     @contextmanager
     def issuing(self) -> Iterator[None]:
-        """Hold the latch across "check, then send a motion-starting command".
+        """Check for a halt, and keep halts out while a motion command is sent.
 
-        See the module docstring for the race this closes.
+        Send exactly one command that starts motion inside this block, and nothing slow.
+
+        Yields:
+            None.
+
+        Raises:
+            MotionHalted: If the gantry has been halted since the move began.
         """
         with self._latch._lock:
             self.check()

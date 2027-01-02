@@ -1,18 +1,4 @@
-"""Find a raised block on an uneven bed in an oriented point cloud.
-
-Used by the Gocator alignment run, where a known block of a known size sits
-on a surface that is not flat: a test area can have a raised ledge, a tilt, or
-two plateaus tens of mm apart. A global "N mm above the bed" threshold, with
-the bed taken as a low percentile of all heights, then lands inside the
-higher plateau and flags a third of the scan as "block" (the failure this
-module exists to avoid).
-
-Instead the bed is estimated *locally*: a large-window median of the heights
-around each spot, which ignores a block much smaller than the window. Cells
-standing `min_height_mm` above their local bed are grouped into connected
-blobs, and the blob whose footprint best matches the expected block is the
-answer, so scattered high returns and larger raised features are passed over.
-"""
+"""Find a raised rectangular block in a point cloud."""
 
 from __future__ import annotations
 
@@ -40,30 +26,31 @@ def find_block(
     roi_mask: Optional[np.ndarray] = None,
     edge_percentile: float = 0.5,
 ) -> Optional[Dict[str, Any]]:
-    """Locate the block in an (N, >=3) point cloud.
+    """Locate a block that stands above the surrounding bed.
+
+    The bed height is estimated locally, so a sloping or uneven bed is allowed.
+    The block's sides should run along X and Y, because its extent is measured on
+    those axes.
 
     Args:
-        points: ``[x, y, z]`` rows, mm, in a frame where Z is height.
-        expected_size_mm: ``(a, b)`` footprint of the block, in either
-            orientation. Used to pick the right blob and to reject ones that
-            are far too big or too small. Without it the largest blob wins.
-        min_height_mm: How far above its local bed a cell must stand. Keep it
-            well under the block's real height.
-        cell_mm: Grid cell for blob finding. Opening/closing runs over about
-            two cells, so features thinner than ~2 cells are discarded and
-            holes up to that size (laser dropout) are filled.
-        background_mm: Window of the local-bed median. Several times the
-            block's largest side, so the block can't pull its own bed up.
-        roi_mask: Optional ``(N,)`` bool mask; only blobs overlapping it are
-            considered. The bed is still estimated from every point.
-        edge_percentile: Footprint edges are this percentile (and its mirror)
-            of the chosen blob's points, which ignores stray returns.
+        points: Points of shape (N, 3), in mm. Extra columns are ignored.
+        expected_size_mm: Block size in X and Y, in mm. The candidate closest in
+            area is chosen, and ones below a quarter or above four times the area
+            are rejected. Without it the largest candidate is chosen.
+        min_height_mm: Smallest height above the bed, in mm. Keep it well below
+            the block's height.
+        cell_mm: Grid cell size in mm.
+        background_mm: Width of the window used to estimate the bed, in mm. It
+            should be much wider than the block.
+        roi_mask: True for points where the block may be. One value for each
+            point.
+        edge_percentile: Percentage of points trimmed at each edge before the
+            extent is measured.
 
     Returns:
-        A dict with ``center`` and ``size`` (``(2,)`` X/Y), ``lo``/``hi``
-        (footprint corners), ``bed_z`` (local bed under the block), ``top_z``
-        (median block top) and ``n`` (points in the blob), or None if no blob
-        qualifies.
+        Dict in mm, or None if no block was found. `center`, `size`, `lo` and `hi`
+        are X and Y pairs, `bed_z` and `top_z` are heights, and `n` is the number
+        of points on the block.
     """
     pts = np.asarray(points, dtype=float)
     if pts.ndim != 2 or pts.shape[1] < 3 or len(pts) < 100:

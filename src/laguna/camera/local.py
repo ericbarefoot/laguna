@@ -1,4 +1,4 @@
-"""Local camera acquisition via OpenCV (single device on this machine)."""
+"""Camera attached to this computer. Not finished."""
 
 from typing import Any, Dict, Optional
 import logging
@@ -7,18 +7,29 @@ logger = logging.getLogger(__name__)
 
 
 class LocalCamera:
-    """Interface for a locally-attached camera (USB, CSI, etc.) via OpenCV.
+    """Placeholder for a camera on this computer.
 
-    Mirrors the interface of NetworkCameraArray so CameraManager can treat
-    both types uniformly.
+    Warning:
+        No camera is opened and no frames are recorded yet, although `start()` and
+        `start_recording()` return True.
+
+    Attributes:
+        name: Camera name.
+        device_id: Camera number.
+        fps: Frames per second.
+        resolution: Width and height in pixels.
+        capture_format: Pixel format.
+        camera: The open camera. Always None for now.
+        is_recording: Whether `start()` has been called.
+        frame_count: Number of `get_frame()` calls since `start()`.
     """
 
     def __init__(self, config: Dict[str, Any]) -> None:
-        """Initialize local camera from configuration dict.
+        """Store the settings.
 
         Args:
-            config: Dict with optional keys: name, device_id, fps, resolution,
-                capture_format.
+            config: Settings `name`, `device_id`, `fps`, `resolution` and
+                `capture_format`, all optional.
         """
         self.name = config.get("name", "local")
         self.device_id = config.get("device_id", 0)
@@ -33,7 +44,11 @@ class LocalCamera:
         logger.info("LocalCamera '%s' initialised (device %s)", self.name, self.device_id)
 
     def start(self) -> bool:
-        """Initialise and start the camera."""
+        """Mark the camera as running. No camera is opened yet.
+
+        Returns:
+            Always True.
+        """
         try:
             # TODO: implement with cv2.VideoCapture
             # import cv2
@@ -48,14 +63,18 @@ class LocalCamera:
             return False
 
     def stop(self) -> None:
-        """Stop the camera and release resources."""
+        """Mark the camera as stopped."""
         if self.is_recording:
             # TODO: self.camera.release()
             self.is_recording = False
             logger.info("LocalCamera '%s' stopped (frames: %d)", self.name, self.frame_count)
 
     def get_frame(self) -> Optional[Any]:
-        """Capture and return a single frame (numpy array)."""
+        """Count a frame. No image is read yet.
+
+        Returns:
+            Always None.
+        """
         if not self.is_recording:
             logger.warning("LocalCamera '%s': not recording", self.name)
             return None
@@ -68,7 +87,14 @@ class LocalCamera:
             return None
 
     def start_recording(self, output_file: str) -> bool:
-        """Start recording frames to a video file."""
+        """Not finished. No file is written.
+
+        Args:
+            output_file: File meant for the video.
+
+        Returns:
+            Always True.
+        """
         try:
             # TODO: cv2.VideoWriter setup
             logger.info("LocalCamera '%s': recording to %s", self.name, output_file)
@@ -78,11 +104,11 @@ class LocalCamera:
             return False
 
     def stop_recording(self) -> None:
-        """Stop recording."""
+        """Not finished. Only writes a log message."""
         logger.info("LocalCamera '%s': recording stopped", self.name)
 
     def get_frame_count(self) -> int:
-        """Return the total number of frames captured so far."""
+        """Return the number of `get_frame()` calls since `start()`."""
         return self.frame_count
 
 

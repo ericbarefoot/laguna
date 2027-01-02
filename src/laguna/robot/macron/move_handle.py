@@ -1,16 +1,4 @@
-"""Non-blocking gantry moves: ``move_to()`` returns a handle instead of blocking.
-
-A blocking ``move_to()`` held the REPL — and in a notebook, the kernel — for
-the whole traverse, so the operator's ``lab.pause()`` cell couldn't run
-until the move had already finished. Ctrl-C first, then ``pause()``, is two
-fumble-prone steps exactly when speed matters. Now ``move_to()`` fence-checks
-on the calling thread (so a ``FenceViolation`` still raises immediately, with
-nothing sent), then executes on a background thread and returns a
-:class:`MoveHandle`. Scripts that need sequencing call ``.wait()``.
-
-An error on the background thread is not lost if nobody waits: it is logged
-at ERROR as soon as it happens, and :meth:`MoveHandle.wait` re-raises it.
-"""
+"""`MoveHandle`, which is returned by every gantry move."""
 
 from __future__ import annotations
 
@@ -23,19 +11,29 @@ logger = logging.getLogger(__name__)
 
 
 class MoveHandle:
-    """A gantry move in progress (or already finished).
+    """A gantry move that runs in the background.
+
+    The call that starts a move returns as soon as the move has been checked. Call
+    `wait()` to find out how it ended. Without that, a failure after the start shows up
+    only in the log.
+
+    Losing the handle does not stop the move. Use the gantry's `pause()` for that.
+
+    Example:
+        >>> move = lab.gantry.move_to(X=100.0)
+        >>> move.wait()
+        >>> move = lab.gantry.home().wait()
 
     Attributes:
-        description: What the move is, e.g. ``"move_to({'X': 100})"``.
-        result: What the operation produced, once it succeeds — e.g. the
-            standoff position from ``home_axis()``. None for a plain move.
+        description: The move, in words.
+        result: What the move returned. None until it is done, and for plain moves.
     """
 
     def __init__(self, description: str) -> None:
-        """Create a handle for a move that has not finished yet.
+        """Create a handle for a move that has not finished.
 
         Args:
-            description: Human-readable summary, used in logs and errors.
+            description: The move, in words.
         """
         self.description = description
         self.result: Any = None
@@ -46,33 +44,31 @@ class MoveHandle:
 
     @property
     def done(self) -> bool:
-        """True once the move has finished, failed, or been cancelled."""
+        """True once the move has ended, whether or not it succeeded."""
         return self._done.is_set()
 
     @property
     def error(self) -> Optional[BaseException]:
-        """The exception that ended the move, or None if it succeeded (or is still running)."""
+        """The exception that ended the move, or None."""
         return self._error
 
     @property
     def succeeded(self) -> bool:
-        """True once the move has finished without error."""
+        """True if the move ended without an error."""
         return self.done and self._error is None
 
     def wait(self, timeout: Optional[float] = None) -> "MoveHandle":
-        """Block until the move finishes, re-raising whatever ended it early.
+        """Block until the move ends, and raise its error if it failed.
 
         Args:
-            timeout: Seconds to wait; None waits as long as the move takes.
+            timeout: Seconds to wait. None waits for as long as it takes.
 
         Returns:
-            self, so ``lab.move_to(...).wait()`` reads naturally.
+            This handle, so that you can write `move.wait().result`.
 
         Raises:
-            TimeoutError: If `timeout` elapses first. The move keeps
-                running — call ``pause()`` to halt it.
-            Exception: Whatever the move raised (e.g. ``MotionHalted`` if a
-                pause cancelled it).
+            TimeoutError: If the move is still running. It is not stopped.
+            BaseException: Whatever ended the move, such as `MotionHalted`.
         """
         if not self._done.wait(timeout):
             raise TimeoutError(
@@ -84,16 +80,22 @@ class MoveHandle:
         return self
 
     def _finish(self, error: Optional[BaseException] = None) -> None:
+        """Record that the move ended, and release anyone waiting.
+
+        Args:
+            error: What ended it, or None if it succeeded.
+        """
         self._error = error
         self._finished_at = time.monotonic()
         self._done.set()
 
     def __bool__(self) -> bool:
-        """Refuse to be used as a truth value.
+        """Refuse to be used as a condition.
 
-        ``move_to()``/``home()`` used to return a bool. A handle is always
-        truthy, so ``if not gantry.home(): abort()`` would silently never
-        abort — refusing outright turns that into an immediate error.
+        A handle says nothing about success, so `if gantry.home():` would always pass.
+
+        Raises:
+            TypeError: Always.
         """
         raise TypeError(
             f"{self.description}: a MoveHandle has no truth value — call .wait() "
@@ -101,7 +103,7 @@ class MoveHandle:
         )
 
     def __repr__(self) -> str:
-        """Summarise state for the REPL."""
+        """Return the move's description, state and duration."""
         if not self.done:
             state = f"running {time.monotonic() - self._started_at:.1f}s"
         elif self._error is not None:
@@ -112,12 +114,19 @@ class MoveHandle:
 
     @classmethod
     def run_inline(cls, description: str, body: Callable[[], Any]) -> "MoveHandle":
-        """Run `body` on the calling thread and return an already-finished handle.
+        """Run a move on the calling thread, and return when it is over.
 
-        Used when the caller already holds the motion arbiter (library code
-        sequencing several moves inside one operation): a background thread
-        would block on the arbiter the caller holds. Errors propagate
-        directly, exactly as a blocking call's would.
+        Used when the calling thread already holds the gantry, as a scan does.
+
+        Args:
+            description: The move, in words.
+            body: Checks and carries out the move.
+
+        Returns:
+            A finished handle.
+
+        Raises:
+            BaseException: Whatever `body` raised.
         """
         handle = cls(description)
         try:
@@ -135,26 +144,22 @@ class MoveHandle:
         prepare: Callable[[], Callable[[], Any]],
         hold: Callable[[], "object"],
     ) -> "MoveHandle":
-        """Run a move on a background thread, surfacing setup errors synchronously.
+        """Check a move, then carry it out on a background thread.
 
-        The thread enters `hold()` (the motion arbiter's context manager)
-        first, then calls `prepare()` — which validates, reads live position
-        and fence-checks — and only then hands control back to the caller.
-        So a ``FenceViolation``, ``MotionHalted`` or ``MotionBusyError``
-        still raises from ``move_to()`` itself, with nothing sent, while the
-        traverse returned by `prepare()` runs after the caller has its
-        handle back.
+        Returns once the checks are over, so that a refused move raises here instead of
+        later.
 
         Args:
-            description: Human-readable summary of the move.
-            prepare: Returns the callable that executes the move.
-            hold: Returns the context manager serialising gantry operations.
+            description: The move, in words.
+            prepare: Checks the move and returns a function that carries it out.
+            hold: Returns a context manager that reserves the gantry. It is held during
+                both the checks and the move.
 
         Returns:
-            The handle, once `prepare()` has succeeded.
+            A handle for the running move.
 
         Raises:
-            Exception: Anything `hold()` or `prepare()` raised.
+            BaseException: Whatever `hold` or `prepare` raised. Nothing has moved then.
         """
         handle = cls(description)
         prepared = threading.Event()

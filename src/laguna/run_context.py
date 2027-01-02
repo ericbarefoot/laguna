@@ -1,36 +1,8 @@
-"""Tie one experiment run's outputs together.
+"""Identity, output directory and timeline of one experiment run.
 
-Every subsystem timestamps in UTC wall clock and writes wherever its own
-config section says. The Gocator drops surfaces in ``gocator.output_dir``,
-the profiler pulls CSVs into whatever the caller passed, cameras land under
-``pi_cameras.output_dir``, and the event log sits in the working directory
-appending across runs with no separator. There is no run identifier anywhere.
-
-So a scan in ``data/scans`` and a capture in ``captures/pi`` cannot be
-attributed to the same run except by eyeballing wall-clock windows against
-``experiment_events.csv`` — and finding the right ``experiment_start`` /
-``experiment_stop`` pair by hand first.
-
-Worse, **the runtime-to-wall mapping does not survive the process.**
-``ExperimentClock`` keeps ``_start_wall`` and ``_pause_offset`` privately and
-they die on exit. Pauses make the mapping piecewise, so it cannot even be
-reconstructed from a single start time: 600 s of runtime is a different wall
-instant depending on how long the run spent paused before it. Since
-:meth:`FlumeLab.pause` now stops the clock, this is not a corner case.
-
-:class:`RunContext` fixes all three: it mints a run id, gives the run a
-directory, and writes ``run.json`` with the pause intervals needed to convert
-between the two timelines afterwards.
-
-The manifest looks like::
-
-    {
-      "run_id": "20260803T101530Z-a4f1",
-      "started_wall": 1785701730.5,
-      "ended_wall": 1785705330.9,
-      "pauses": [[1785702000.0, 1785702300.0]],
-      "outputs": [{"subsystem": "gocator", "path": "...", "runtime_s": 612.3}]
-    }
+Everything that a run produces goes under `<root>/<run_id>/`. Its `run.json`
+lists the output files and records when the run started, paused and ended, so
+wall times and experiment times can be converted later.
 """
 
 from __future__ import annotations
@@ -51,11 +23,10 @@ MANIFEST_NAME = "run.json"
 
 
 def new_run_id() -> str:
-    """A sortable, collision-resistant run identifier.
+    """Create a run identifier that sorts by time.
 
-    UTC timestamp so runs sort chronologically by name, plus four random hex
-    characters because two runs started in the same second — a rerun after an
-    immediate failure, say — must not share an id.
+    Returns:
+        UTC time and four random hex digits, such as `20260102T030405Z-9f1c`.
     """
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"{stamp}-{secrets.token_hex(2)}"
@@ -69,14 +40,17 @@ _WRITE_LOCK = threading.Lock()
 
 
 class RunContext:
-    """One experiment run: an id, a directory, and a recoverable timeline.
+    """One run's outputs and its timeline.
 
-    Args:
-        root: Directory to create the run directory beneath. None disables
-            the run directory entirely, leaving each subsystem's own default
-            ``output_dir`` in force. FlumeLab passes ``timing.run_dir``, which
-            defaults to ``./runs``; a null there is what gives None here.
-        run_id: Override the generated id.
+    Attributes:
+        run_id: Identifier of the run.
+        speed_factor: Experiment seconds per real second.
+        root: Directory that holds run directories. None to write nothing.
+        started_wall: Unix time of the start, or None.
+        ended_wall: Unix time of the end, or None.
+        pauses: `[paused, resumed]` pairs of Unix times. `resumed` is None while
+            the pause is still open.
+        outputs: One dict for each recorded output.
     """
 
     def __init__(
@@ -85,13 +59,14 @@ class RunContext:
         run_id: Optional[str] = None,
         speed_factor: float = 1.0,
     ) -> None:
-        """Initialize a run context.
+        """Describe a run without writing anything.
 
         Args:
-            root: Directory to create the run directory beneath. None disables
-                the run directory.
-            run_id: Override the generated run ID.
-            speed_factor: Experiment seconds per real second for rehearsals.
+            root: Directory that holds run directories. None turns off the run
+                directory and the manifest.
+            run_id: Identifier to use. Generated if omitted.
+            speed_factor: Experiment seconds per real second. Not 1 only for
+                rehearsals.
         """
         self.run_id = run_id or new_run_id()
         #: Experiment seconds per real second, so runtime_at()/wall_at() stay
@@ -110,11 +85,7 @@ class RunContext:
 
     @property
     def directory(self) -> Optional[Path]:
-        """Get this run's directory, creating it if needed.
-
-        Returns:
-            Path to run directory, or None if run directory is not enabled.
-        """
+        """This run's directory, created on first use. None without a root."""
         if self.root is None:
             return None
         path = self.root / self.run_id
@@ -124,28 +95,19 @@ class RunContext:
     def path_for(
         self, subsystem: str, default_dir: str, configured_dir: Optional[str] = None
     ) -> Path:
-        """Where `subsystem` should write.
+        """Choose the output directory for a subsystem.
 
-        Resolution order:
-
-        1. `configured_dir` — an ``output_dir`` the user set on purpose (a
-           separate drive, say) — wins over everything, run directory
-           included. The caller must pass ``None`` unless the value came from
-           the user's own config, not from a constructor fallback: this method
-           can't tell the two apart from the value alone.
-        2. The run directory's ``<subsystem>`` subdirectory, when one is
-           configured.
-        3. `default_dir` unchanged, so enabling run directories stays opt-in
-           and reversible.
+        A directory set by the user wins. Otherwise it is a folder in the run
+        directory, or `default_dir` if the run has no directory.
 
         Args:
-            subsystem: Subsystem name, used as the run-directory subfolder.
-            default_dir: The subsystem's own fallback directory.
-            configured_dir: The user's explicit ``output_dir``, or None.
+            subsystem: Subsystem name, used as the folder name.
+            default_dir: Directory to use when the run has no root.
+            configured_dir: Directory from the user's config. Pass None if it came
+                from a built-in default, otherwise it overrides the run directory.
 
         Returns:
-            The directory to write to. Only the run-directory case is created
-            here; a configured or default directory is left to the subsystem.
+            The directory. It is created only when inside the run directory.
         """
         if configured_dir is not None:
             if self.directory is not None:
@@ -166,12 +128,12 @@ class RunContext:
     # ------------------------------------------------------------------
 
     def started(self) -> None:
-        """Record the run start time."""
+        """Record the start time as now and save."""
         self.started_wall = time.time()
         self.write()
 
     def paused(self) -> None:
-        """Record the start of a pause interval."""
+        """Record the start of a pause and save. Ignored if already paused."""
         # Guard against a double pause leaving two open intervals, which
         # would make the mapping ambiguous rather than merely wrong.
         if self.pauses and self.pauses[-1][1] is None:
@@ -180,26 +142,26 @@ class RunContext:
         self.write()
 
     def resumed(self) -> None:
-        """Record the end of a pause interval."""
+        """Record the end of the open pause and save. Ignored if not paused."""
         if self.pauses and self.pauses[-1][1] is None:
             self.pauses[-1][1] = time.time()
             self.write()
 
     def ended(self) -> None:
-        """Record the run end time."""
+        """Record the end time, close any open pause and save."""
         self.ended_wall = time.time()
         if self.pauses and self.pauses[-1][1] is None:
             self.pauses[-1][1] = self.ended_wall
         self.write()
 
     def paused_before(self, wall: float) -> float:
-        """Get total seconds spent paused before a wall-clock instant.
+        """Add up the time spent paused before an instant.
 
         Args:
-            wall: Wall-clock timestamp.
+            wall: Unix time.
 
         Returns:
-            Total pause duration before the given time.
+            Paused time in real seconds.
         """
         total = 0.0
         for start, end in self.pauses:
@@ -209,36 +171,34 @@ class RunContext:
         return total
 
     def runtime_at(self, wall: float) -> float:
-        """Convert wall-clock time to experiment runtime.
+        """Convert a wall time to experiment time.
 
         Args:
-            wall: Wall-clock timestamp.
+            wall: Unix time.
 
         Returns:
-            Experiment runtime at that wall time, adjusted for pauses and
-            speed_factor.
+            Experiment time in seconds. Negative before the start.
 
         Raises:
-            RuntimeError: If the run never recorded a start time.
+            RuntimeError: If the run has no recorded start time.
         """
         if self.started_wall is None:
             raise RuntimeError("this run has no recorded start time")
         return (wall - self.started_wall - self.paused_before(wall)) * self.speed_factor
 
     def wall_at(self, runtime_s: float) -> float:
-        """Convert experiment runtime to wall-clock time.
+        """Convert an experiment time to wall time.
 
-        Inverse of runtime_at(). Walks pause intervals forward rather than
-        inverting analytically, since the mapping is a step function.
+        A time that falls exactly on a pause maps to the moment the pause began.
 
         Args:
-            runtime_s: Experiment runtime in seconds.
+            runtime_s: Experiment time in seconds.
 
         Returns:
-            Wall-clock timestamp at that runtime.
+            Unix time.
 
         Raises:
-            RuntimeError: If the run never recorded a start time.
+            RuntimeError: If the run has no recorded start time.
         """
         if self.started_wall is None:
             raise RuntimeError("this run has no recorded start time")
@@ -258,13 +218,13 @@ class RunContext:
         runtime_s: Optional[float] = None,
         **extra: Any,
     ) -> None:
-        """Record a file produced by this run.
+        """Add an output file to the manifest and save.
 
         Args:
-            subsystem: Subsystem that produced the file.
-            path: File path.
-            runtime_s: Experiment runtime when file was produced.
-            **extra: Additional metadata fields.
+            subsystem: Subsystem that produced it.
+            path: Location of the file.
+            runtime_s: Experiment time of the data, in seconds.
+            **extra: More fields to store. Values must be valid in JSON.
         """
         self.outputs.append(
             {
@@ -278,13 +238,13 @@ class RunContext:
         self.write()
 
     def stamp(self, runtime_s: Optional[float] = None) -> Dict[str, Any]:
-        """Get fields to embed in a subsystem's metadata.
+        """Return the fields that tie a data file to this run.
 
         Args:
-            runtime_s: Optional runtime to include.
+            runtime_s: Experiment time of the data, in seconds.
 
         Returns:
-            Dict with run_id, runtime_s, and wall_time for self-describing files.
+            Dict with `run_id`, `runtime_s` and `wall_time` (Unix time, now).
         """
         return {
             "run_id": self.run_id,
@@ -293,11 +253,10 @@ class RunContext:
         }
 
     def to_dict(self) -> Dict[str, Any]:
-        """Export run state as a dictionary.
+        """Return the manifest's contents.
 
         Returns:
-            Dict with run_id, speed_factor, start/end times, pause intervals,
-            and outputs.
+            Dict that `load()` can read once it is saved as JSON.
         """
         return {
             "run_id": self.run_id,
@@ -309,13 +268,11 @@ class RunContext:
         }
 
     def write(self) -> Optional[Path]:
-        """Persist the manifest atomically.
-
-        Written on every change so an interrupted run still leaves a usable
-        timeline.
+        """Save the manifest atomically. Never raises.
 
         Returns:
-            Path to the written manifest, or None if write failed.
+            Path of `run.json`. None if the run has no root, or if saving failed; a
+            failure is logged.
         """
         try:
             directory = self.directory
@@ -339,16 +296,16 @@ class RunContext:
 
     @classmethod
     def load(cls, path: str) -> "RunContext":
-        """Load a manifest from disk.
+        """Read a run back from its manifest.
 
         Args:
-            path: Path to run.json or the directory containing it.
+            path: The `run.json` file or the run directory.
 
         Returns:
-            RunContext with the loaded run state.
+            The run, with its timeline and outputs.
 
         Raises:
-            FileNotFoundError: If manifest does not exist.
+            OSError: If the manifest cannot be read.
         """
         p = Path(path)
         if p.is_dir():
@@ -363,11 +320,7 @@ class RunContext:
         return ctx
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        """Return a string representation of the run context.
-
-        Returns:
-            Debugging representation showing run_id and output count.
-        """
+        """Return a short description for debugging."""
         return f"RunContext({self.run_id!r}, outputs={len(self.outputs)})"
 
 

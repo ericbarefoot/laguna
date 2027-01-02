@@ -1,31 +1,10 @@
-"""Gocator configuration surface — everything that *sets up* a scan.
+"""Gocator sensor settings.
 
-Split out from :mod:`laguna.scanner.gocator`, which keeps the acquisition
-lifecycle (connect / start / trigger / receive / save). The two concerns had
-grown tangled in one 1600-line module: this half decides *how the sensor is
-configured*, the other half *runs a scan and gets the data back*.
+`GocatorSettingsMixin` adds these methods to `GocatorScanner`. Settings are
+read from the sensor each time, because its limits depend on one another.
 
-Mixed into :class:`~laguna.scanner.gocator.GocatorScanner`, so the public API
-is unchanged — ``scanner.set_active_area(...)`` still works exactly as before.
-The mixin relies on the host class providing ``_lib``/``_sensor``,
-``_require_connected()``, and the ``_travel_speed_mm_s``-style config
-attributes set in its ``__init__``.
-
-What lives here, and what each knob is worth (all measured on hardware
-2026-08-02 — see docs/subsystems/scanner.md for the full sweep):
-
-  - **active area** — the region of interest. The main lever for scan speed:
-    fewer camera rows per profile, higher frame-rate ceiling. Sublinear, and
-    it saturates above ~800 mm of height.
-  - **subsampling** — x2/x4 multiply the ceiling *exactly*, in both uniform
-    and point-cloud modes. Z subsampling does nothing for rate.
-  - **spacing interval** and **filters** — act on the resampled X grid, so
-    they require uniform spacing and raise
-    :class:`UniformSpacingRequiredError` otherwise.
-  - **frame rate**, **travel speed**, **fixed length**, **exposure**, and the
-    encoderless recipe itself, applied by :meth:`configure`.
-  - :meth:`solve_scan_rates` — ties feed rate, frame rate and Y spacing
-    together.
+What limits the frame rate most is how much the sensor has to read for each
+profile. A smaller active area and X subsampling both raise it.
 """
 
 from __future__ import annotations
@@ -66,39 +45,37 @@ FILTER_NAMES = tuple(_FILTERS)
 
 
 class UniformSpacingRequiredError(RuntimeError):
-    """A uniform-spacing-only feature was requested in point-cloud mode.
+    """The setting only works with uniform spacing, which is off.
 
-    Filters and the spacing interval act on the resampled X grid, which
-    only exists when uniform spacing is enabled. With it off the sensor
-    emits an un-resampled SURFACE_POINT_CLOUD and reports these settings as
-    unavailable (``GoSetup_*Used`` reads false), so writing them would
-    silently do nothing. Measured on hardware 2026-08-02: every filter's
-    ``Used`` flag flips 0 -> 1 exactly with uniform spacing.
-
-    Subsampling is deliberately *not* covered by this — it is a sensor-level
-    acquisition divider that works in both modes (confirmed: x2/x4 scaling
-    with uniform spacing both on and off).
+    Filters and the spacing interval act on evenly spaced data. Without uniform
+    spacing the sensor would ignore them. Subsampling works either way.
     """
 
 
 def _name(mapping: Dict[int, str], value: Any) -> str:
-    """Label an SDK enum value, falling back to the raw number if unknown."""
+    """Return the label for an SDK enum value.
+
+    Args:
+        mapping: Labels by value.
+        value: The enum value.
+
+    Returns:
+        The label, or `unknown(N)`.
+    """
     key = int(value)
     return mapping.get(key, f"unknown({key})")
 
 def _stages_edits(fn):
-    """Decorate configure(): start from the sensor's real state, then stage.
+    """Make a configure method start from, and fall back to, the sensor's state.
 
-    Refreshes first (discarding any stale or half-applied local cache) so
-    what configure() leaves untouched is whatever the sensor actually holds
-    — including GUI edits — rather than a copy from connect() time. Marks the
-    cache dirty for the duration so the set_* calls nested inside it don't
-    each refresh and discard the edits configure() has already staged. If
-    configure() raises partway, the half-applied cache is discarded rather
-    than left looking like sensor state to the next get_*.
+    Settings are first read again from the sensor. If the method fails, its unsent
+    changes are discarded.
 
-    Passes straight through when not connected, so configure()'s own
-    argument validation still runs (and raises) in its usual order.
+    Args:
+        fn: Method that changes settings and then sends them.
+
+    Returns:
+        The wrapped method.
     """
 
     @functools.wraps(fn)
@@ -126,10 +103,12 @@ def _stages_edits(fn):
 
 
 class GocatorSettingsMixin:
-    """The Gocator's configuration surface.
+    """Methods that read and change Gocator settings.
 
-    Mixed into :class:`~laguna.scanner.gocator.GocatorScanner`; see this
-    module's docstring for the split and for what the host class must supply.
+    Every method needs a connected sensor and raises `RuntimeError` without one.
+
+    The `set_*` methods take `flush`. With `flush=False` a change waits in the SDK
+    and is not sent to the sensor until something flushes it.
     """
 
     #: Active-area fields, in the order the web UI presents them: an origin
@@ -142,35 +121,15 @@ class GocatorSettingsMixin:
     _unflushed = False
 
     def refresh(self, discard_unflushed: bool = False) -> bool:
-        """Re-read the sensor's configuration into the SDK's local cache.
+        """Read the sensor's settings again, including changes made in its web page.
 
-        Every ``get_*`` and ``GoSetup_*`` read here is served from a copy the
-        SDK loaded at ``connect()``, not a live query — so a change made in
-        the sensor's web GUI, by its alignment tool, or by another client
-        stays invisible until the cache is refreshed. This calls
-        ``GoSensor_Refresh``, which discards all locally-cached information
-        and re-reads it. Every public ``get_*`` and ``set_*`` calls this
-        first; call it directly to re-sync after GUI work.
-
-        Skipped, returning False, when it would do harm rather than good:
-
-          - **While acquiring** — the sensor is mid-scan and its
-            configuration is not something to reload underneath it.
-          - **With unflushed edits pending** (``set_*(flush=False)`` staged
-            but not yet flushed): refreshing would silently throw them away.
-            Flush them, or pass ``discard_unflushed=True`` to drop them.
+        Skipped during an acquisition, and when unsent changes would be lost.
 
         Args:
-            discard_unflushed: Drop staged, unflushed edits and refresh
-                anyway.
+            discard_unflushed: If True, refresh even if that drops unsent changes.
 
         Returns:
-            True if the cache was refreshed; False if skipped (a warning is
-            logged when unflushed edits were the reason).
-
-        Raises:
-            RuntimeError: If not connected.
-            GoSdkError: If the SDK call fails.
+            True if the settings were read.
         """
         lib = self._require_connected()
         if self._is_running:
@@ -189,41 +148,22 @@ class GocatorSettingsMixin:
         return True
 
     def get_active_area(self) -> Dict[str, Any]:
-        """Read the sensor's active area (region of interest), in mm.
-
-        The active area is the volume the sensor actually acquires and
-        searches for the laser line. **Shrinking it — above all in Z — is the
-        most effective way to raise the frame-rate ceiling**, because the
-        camera reads out fewer rows per profile. This is the same
-        Scan > Sensor > Active Area panel the web UI exposes, and it's the
-        first knob to reach for when `frame_rate_max` isn't fast enough (see
-        docs/subsystems/scanner.md).
+        """Read the region that the sensor measures.
 
         Returns:
-            Dict with, per field in ``_ACTIVE_AREA_FIELDS``, the current
-            value plus the sensor's live ``*_limit_min``/``*_limit_max`` —
-            those limits are what a set_active_area() call is validated
-            against, and they're model- and configuration-dependent.
-
-        Raises:
-            RuntimeError: If not connected.
-            GoSdkError: If any SDK call fails.
+            Dict in mm, with `x_mm`, `y_mm` and `z_mm` for the corner and `width_mm`,
+            `length_mm` and `height_mm` for the size. Each field also has a
+            `<field>_limit_min` and a `<field>_limit_max`.
         """
         self.refresh()
         return self._read_active_area()
 
     def get_alignment(self) -> Dict[str, Any]:
-        """Read the alignment transform the web UI calibration stored on the sensor.
+        """Read the alignment stored by the sensor's own calibration.
 
         Returns:
-            Dict with ``x_mm``/``y_mm``/``z_mm`` offsets and
-            ``x_angle_deg``/``y_angle_deg``/``z_angle_deg``. Profiles and
-            surfaces arrive in this *aligned* frame, and the active area
-            is applied in it too.
-
-        Raises:
-            RuntimeError: If not connected.
-            GoSdkError: If any SDK call fails.
+            Dict with offsets `x_mm`, `y_mm` and `z_mm`, and angles `x_angle_deg`,
+            `y_angle_deg` and `z_angle_deg`.
         """
         self.refresh()
         lib = self._require_connected()
@@ -238,10 +178,10 @@ class GocatorSettingsMixin:
         return out
 
     def _read_active_area(self) -> Dict[str, Any]:
-        """Read from the SDK's local cache without refreshing first.
+        """Read the active area without refreshing first.
 
-        For internal read-backs inside a set_*/configure() sequence, where a
-        refresh would discard the edits just staged.
+        Returns:
+            See `get_active_area()`.
         """
         lib = self._require_connected()
         setup = lib.handle("GoSensor_Setup", self._sensor)
@@ -271,41 +211,29 @@ class GocatorSettingsMixin:
         height: Optional[float] = None,
         flush: bool = True,
     ) -> Dict[str, Any]:
-        """Set the sensor's active area (region of interest), in mm.
+        """Change the region that the sensor measures.
 
-        Restricting the active area is the main lever for scan speed on this
-        sensor: fewer camera rows to read out per profile means a higher
-        achievable frame rate, which in turn buys finer Y spacing at a given
-        travel speed (``Y spacing = travel_speed / frame_rate``). Cutting Z
-        (the range/standoff direction) helps most; narrowing width (X) helps
-        too. The trade is exactly what you'd expect — anything outside the
-        area simply isn't measured, so leave margin for the tallest feature
-        and any gantry Z wander.
+        A smaller region, above all a smaller height, allows a higher frame rate.
+        Nothing outside the region is measured, so leave room for the tallest feature.
 
-        Only the fields you pass are written; the rest are left alone. Each
-        is validated against the sensor's own live limits first, since those
-        are model- and configuration-dependent (and, like the frame-rate
-        ceiling, can shift as other settings change).
+        Values that are not given stay as they are. Every value is checked before any
+        is written. Later calls to `configure()` keep the new values.
 
         Args:
-            x: Active-area origin X, mm.
-            y: Active-area origin Y, mm.
-            z: Active-area origin Z, mm.
-            width: Active-area extent in X (across laser), mm.
-            length: Active-area extent in Y (along travel), mm.
-            height: Active-area extent in Z (range/standoff), mm.
-            flush: Push to the sensor with ``GoSensor_Flush``. Pass False to
-                batch this with other changes and flush once yourself.
+            x: Corner position across the laser, in mm.
+            y: Corner position along travel, in mm.
+            z: Corner height, in mm.
+            width: Size across the laser, in mm.
+            length: Size along travel, in mm.
+            height: Size in height, in mm.
+            flush: If True, send the change to the sensor now.
 
         Returns:
-            The active area read back after applying (same shape as
-            :meth:`get_active_area`).
+            The resulting area, as from `get_active_area()`.
 
         Raises:
-            RuntimeError: If not connected.
-            ValueError: If a value falls outside the sensor's live limits, or
-                no field was given at all.
-            GoSdkError: If any SDK call fails.
+            ValueError: If nothing is given, or if a value is outside the sensor's
+                limits.
         """
         requested = {
             "x": x, "y": y, "z": z,
@@ -372,36 +300,31 @@ class GocatorSettingsMixin:
     # ------------------------------------------------------------------
 
     def _uniform_spacing_is_on(self) -> bool:
-        """Live uniform-spacing state, straight off the sensor."""
+        """Check whether the sensor resamples to even spacing.
+
+        Returns:
+            True if it does.
+        """
         lib = self._require_connected()
         setup = lib.handle("GoSensor_Setup", self._sensor)
         return bool(lib.go.GoSetup_UniformSpacingEnabled(setup))
 
     def get_subsampling(self) -> Dict[str, Any]:
-        """Read the X/Z resolution dividers and the options this sensor offers.
-
-        Subsampling is the cheapest large frame-rate win available: measured
-        on this 2690 on 2026-08-02, ``x=2`` and ``x=4`` scale the ceiling by
-        exactly 2.000x and 4.000x, at every active-area height, **in both
-        uniform-spacing and point-cloud modes**. Z subsampling had no
-        measurable effect on rate at all (ratio 1.000 across the board) —
-        it trades Z resolution for nothing here, so leave it alone unless
-        you have a specific reason.
+        """Read the subsampling dividers.
 
         Returns:
-            Dict with ``x``/``z`` (current divider), ``x_options``/
-            ``z_options`` (the divisors this sensor supports, e.g. [1, 2, 4]),
-            and ``x_system_value``/``z_system_value`` (the sensor's own
-            defaults).
+            Dict with the dividers `x` and `z`, the allowed values `x_options` and
+            `z_options`, and the sensor's own `x_system_value` and `z_system_value`.
+            A divider of 1 is full resolution.
         """
         self.refresh()
         return self._read_subsampling()
 
     def _read_subsampling(self) -> Dict[str, Any]:
-        """Read from the SDK's local cache without refreshing first.
+        """Read the dividers without refreshing first.
 
-        For internal read-backs inside a set_*/configure() sequence, where a
-        refresh would discard the edits just staged.
+        Returns:
+            See `get_subsampling()`.
         """
         lib = self._require_connected()
         setup = lib.handle("GoSensor_Setup", self._sensor)
@@ -431,24 +354,22 @@ class GocatorSettingsMixin:
         z: Optional[int] = None,
         flush: bool = True,
     ) -> Dict[str, Any]:
-        """Set the X/Z resolution dividers (1 = full, 2 = half, 4 = quarter).
+        """Change the subsampling dividers.
 
-        Works in both uniform-spacing and point-cloud modes. X subsampling
-        multiplies the frame-rate ceiling by exactly the divider, at the
-        cost of X resolution — on this unit native 0.124 mm becomes 0.248 mm
-        at x=2, 0.496 mm at x=4.
+        X subsampling raises the highest frame rate about in proportion, at the cost of
+        resolution across the laser. It works with and without uniform spacing. Later
+        calls to `configure()` keep the new values.
 
         Args:
-            x: X-axis resolution divider. Validated against the sensor's own
-                option list rather than an assumed {1, 2, 4}, since it is
-                model- and mode-dependent.
-            z: Z-axis resolution divider (for standoff resolution).
-            flush: Push to the sensor. False to batch with other changes.
+            x: Divider across the laser.
+            z: Divider in height.
+            flush: If True, send the change to the sensor now.
+
+        Returns:
+            The resulting values, as from `get_subsampling()`.
 
         Raises:
-            RuntimeError: If not connected.
-            ValueError: If a divider isn't offered by this sensor, or
-                neither was given.
+            ValueError: If nothing is given, or if the sensor does not offer a value.
         """
         if x is None and z is None:
             raise ValueError("set_subsampling() needs x= and/or z=")
@@ -495,15 +416,21 @@ class GocatorSettingsMixin:
         return applied
 
     def get_spacing_interval(self) -> Dict[str, Any]:
-        """Read the X resampling bin size (uniform spacing's grid pitch)."""
+        """Read the spacing of resampled points across the laser.
+
+        Returns:
+            Dict with `type`, `value_mm`, `limit_min` and `limit_max` (mm),
+            `system_value_mm`, `custom_value_in_use`, and `available`, which is True
+            only with uniform spacing.
+        """
         self.refresh()
         return self._read_spacing_interval()
 
     def _read_spacing_interval(self) -> Dict[str, Any]:
-        """Read from the SDK's local cache without refreshing first.
+        """Read the spacing without refreshing first.
 
-        For internal read-backs inside a set_*/configure() sequence, where a
-        refresh would discard the edits just staged.
+        Returns:
+            See `get_spacing_interval()`.
         """
         lib = self._require_connected()
         setup = lib.handle("GoSensor_Setup", self._sensor)
@@ -530,25 +457,23 @@ class GocatorSettingsMixin:
         value_mm: Optional[float] = None,
         flush: bool = True,
     ) -> Dict[str, Any]:
-        """Set the X resampling bin size — **uniform spacing only**.
+        """Change the spacing of resampled points across the laser.
 
-        This is the pitch of the grid uniform spacing resamples onto, i.e.
-        the web UI's Resolution / Balanced / Speed presets plus Custom. A
-        coarser interval means fewer X samples per profile.
+        Later calls to `configure()` keep the new values.
 
         Args:
-            type: One of ``max_res``, ``balanced``, ``max_speed``,
-                ``custom``. Passing ``value_mm`` without a type implies
-                ``custom``.
-            value_mm: Explicit interval, mm. Only meaningful with
-                ``custom``; validated against the sensor's live limits.
-            flush: Push to the sensor. False to batch with other changes.
+            type: `"max_res"`, `"balanced"`, `"max_speed"` or `"custom"`. Defaults to
+                custom when a value is given.
+            value_mm: Spacing in mm.
+            flush: If True, send the change to the sensor now.
+
+        Returns:
+            The resulting values, as from `get_spacing_interval()`. Check
+            `custom_value_in_use`, because some models ignore a custom value.
 
         Raises:
-            UniformSpacingRequiredError: If uniform spacing is off — the
-                resampled grid this sizes doesn't exist in point-cloud mode.
-            ValueError: On an unknown type, an out-of-range value, or no
-                arguments.
+            ValueError: If nothing is given, or if the type or value is not allowed.
+            UniformSpacingRequiredError: If uniform spacing is off.
         """
         if type is None and value_mm is None:
             raise ValueError("set_spacing_interval() needs type= and/or value_mm=")
@@ -608,22 +533,20 @@ class GocatorSettingsMixin:
         return applied
 
     def get_filters(self) -> Dict[str, Dict[str, Any]]:
-        """Read every post-processing filter's state, window, and limits.
+        """Read the state of every filter.
 
         Returns:
-            ``{filter_name: {available, enabled, window_mm, window_limit_min,
-            window_limit_max}}`` for each of ``_FILTERS``. ``available``
-            mirrors the sensor's own ``GoSetup_*Used`` — false in
-            point-cloud mode, since these act on the resampled grid.
+            Dict by filter name. Each entry has `available`, `enabled`, `window_mm`,
+            `window_limit_min` and `window_limit_max` (mm).
         """
         self.refresh()
         return self._read_filters()
 
     def _read_filters(self) -> Dict[str, Dict[str, Any]]:
-        """Read from the SDK's local cache without refreshing first.
+        """Read the filters without refreshing first.
 
-        For internal read-backs inside a set_*/configure() sequence, where a
-        refresh would discard the edits just staged.
+        Returns:
+            See `get_filters()`.
         """
         lib = self._require_connected()
         setup = lib.handle("GoSensor_Setup", self._sensor)
@@ -643,28 +566,24 @@ class GocatorSettingsMixin:
         return out
 
     def set_filters(self, flush: bool = True, **filters: Any) -> Dict[str, Dict[str, Any]]:
-        """Enable/disable post-processing filters — **uniform spacing only**.
+        """Switch the sensor's filters on or off.
 
-        Filter names are the keys of ``_FILTERS``: ``x_smoothing``,
-        ``x_median``, ``x_decimation``, ``x_gap_filling``, and the ``y_``
-        equivalents. Each value may be:
-
-          - ``False`` — disable the filter.
-          - ``True`` — enable it, keeping its current window.
-          - a number — enable it and set its window, in mm.
-
-        All of these run on the resampled X grid, so they need uniform
-        spacing; the sensor reports them as unavailable otherwise (verified
-        on hardware: every ``Used`` flag flips 0 -> 1 with uniform spacing).
+        Every window is checked before anything is written. Later calls to
+        `configure()` keep the new values.
 
         Args:
-            flush: Push to the sensor. False to batch with other changes.
-            **filters: As above.
+            flush: If True, send the change to the sensor now.
+            **filters: Names from `FILTER_NAMES`. A number switches the filter on with
+                that window in mm. True or False switches it on or off without
+                changing its window. None leaves it alone.
+
+        Returns:
+            The state of every filter, as from `get_filters()`.
 
         Raises:
+            ValueError: If nothing is given, if a name is unknown, or if a window is
+                outside the sensor's limits.
             UniformSpacingRequiredError: If uniform spacing is off.
-            ValueError: On an unknown filter name, an out-of-range window,
-                or no filters given.
         """
         if not filters:
             raise ValueError(
@@ -737,53 +656,31 @@ class GocatorSettingsMixin:
         y_spacing_mm: Optional[float] = None,
         x_resolution_mm: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Solve the feed-rate / frame-rate / Y-spacing triangle.
+        """Work out a matching feed rate, frame rate and row spacing.
 
-        The three are locked together by one relation::
+        They are linked by `row spacing = feed rate / frame rate`. Give any of them
+        and the rest are worked out. Anything still open uses the sensor's highest
+        frame rate, and a row spacing equal to the X resolution.
 
-            y_spacing_mm = feed_rate_mm_s / frame_rate_hz
-
-        Give any two and this returns the third. Give one and the missing
-        pair is filled from the sensor: the frame rate defaults to the live
-        ceiling, and the Y spacing to the X resolution (isotropic sampling).
-        Give none and you get the fastest feed rate that still samples at
-        least as finely along travel as across it.
-
-        "Along travel" is the gantry axis the sensor's Y maps to — see
-        ``self._mounting`` and :mod:`laguna.scanner.mounting`. The feed rate
-        returned is the speed to command on **that** gantry axis, not on
-        gantry Y.
-
-        Why isotropic-or-better is the sensible default: on this rig Y
-        spacing already comes out far finer than X resolution in every
-        configuration measured, so surplus frame rate is better spent on a
-        higher feed rate (shorter scans) than on Y detail that X can't match.
+        This only calculates. It changes no setting and moves nothing. A frame rate
+        above the sensor's limit is logged as a warning, not refused.
 
         Args:
-            feed_rate_mm_s: Travel speed, mm/s.
-            frame_rate_hz: Profile rate, Hz. Defaults to the sensor's live
-                ceiling; a value above it is logged as a warning, not
-                rejected — this method is purely informative and writes
-                nothing to the sensor, unlike ``configure()``/
-                ``set_frame_rate()``, which still raise for the same case
-                since they'd actually try to apply it.
-            y_spacing_mm: Spacing between profiles along travel, mm.
-            x_resolution_mm: Across-laser sample pitch, mm. Defaults to the
-                sensor's configured spacing interval.
+            feed_rate_mm_s: Gantry speed in mm/s.
+            frame_rate_hz: Profiles per second.
+            y_spacing_mm: Distance between rows in mm.
+            x_resolution_mm: Point spacing across the laser in mm. Read from the
+                sensor if omitted.
 
         Returns:
-            Dict with ``feed_rate_mm_s``, ``frame_rate_hz``, ``y_spacing_mm``,
-            ``x_resolution_mm``, ``frame_rate_max_hz`` (the live ceiling),
-            ``travel_axis`` (the gantry axis this feed rate applies to),
-            ``isotropic`` (is Y spacing <= X resolution), and
-            ``aspect_ratio`` (y_spacing / x_resolution). ``frame_rate_hz``
-            may exceed ``frame_rate_max_hz`` — compare them if the caller
-            needs to know rather than just log it.
+            Dict with the three rates, `x_resolution_mm`, `frame_rate_max_hz`,
+            `travel_axis` (gantry axis), `aspect_ratio` (row spacing over X
+            resolution), and `isotropic`, which is True if rows are at least as close
+            together as columns.
 
         Raises:
-            RuntimeError: If not connected.
-            ValueError: If all three are given and inconsistent, or if any
-                is non-positive.
+            ValueError: If a value is not positive, if three given values disagree,
+                or if there is too little information.
         """
         lib = self._require_connected()
         setup = lib.handle("GoSensor_Setup", self._sensor)
@@ -875,25 +772,20 @@ class GocatorSettingsMixin:
     # ------------------------------------------------------------------
 
     def get_frame_rate(self) -> Dict[str, Any]:
-        """Read the sensor's current profile frame rate and live ceiling.
-
-        The ceiling is dynamic — it depends on field of view (active
-        area), exposure, and uniform spacing, and on whether max-frame-
-        rate mode is enabled at all (see docs/subsystems/scanner.md).
+        """Read the frame rate.
 
         Returns:
-            Dict with ``hz`` (current rate), ``limit_min``/``limit_max``
-            (the sensor's live range), and ``max_mode`` (whether max-
-            frame-rate mode is currently enabled).
+            Dict with `hz`, `limit_min` and `limit_max` (Hz), and `max_mode`. The
+            highest rate depends on the other settings.
         """
         self.refresh()
         return self._read_frame_rate()
 
     def _read_frame_rate(self) -> Dict[str, Any]:
-        """Read from the SDK's local cache without refreshing first.
+        """Read the frame rate without refreshing first.
 
-        For internal read-backs inside a set_*/configure() sequence, where a
-        refresh would discard the edits just staged.
+        Returns:
+            See `get_frame_rate()`.
         """
         lib = self._require_connected()
         setup = lib.handle("GoSensor_Setup", self._sensor)
@@ -910,36 +802,22 @@ class GocatorSettingsMixin:
         max_mode: Optional[bool] = None,
         flush: bool = True,
     ) -> Dict[str, Any]:
-        """Set the profile frame rate — an explicit Hz, or max-frame-rate mode.
+        """Change the frame rate only.
 
-        Mirrors configure()'s frame_rate_hz/frame_rate_max handling, split
-        out as a standalone setter for changing just the rate without
-        re-running the rest of the encoderless recipe (scan mode, trigger
-        source, surface generation, ...) that configure() also touches.
+        Later calls to `configure()` keep the new value.
 
         Args:
-            hz: Explicit frame rate, Hz. Validated against the sensor's
-                current live ceiling (see get_frame_rate). Mutually
-                exclusive with max_mode.
-            max_mode: If true, (re-)enable max-frame-rate mode and use
-                whatever rate the sensor reports after flushing —
-                regardless of prior state, same as configure()'s
-                frame_rate_max. Mutually exclusive with hz.
-            flush: Push to the sensor with GoSensor_Flush. Pass False to
-                batch this with other changes and flush once yourself —
-                the achieved-rate readback below is still accurate either
-                way, since GoSetup's getters reflect staged (not-yet-
-                flushed) values immediately.
+            hz: Profiles per second.
+            max_mode: True to run as fast as the sensor allows.
+            flush: If True, send the change to the sensor now.
 
         Returns:
-            Dict with ``frame_rate_hz`` and ``frame_rate_max`` — the
-            values actually applied (read back from the sensor).
+            Dict with `frame_rate_hz`, as the sensor reports it, and
+            `frame_rate_max`.
 
         Raises:
-            RuntimeError: If not connected.
-            ValueError: If both hz and max_mode are given, neither is
-                given, or hz is outside the sensor's current range.
-            GoSdkError: If any SDK call fails.
+            ValueError: If both or neither are given, or if the rate is outside the
+                sensor's current limits.
         """
         if hz is not None and max_mode:
             raise ValueError(
@@ -1010,78 +888,42 @@ class GocatorSettingsMixin:
         spacing_interval: Optional[Dict[str, Any]] = None,
         filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Apply the encoderless software-triggered surface-scan recipe.
+        """Apply the settings for a surface scan or a single profile.
 
-        Any argument left as None falls back to the value from config; keys
-        absent from both are left at whatever the sensor already holds.
+        Values that are not given come from the last call or the config. Settings that
+        neither names keep the value the sensor has.
 
-        ``travel_speed_mm_s`` writes to sensor **flash**, so it is only
-        pushed when it actually differs from the sensor's current value
-        (guarding against needless flash wear across repeated scans).
+        In surface mode, a software trigger starts a surface of fixed length, and time
+        spaces the rows. The sensor has no encoder, so it relies on
+        `travel_speed_mm_s` to work out positions along travel. If that differs from
+        the gantry's real speed, the scan is distorted.
+
+        The travel speed is stored in the sensor's flash memory, so it is written only
+        when it changes.
+
+        If a check fails, unsent changes are dropped. The last check, on the highest
+        frame rate, happens after the settings have been sent.
 
         Args:
-            mode: "surface" (default) or "profile". Surface mode is the
-                encoderless recipe this method is named for: fixed-length
-                surface generation plus a travel-speed write to scale Y.
-                Profile mode is a single instantaneous exposure with no
-                travel — it sets GO_MODE_PROFILE and GO_TRIGGER_SOFTWARE
-                (see GocatorScanner.scan_profile()) and skips the
-                surface-generation/travel-speed blocks entirely, since
-                neither concept applies to one line. None falls back to
-                whatever mode the scanner was constructed or last
-                configured with.
-            travel_speed_mm_s: Assumed constant velocity along travel, mm/s.
-            frame_rate_hz: Profile rate. Pass 0 or None with no configured
-                value to leave whatever frame-rate mode/rate the sensor
-                already has untouched — this does NOT re-enable max-frame-
-                rate mode if a prior configure() call disabled it. Mutually
-                exclusive with frame_rate_max.
-            frame_rate_max: If true, explicitly (re-)enable max-frame-rate
-                mode and use whatever rate the sensor reports after
-                flushing, regardless of prior state. Mutually exclusive
-                with frame_rate_hz.
-            fixed_length_mm: Surface length along travel, mm.
-            exposure_us: Laser exposure, microseconds.
-            uniform_spacing: X-axis resampling. This chooses which message
-                type the sensor emits, and so what kind of data comes back:
-
-                  - True  -> ranges are resampled onto even X bins, and the
-                    sensor sends UNIFORM_SURFACE: Z only, with X implied by
-                    column index. A resampled *heightmap*.
-                  - False -> no resampling; the sensor sends
-                    SURFACE_POINT_CLOUD, an explicit (x, y, z) triple per
-                    point at the sensor's native, non-uniform X spacing. A
-                    true *point cloud*.
-
-                Disabling it also raises the achievable frame-rate ceiling
-                (LMI lists "uniform spacing disabled" in the 2600-series
-                high-speed recipe), so it interacts with frame_rate_max.
-                None leaves the sensor's current setting alone.
-            active_area: Region-of-interest dict, any subset of
-                ``{x, y, z, width, length, height}`` in mm — see
-                :meth:`set_active_area`. Applied *before* the frame rate,
-                since shrinking it is what raises the ceiling the rate is
-                then validated against. None falls back to the config's
-                ``active_area``, and to leaving the sensor's own if neither
-                is set.
-            subsampling: X/Z resolution divider dict, e.g. ``{x: 2, z: 1}``.
-                Works in both uniform-spacing and point-cloud modes.
-            spacing_interval: X resampling bin size config dict
-                (``type`` and/or ``value_mm``). Requires uniform spacing.
-            filters: Post-processing filter dict, with filter names as keys
-                and bool or window size (mm) as values. Requires uniform
-                spacing.
+            mode: `"surface"` or `"profile"`. Becomes the mode for later scans too.
+            travel_speed_mm_s: Gantry speed during the scan, in mm/s. Surface only.
+            frame_rate_hz: Profiles per second.
+            frame_rate_max: True to run as fast as the sensor allows.
+            fixed_length_mm: Length of the surface, in mm. Surface only.
+            exposure_us: Exposure time in µs.
+            uniform_spacing: True for even spacing, False for a point cloud.
+            active_area: Options for `set_active_area()`.
+            subsampling: Options for `set_subsampling()`.
+            spacing_interval: Options for `set_spacing_interval()`.
+            filters: Options for `set_filters()`.
 
         Returns:
-            Dict of the values actually applied (read back from the sensor).
+            Dict of the settings now in use.
 
         Raises:
-            RuntimeError: If not connected.
-            ValueError: If both frame_rate_hz and frame_rate_max are given,
-                if mode is neither "surface" nor "profile", or if
-                fixed_length_mm/travel_speed_mm_s is given together with
-                mode="profile".
-            GoSdkError: If any SDK call fails.
+            ValueError: If values conflict or are outside the sensor's limits.
+            UniformSpacingRequiredError: If filters or a spacing interval are given
+                with uniform spacing off.
         """
         if frame_rate_hz is not None and frame_rate_max:
             raise ValueError(

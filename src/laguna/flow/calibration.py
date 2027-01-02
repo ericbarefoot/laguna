@@ -1,28 +1,8 @@
-"""Pump discharge calibration (VFD frequency -> measured flow rate).
+"""Measured pump calibration: drive frequency (Hz) against discharge (L/min).
 
-`set_flowrate(lpm)` needs to convert a desired discharge rate (L/min)
-into a VFD drive frequency (Hz) that actually produces it. The relation
-is pump/plumbing-specific and has to be measured, not assumed — see
-`docs/reference/pump_calibration.md` for the full story on why the
-hardcoded `C0`/`C1`/`C2` quadratic in `FlowController.__init__` turned
-out to be wrong on first live test (a 1 L/min request computed to 63 Hz,
-clamped to the VFD's 60 Hz max).
-
-A calibration run commands a series of known frequencies and measures
-the resulting discharge at each (bucket-and-stopwatch, a flow meter,
-whatever's available) — frequency is the precisely-controlled
-(independent) variable, discharge is the noisy measured (dependent) one,
-so the fit direction here is discharge_lpm = f(freq_hz), fit against
-those points. Going the other way (given a target discharge, what
-frequency to command) inverts that same fitted curve numerically rather
-than fitting a second, backwards regression — fitting x as a function of
-y when y is the one with measurement noise gives a worse fit than fitting
-y as a function of x and inverting it.
-
-This module is device-agnostic — it only knows about (freq_hz,
-discharge_lpm) pairs, a quadratic fit through them, and CSV persistence.
-Mirrors the shape of `laguna.rangefinder.calibration.LinearCalibration`
-(same fit/apply/to_csv/from_csv pattern) rather than inventing a new one.
+A `PumpCalibration` is a quadratic fitted to measured points,
+`discharge = a * Hz**2 + b * Hz + c`. Save it as a CSV file and name that file
+in the `flow.calibration_file` setting to have `SaflFlowController` use it.
 """
 
 from __future__ import annotations
@@ -39,11 +19,11 @@ import numpy as np
 
 @dataclass
 class PumpCalibrationPoint:
-    """A single (commanded frequency, measured discharge) calibration pair.
+    """One measurement: the discharge produced at one drive frequency.
 
     Attributes:
-        freq_hz: VFD drive frequency commanded for this point.
-        discharge_lpm: Measured flow rate at that frequency, in L/min.
+        freq_hz: Drive frequency, in Hz.
+        discharge_lpm: Measured discharge, in L/min.
     """
 
     freq_hz: float
@@ -52,23 +32,17 @@ class PumpCalibrationPoint:
 
 @dataclass
 class PumpCalibration:
-    """A fitted quadratic curve mapping VFD frequency to discharge rate.
+    """A quadratic relation between drive frequency and discharge.
 
-    Represents discharge_lpm = a*freq_hz^2 + b*freq_hz + c for a specific
-    pump/plumbing configuration, fitted against measured calibration
-    points. `hz_max` bounds the physically valid frequency range (the
-    VFD's own limit, and the range the fit was actually measured over —
-    extrapolating well beyond it is not reliable).
+    Build one with `fit()` or load one with `from_csv()`.
 
     Attributes:
-        device: Identifier for the pump/plumbing configuration calibrated
-            (e.g. "flume pump - main inlet, 2026 configuration").
-        coeffs: [a, b, c] quadratic coefficients, highest power first
-            (same order numpy.polyfit/numpy.roots use).
-        hz_max: Maximum valid drive frequency (VFD hardware limit).
-        r_squared: Coefficient of determination (1.0 = perfect fit).
-        points: Calibration points used to fit the curve.
-        created_at: ISO-format timestamp when the calibration was created.
+        device: Name of the pump that was calibrated.
+        coeffs: `[a, b, c]` in `discharge_lpm = a * hz**2 + b * hz + c`.
+        hz_max: Highest drive frequency the calibration may return, in Hz.
+        r_squared: Goodness of fit. NaN if unknown.
+        points: The measurements behind the fit.
+        created_at: Local time of the fit, as `YYYY-MM-DDTHH:MM:SS`.
     """
 
     device: str
@@ -79,28 +53,34 @@ class PumpCalibration:
     created_at: str = ""
 
     def lpm_for_hz(self, freq_hz: float) -> float:
-        """Predict discharge (L/min) for a given drive frequency (Hz).
+        """Predict the discharge at a drive frequency.
 
-        This is the fit's native direction — a direct polynomial
-        evaluation, no inversion involved.
+        The result is not limited to the measured range.
+
+        Args:
+            freq_hz: Drive frequency, in Hz.
+
+        Returns:
+            Discharge, in L/min.
         """
         a, b, c = self.coeffs
         return a * freq_hz**2 + b * freq_hz + c
 
     def hz_for_lpm(self, discharge_lpm: float) -> float:
-        """Find the drive frequency (Hz) that produces a target discharge (L/min).
+        """Find the drive frequency that gives a discharge.
 
-        Inverts the fitted curve numerically (solving
-        a*hz^2 + b*hz + (c - discharge_lpm) = 0 for hz) rather than
-        fitting a second regression in the opposite direction — see this
-        module's docstring for why. A quadratic can cross the target
-        twice, but only one of those crossings is on the branch where
-        discharge rises with frequency, which is how a pump behaves.
+        Only frequencies from 0 to `hz_max` are considered, and only where discharge
+        increases with frequency. If two qualify, the lower one is returned.
+
+        Args:
+            discharge_lpm: Wanted discharge, in L/min.
+
+        Returns:
+            Drive frequency, in Hz.
 
         Raises:
-            ValueError: If no frequency in [0, hz_max] produces the
-                requested discharge on a rising part of the curve — the
-                target isn't achievable, or the fit is unusable there.
+            ValueError: If no such frequency exists. This includes a discharge of 0 if
+                the fitted curve never reaches 0 within the range.
         """
         a, b, c = self.coeffs
         roots = np.roots([a, b, c - discharge_lpm])
@@ -120,11 +100,13 @@ class PumpCalibration:
         return min(rising)
 
     def residuals_lpm(self) -> List[float]:
-        """Compute per-point fit residuals (predicted - measured) in L/min.
+        """Compare the fit with the measurements.
 
-        Useful for assessing fit quality beyond r_squared alone — e.g. a
-        residual pattern that isn't randomly scattered suggests the
-        underlying relationship isn't actually quadratic over this range.
+        Residuals that follow a pattern instead of scattering around 0 mean that a
+        quadratic does not describe the pump well.
+
+        Returns:
+            Predicted minus measured discharge for each point, in L/min.
         """
         return [self.lpm_for_hz(p.freq_hz) - p.discharge_lpm for p in self.points]
 
@@ -135,20 +117,18 @@ class PumpCalibration:
         points: Sequence[PumpCalibrationPoint],
         hz_max: float = 60.0,
     ) -> "PumpCalibration":
-        """Least-squares fit a quadratic curve through the given calibration points.
+        """Fit a calibration to measurements by least squares.
 
         Args:
-            device: Identifier for the resulting calibration.
-            points: At least 3 (freq_hz, discharge_lpm) pairs — a
-                quadratic fit is underdetermined with fewer.
-            hz_max: VFD hardware frequency limit (used later by
-                hz_for_lpm() to reject unreachable targets).
+            device: Name of the pump.
+            points: At least three measurements.
+            hz_max: Highest drive frequency the calibration may return, in Hz.
 
         Returns:
-            Fitted PumpCalibration with coeffs, r_squared, and points.
+            The fitted calibration, stamped with the current local time.
 
         Raises:
-            ValueError: If fewer than 3 points are given.
+            ValueError: If there are fewer than three points.
         """
         if len(points) < 3:
             raise ValueError(
@@ -171,10 +151,10 @@ class PumpCalibration:
         )
 
     def to_csv(self, path: Union[str, Path]) -> None:
-        """Save calibration (parameters and points) to a CSV file.
+        """Save the calibration, including its points, replacing any existing file.
 
         Args:
-            path: File path to write (metadata, blank line, then points).
+            path: File to write. Its directory must exist.
         """
         path = Path(path)
         with path.open("w", newline="") as f:
@@ -192,16 +172,16 @@ class PumpCalibration:
 
     @classmethod
     def from_csv(cls, path: Union[str, Path]) -> "PumpCalibration":
-        """Load a calibration from a CSV file written by to_csv().
+        """Load a calibration saved by `to_csv()`.
 
         Args:
-            path: File path to read.
+            path: File to read.
 
         Returns:
-            PumpCalibration instance with metadata and points.
+            The calibration. A missing `hz_max` is read as 60 Hz.
 
         Raises:
-            ValueError: If required metadata (coeffs) is missing.
+            ValueError: If the file has no `coeffs` row or a number cannot be parsed.
         """
         path = Path(path)
         with path.open("r", newline="") as f:

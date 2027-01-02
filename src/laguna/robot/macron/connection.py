@@ -1,22 +1,14 @@
-r"""Transport layer for Snap2Motion ASCII command interface.
+"""Links to the SnapMotion controller, by network or serial port.
 
-Supports persistent TCP/IP (Ethernet) and RS232 connections, plus RS232 over
-a raw TCP passthrough bridge via pyserial's socket:// URL scheme (see
-RS232Connection).  The firmware uses a polling loop (EthernetPoll + yield),
-so the socket/serial link stays open between commands — we hold it for the
-session lifetime.
+A command is ASCII text ended by a carriage return. The controller answers with
+`0 <value>` or an error code, followed by `>`. Each link handles one command at a
+time and can be shared between threads.
 
-Wire format (verified against the vendor's shipped ASCII-interpreter source
-and independently against hardware-tested code on the lab's bridge Pi):
+The link normally used is `PiGantryConnection`, in `laguna.robot.macron.pi_bridge`.
 
-  - Commands are submitted terminated by CR (``\\r``); LF is ignored by the
-    firmware, so CRLF works too.
-  - Responses terminate at a literal ``>`` prompt character, not CRLF.
-  - Success responses look like ``"0 <value> >"`` (value formatted to 3
-    decimal places). Error responses look like ``"<escape_code> >"`` — note
-    the absence of the leading ``"0 "``. The only reliable way to
-    distinguish success from error is checking whether the first
-    whitespace/comma-delimited token equals the literal string ``"0"``.
+Warning:
+    The links in this module send whatever they are given. They know nothing of
+    `safe_mode`.
 """
 
 from abc import ABC, abstractmethod
@@ -42,14 +34,19 @@ COMM_TIMEOUT_CODE = 600
 
 
 class SnapMotionError(Exception):
-    """Raised when the controller returns an error escape code or the connection fails."""
+    """Raised when the controller reports an error, the link fails, or motion is refused.
+
+    Attributes:
+        code: The controller's error number. 600 means that it did not answer in time,
+            and 0 that the error was raised by this program.
+    """
 
     def __init__(self, code: int, message: str = ""):
-        """Initialize a SnapMotionError.
+        """Describe the error.
 
         Args:
-            code: Error escape code from controller.
-            message: Optional additional detail message.
+            code: The controller's error number, or 0.
+            message: What happened.
         """
         self.code = code
         detail = f" — {message}" if message else ""
@@ -57,68 +54,60 @@ class SnapMotionError(Exception):
 
 
 class SoftLimitExceeded(SnapMotionError):
-    """A move was refused before being sent: its target is past a soft limit."""
+    """Raised when a step would leave the soft limits."""
 
     def __init__(self, message: str) -> None:
-        """Use error code 0, as for every refusal made on this side of the wire."""
+        """Describe the refusal.
+
+        Args:
+            message: What was refused and why.
+        """
         super().__init__(0, message)
 
 
 class SnapConnection(ABC):
-    """Unified send/receive interface over Ethernet, RS232, or a socket-bridged RS232 link."""
+    """Interface for a link to the controller."""
 
     @abstractmethod
     def connect(self) -> None:
-        """Open the connection.
-
-        Raises:
-            OSError: If connection fails.
-            SnapMotionError: If connection fails.
-        """
+        """Open the link."""
         ...
 
     @abstractmethod
     def disconnect(self) -> None:
-        """Close the connection gracefully."""
+        """Close the link. This does not stop motion."""
         ...
 
     @abstractmethod
     def send(self, command: str, timeout: Optional[float] = None) -> str:
-        """Send one ASCII command and return the response value token as a string.
-
-        Appends CR, blocks until the controller responds with a ``>``-terminated
-        reply, and returns the success value token (e.g. ``"12.345"`` or ``"0"``
-        for value-less acknowledgements). Raises SnapMotionError with the
-        firmware's escape code if the response is an error envelope, or with
-        code COMM_TIMEOUT_CODE (600) if no ``>`` arrives before the deadline.
+        """Send a command and wait for the answer.
 
         Args:
-            command: ASCII command string (CR will be appended).
-            timeout: Seconds to wait for this reply, overriding the
-                connection's default. Used for reads that are only useful if
-                they're prompt — a homing switch poll that stalls for the
-                default 5 s lets the jog run on for 5 s unwatched.
+            command: The command, without a line ending.
+            timeout: Seconds to wait. None uses the link's default.
 
         Returns:
-            Response value token as a string.
+            The value in the answer, or `"0"` if the controller only confirmed.
 
         Raises:
-            SnapMotionError: If response is an error or timeout occurs.
+            SnapMotionError: If the controller reports an error or does not answer.
         """
         ...
 
     @property
     @abstractmethod
     def is_connected(self) -> bool:
-        """True if connection is currently open."""
+        """True while the link is open."""
         ...
 
 
 class EthernetConnection(SnapConnection):
-    """TCP/IP transport. Default port 23 (telnet-style, as set in firmware).
+    """Link to the controller's own network port.
 
-    Keeps a single persistent socket open for the session. All sends are
-    serialised through a threading.Lock so concurrent callers don't interleave.
+    Attributes:
+        host: Host name or IP address.
+        port: TCP port.
+        timeout: Default seconds to wait for an answer.
     """
 
     def __init__(
@@ -127,15 +116,15 @@ class EthernetConnection(SnapConnection):
         port: int = DEFAULT_TCP_PORT,
         timeout: float = DEFAULT_TIMEOUT,
     ):
-        """Initialize TCP/IP transport configuration.
+        """Prepare without connecting.
 
         Args:
-            host: Controller hostname or IP address.
-            port: TCP port (default 23).
-            timeout: Socket timeout in seconds (default 5.0).
+            host: Host name or IP address.
+            port: TCP port.
+            timeout: Default seconds to wait for a connection or an answer.
 
         Raises:
-            ValueError: If host is empty or port is out of range.
+            ValueError: If the host is empty or the port is out of range.
         """
         if not host:
             raise ValueError("host must be a non-empty string")
@@ -148,10 +137,10 @@ class EthernetConnection(SnapConnection):
         self._lock = threading.Lock()
 
     def connect(self) -> None:
-        """Open TCP/IP connection to the controller.
+        """Open the connection.
 
         Raises:
-            OSError: If connection fails.
+            OSError: If the controller cannot be reached.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(self.timeout)
@@ -160,7 +149,7 @@ class EthernetConnection(SnapConnection):
         logger.info("Connected to controller at %s:%d", self.host, self.port)
 
     def disconnect(self) -> None:
-        """Close TCP/IP connection gracefully."""
+        """Close the connection. This does not stop motion."""
         sock = self._socket
         self._socket = None
         if sock:
@@ -172,21 +161,25 @@ class EthernetConnection(SnapConnection):
 
     @property
     def is_connected(self) -> bool:
-        """True if socket is currently open."""
+        """True if `connect()` succeeded and `disconnect()` was not called.
+
+        It stays True if the network fails, until a command does.
+        """
         return self._socket is not None
 
     def send(self, command: str, timeout: Optional[float] = None) -> str:
-        """Send command over TCP/IP socket.
+        """Send a command and wait for the answer.
 
         Args:
-            command: ASCII command string.
-            timeout: Reply timeout for this command; defaults to self.timeout.
+            command: The command, without a line ending.
+            timeout: Seconds to wait. None uses the link's default.
 
         Returns:
-            Response value token as a string.
+            The value in the answer, or `"0"` if the controller only confirmed.
 
         Raises:
-            SnapMotionError: If socket is not connected, timeout occurs, or response is an error.
+            SnapMotionError: If not connected, the controller reports an error, it does not
+                answer in time (code 600), or the network fails.
         """
         with self._lock:
             if self._socket is None:
@@ -207,13 +200,16 @@ class EthernetConnection(SnapConnection):
                     self._socket.settimeout(self.timeout)
 
     def _read_until_prompt(self, timeout: float) -> str:
-        """Read from socket until ``>`` prompt is received, or `timeout` elapses.
+        """Read up to the `>` that ends an answer.
+
+        Args:
+            timeout: Seconds to wait.
 
         Returns:
-            Raw response string (bytes decoded as ASCII).
+            The text received.
 
         Raises:
-            SnapMotionError: If timeout occurs or connection closes before prompt.
+            SnapMotionError: If it does not arrive in time or the connection is closed.
         """
         buf = b""
         deadline = time.monotonic() + timeout
@@ -231,19 +227,14 @@ class EthernetConnection(SnapConnection):
 
 
 class RS232Connection(SnapConnection):
-    """Serial RS232 transport. Default 9600 8N1 as specified in firmware standard.inc.
+    """Link through a serial port, or through a serial port shared over the network.
 
-    Baud rates supported by the firmware: 9600, 19200, 38400, 57600, 115200.
-    Requires pyserial: pip install pyserial
+    Uses 8 data bits, no parity and 1 stop bit. Requires pyserial.
 
-    ``port`` may be a plain device path (e.g. ``"/dev/ttyUSB0"``) or any URL
-    pyserial's ``serial_for_url()`` understands — most usefully
-    ``"socket://<host>:<port>"``, which lets this class transparently talk to
-    a raw TCP↔serial passthrough bridge on a remote host (e.g. a Raspberry Pi
-    sitting next to the controller) with no protocol-aware code on either
-    side of that bridge. Plain ``serial.Serial()`` does *not* dispatch URL
-    schemes — only ``serial_for_url()`` does — so this class always goes
-    through ``serial_for_url()``, which handles both cases correctly.
+    Attributes:
+        port: Serial device or URL.
+        baudrate: Speed of the port.
+        timeout: Default seconds to wait for an answer.
     """
 
     def __init__(
@@ -252,15 +243,16 @@ class RS232Connection(SnapConnection):
         baudrate: int = DEFAULT_BAUDRATE,
         timeout: float = DEFAULT_TIMEOUT,
     ):
-        """Initialize RS232 transport configuration.
+        """Prepare without connecting.
 
         Args:
-            port: Device path or pyserial URL (e.g. '/dev/ttyUSB0' or 'socket://host:port').
-            baudrate: Baud rate (default 9600).
-            timeout: Read timeout in seconds (default 5.0).
+            port: Serial device, such as `/dev/ttyUSB0`, or a pyserial URL, such as
+                `socket://host:port`.
+            baudrate: Speed of the port. Must match the controller's setting.
+            timeout: Default seconds to wait for an answer.
 
         Raises:
-            ValueError: If port is empty.
+            ValueError: If the port is empty.
         """
         if not port:
             raise ValueError(
@@ -275,11 +267,11 @@ class RS232Connection(SnapConnection):
         self._lock = threading.Lock()
 
     def connect(self) -> None:
-        """Open RS232 connection to controller.
+        """Open the port. This does not check that a controller is answering.
 
         Raises:
             ImportError: If pyserial is not installed.
-            OSError: If connection fails.
+            serial.SerialException: If the port cannot be opened.
         """
         try:
             import serial  # type: ignore[import]
@@ -300,7 +292,7 @@ class RS232Connection(SnapConnection):
         )
 
     def disconnect(self) -> None:
-        """Close RS232 connection gracefully."""
+        """Close the port. This does not stop motion."""
         ser = self._serial
         self._serial = None
         if ser and ser.is_open:
@@ -312,21 +304,22 @@ class RS232Connection(SnapConnection):
 
     @property
     def is_connected(self) -> bool:
-        """True if serial port is currently open."""
+        """True while the port is open."""
         return self._serial is not None and self._serial.is_open
 
     def send(self, command: str, timeout: Optional[float] = None) -> str:
-        """Send command over serial port.
+        """Send a command and wait for the answer.
 
         Args:
-            command: ASCII command string.
-            timeout: Reply timeout for this command; defaults to self.timeout.
+            command: The command, without a line ending.
+            timeout: Seconds to wait. None uses the link's default.
 
         Returns:
-            Response value token as a string.
+            The value in the answer, or `"0"` if the controller only confirmed.
 
         Raises:
-            SnapMotionError: If not connected, timeout occurs, or response is an error.
+            SnapMotionError: If not connected, the controller reports an error, it does not
+                answer in time (code 600), or the port fails.
         """
         with self._lock:
             if not self.is_connected:
@@ -346,13 +339,16 @@ class RS232Connection(SnapConnection):
             return _parse_response(raw)
 
     def _read_until_prompt(self, timeout: float) -> str:
-        """Read from serial port until ``>`` prompt is received, or `timeout` elapses.
+        """Read up to the `>` that ends an answer.
+
+        Args:
+            timeout: Seconds to wait.
 
         Returns:
-            Raw response string (bytes decoded as ASCII).
+            The text received.
 
         Raises:
-            SnapMotionError: If timeout occurs or no prompt received.
+            SnapMotionError: If it does not arrive in time.
         """
         buf = b""
         deadline = time.monotonic() + timeout
@@ -375,21 +371,19 @@ _TOKEN_SPLIT = re.compile(r"[,\s]+")
 
 
 def _parse_response(raw: str) -> str:
-    """Parse a raw ``>``-terminated response into its success value token.
+    """Extract the value from the controller's answer.
 
-    Response envelope (see module docstring): success is ``"0 <value> >"``,
-    error is ``"<escape_code> >"``. Any text before the last line (e.g. a
-    telnet-echoed command, or a banner) is discarded — only the last
-    non-empty line before the prompt is meaningful.
+    Only the last line counts, since the controller may echo the command first.
 
     Args:
-        raw: Raw response string including ``>`` prompt.
+        raw: The text received.
 
     Returns:
-        Success value token.
+        The first value after the status, or `"0"` if there is none.
 
     Raises:
-        SnapMotionError: If response is an error or unparseable.
+        SnapMotionError: With the controller's code if it reports an error, or with
+            code 0 if the answer makes no sense.
     """
     payload = raw.split(">", 1)[0]
     lines = [line for line in re.split(r"[\r\n]+", payload) if line.strip()]
@@ -422,21 +416,14 @@ _PROBE_COMMANDS = ("WHT", "INB 1")
 
 
 def probe_connection(conn: SnapConnection, timeout: float = 2.0) -> bool:
-    """Return True if conn is a live Snap2Motion controller.
-
-    Sends two read-only commands and verifies both return a valid 0/1 numeric
-    response. Safe to call with the connection already open.
-
-    This is deliberately conservative: other serial devices could theoretically
-    answer with 0 or 1, but the two-command sequence and strict float parsing
-    make false positives very unlikely.
+    """Check that a SnapMotion controller is answering, using harmless reads.
 
     Args:
-        conn: Connection to probe.
-        timeout: Per-command timeout in seconds (default 2.0).
+        conn: An open link.
+        timeout: Not used. The link's own timeout applies.
 
     Returns:
-        True if both probe commands succeed and return valid responses.
+        True if the answers look like those of a SnapMotion controller.
     """
     for cmd in _PROBE_COMMANDS:
         try:
@@ -453,22 +440,18 @@ def find_rs232_port(
     baudrates: tuple[int, ...] = (9600, 115200, 57600, 38400, 19200),
     probe_timeout: float = 1.5,
 ) -> Optional[str]:
-    """Scan all available serial ports and return the device path of the first one that identifies as a Snap2Motion controller.
+    """Search the computer's serial ports for the controller.
 
-    Tries every enumerated port at each baudrate in order. Returns None if no
-    matching port is found. Raises ImportError if pyserial is not installed.
-
-    Because other USB serial devices (flow meters, gauges, ADCs) may be attached
-    at the same time, every port is probed with read-only commands before being
-    accepted. The function cleans up each candidate connection whether it matches
-    or not.
+    Warning:
+        This sends text to every serial port, which may confuse other devices.
 
     Args:
-        baudrates: Baud rates to try in order (default tries 9600, 115200, etc.).
-        probe_timeout: Timeout for each probe command in seconds (default 1.5).
+        baudrates: Speeds to try on each port.
+        probe_timeout: Seconds to wait for an answer at each speed.
 
     Returns:
-        Device path string if a controller is found, None otherwise.
+        The device name of the first port with a controller, or None. The speed that
+        worked is only logged.
 
     Raises:
         ImportError: If pyserial is not installed.
@@ -509,16 +492,13 @@ def find_rs232_port(
 
 
 def assert_controller_present(conn: SnapConnection) -> None:
-    """Verify that conn is talking to a Snap2Motion controller.
-
-    Call this after connect() to catch misidentified ports or misconfigured
-    baud rates before issuing any motion commands.
+    """Raise unless a controller is answering.
 
     Args:
-        conn: Connection to verify.
+        conn: An open link.
 
     Raises:
-        SnapMotionError: If probe fails or no controller is detected.
+        SnapMotionError: If none is.
     """
     if not probe_connection(conn):
         raise SnapMotionError(

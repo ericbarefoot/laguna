@@ -1,20 +1,23 @@
-"""PDIN payload decoders for SICK OD2000 and WTT12L rangefinder devices.
+"""Decoders for rangefinder process data read from an IO-Link master.
 
-Provides functions to decode PDIN (Process Data IN) hex strings from
-rangefinders connected via ifm AL1342 IO-Link master.
+Each takes the hex string from `read_pdin_hex()`.
 """
 
 from typing import Any, Dict
 
 
 def decode_od2000_pdin(hex_str: str) -> Dict[str, Any]:
-    """Decode a raw OD2000 7002T15 PDIN hex string to engineering values.
+    """Decode SICK OD2000 process data.
+
+    Bytes 0 to 3 are the distance in nm (signed, big-endian), byte 4 is the
+    scale and byte 5 holds the two switching outputs.
 
     Args:
-        hex_str: 12-character hex string from AL1342 PDIN payload.
+        hex_str: Process data, at least 6 bytes as hex.
 
     Returns:
-        Dict with keys: distance_nm, distance_mm, scale, q1, q2.
+        Dict with `distance_nm`, `distance_mm`, `scale`, and booleans `q1` and
+        `q2`. `scale` is reported but not applied to the distance.
     """
     raw = bytes.fromhex(hex_str)
     distance_nm = int.from_bytes(raw[0:4], "big", signed=True)
@@ -28,21 +31,20 @@ def decode_od2000_pdin(hex_str: str) -> Dict[str, Any]:
 
 
 def decode_wtt12l_pdin(hex_str: str) -> Dict[str, Any]:
-    """Decode a raw SICK WTT12L PowerProx PDIN hex string to engineering values.
+    """Decode process data from a WTT12L connected directly over IO-Link.
 
-    Per SICK "Technical Information: Photoelectric sensors" (www.sick.com/8022709),
-    the WTT12L process data is 4 bytes (8 hex chars), big-endian:
-    bytes 0-1 = unsigned int16 distance (mm), byte 3 bits 0-1 = QL1/QL2 flags.
+    Bytes 0 and 1 are the distance in mm (big-endian) and byte 3 holds the two
+    switching signals.
 
-    Note: This decoder is unconfirmed and unreachable on tested hardware
-    (see docs/WTT12L_POWERPROX_SETUP.md); prefer decode_dp4200_wtt12l_analog_pdin()
-    when the sensor is connected via DP4200 analog input bridge.
+    Warning:
+        This layout has not been confirmed on hardware. `WTT12LRangefinder` uses
+        `decode_dp4200_wtt12l_analog_pdin()` instead.
 
     Args:
-        hex_str: 8-character hex string from AL1342 PDIN payload.
+        hex_str: Process data, at least 4 bytes as hex.
 
     Returns:
-        Dict with keys: distance_mm, ql1, ql2.
+        Dict with `distance_mm` and booleans `ql1` and `ql2`.
     """
     raw = bytes.fromhex(hex_str)
     distance_mm = int.from_bytes(raw[0:2], "big", signed=False)
@@ -58,19 +60,24 @@ def decode_dp4200_wtt12l_analog_pdin(
     near_mm: float = 100.0,
     far_mm: float = 1400.0,
 ) -> Dict[str, Any]:
-    """Decode WTT12L distance via its analog output through DP4200 bridge.
+    """Decode a WTT12L analog output read through a DP4200 converter.
 
-    The WTT12L's Qa analog output (4-20 mA) is fed into an ifm DP4200
-    IO-Link analog-input bridge. Channel 1 raw reading (bytes 0-1) is
-    converted to distance via the 4 mA → near_mm, 20 mA → far_mm span.
+    The first two bytes are the current in µA. 4 mA maps to `near_mm` and 20 mA
+    maps to `far_mm`, in a straight line. Currents outside 4 to 20 mA are
+    extrapolated and not rejected.
+
+    Warning:
+        The default 100 to 1400 mm span is an assumption. It must match the span
+        taught to the sensor. A calibration file avoids the question, because it
+        works from the current.
 
     Args:
-        hex_str: 8-character hex string from AL1342 PDIN payload.
-        near_mm: Distance at 4 mA (default 100 mm).
-        far_mm: Distance at 20 mA (default 1400 mm).
+        hex_str: Process data, at least 2 bytes as hex.
+        near_mm: Distance in mm at 4 mA.
+        far_mm: Distance in mm at 20 mA.
 
     Returns:
-        Dict with keys: current_ma (channel 1 in mA), distance_mm.
+        Dict with `current_ma` (mA) and `distance_mm` (mm).
     """
     raw = bytes.fromhex(hex_str)
     channel1_raw = int.from_bytes(raw[0:2], "big", signed=False)

@@ -1,16 +1,7 @@
-"""Synchronous request/reply over MQTT pub/sub, for actuation subsystems.
+"""Blocking request and reply over MQTT.
 
-Plain pub/sub only tells you a command was *published*, not that hardware
-acted on it. Weir and flow are motion/actuation, not sensor streaming, so
-`go_to_elevation()`/`set_flowrate()` etc. need to keep meaning "hardware
-acknowledged" — this module layers a blocking request/reply on top of
-MqttSubscriber to preserve that: publish a command with a unique
-`request_id`, then poll the replies topic until a reply echoing that same
-`request_id` shows up, or the timeout elapses.
-
-The confluence-side command handler is expected to echo `request_id`
-unchanged in its reply payload — see docs on the Teknic_ClearCore and
-Fuji_Frenic_VFD confluence Interfaces.
+Publishing a message only shows that the broker took it. A request waits for
+a reply, which shows that the other side answered.
 """
 
 from __future__ import annotations
@@ -24,7 +15,10 @@ if TYPE_CHECKING:
 
 
 class RequestTimeout(Exception):
-    """Raised when no reply matching the request_id arrives within the timeout."""
+    """No matching reply arrived in time.
+
+    The command may still have been received and carried out.
+    """
 
 
 def request(
@@ -36,28 +30,30 @@ def request(
     timeout: float = 5.0,
     poll_interval: float = 0.05,
 ) -> Dict[str, Any]:
-    """Publish a command and block for its correlated reply.
+    """Publish a command and wait for its reply.
 
-    Subscribes to `replies_topic` (a no-op if already subscribed) and
-    discards anything already buffered there before publishing, so a stale
-    reply to an earlier, already-timed-out request can't be mistaken for
-    this one's.
+    The command is sent as `{"request_id", "command", "args"}`. The reply must
+    carry the same `request_id`.
+
+    Waiting drains the replies topic and discards replies to other requests. Do
+    not run two requests at once on the same subscriber and replies topic,
+    because each can discard the other's reply.
 
     Args:
-        mqtt: Connected MqttSubscriber to publish/subscribe through.
-        commands_topic: Topic to publish the command envelope to.
-        replies_topic: Topic the confluence node replies on.
-        command: Command name, forwarded verbatim in the envelope.
-        args: Command arguments, forwarded verbatim in the envelope.
-        timeout: Seconds to wait for a matching reply before raising.
-        poll_interval: Seconds to sleep between drain attempts.
+        mqtt: Connected subscriber.
+        commands_topic: Topic to publish the command on.
+        replies_topic: Topic where replies arrive. Subscribed to if needed.
+        command: Command name.
+        args: Command arguments.
+        timeout: Longest wait in seconds.
+        poll_interval: Seconds between checks for a reply.
 
     Returns:
-        The reply payload dict (whatever the confluence node published,
-        including its own `request_id` echo).
+        The whole reply message. Check its contents for success.
 
     Raises:
-        RequestTimeout: If no matching reply arrives within `timeout`.
+        RequestTimeout: If no matching reply arrives in time.
+        RuntimeError: If the subscriber is not connected.
     """
     request_id = uuid.uuid4().hex
     mqtt.subscribe(replies_topic)

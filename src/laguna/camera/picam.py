@@ -1,16 +1,11 @@
-"""``laguna-picam`` — one-off still capture and live stream from a Pi camera.
+"""Take a picture or watch live video from a Raspberry Pi camera.
 
-Meant to be run ON the laguna PC, usually by a remote client over SSH::
+This is the `laguna-picam` command. Run it on the lab computer, or from
+elsewhere through SSH. Image data is written to stdout or a file, and no
+network port is opened.
 
-    client --ssh--> laguna --ssh--> pi        (commands)
-    client <-------- laguna <------ pi        (JPEG / MJPEG bytes, via the pipes)
-
-No port is opened anywhere: the image bytes ride the SSH sessions' stdout.
-``scripts/picam-remote.sh`` is the client-side wrapper that does the first hop.
-
-This is deliberately separate from ``CameraArray``: it is for a human looking
-at the apparatus, not for data collection. It never starts motion, and it
-shares the Pi camera with the scheduled capture agent — see ``_EXCLUSIVE_NOTE``.
+A Pi camera serves one program at a time. If a stream is open when an
+experiment wants to capture, that capture fails.
 """
 
 from __future__ import annotations
@@ -39,15 +34,13 @@ _JPEG_MAGIC = b"\xff\xd8"
 
 
 def load_pi_settings(config_path: Optional[str]) -> dict:
-    """Read the ``pi_cameras:`` section of a laguna config, if one is given.
+    """Read the `pi_cameras` section of a config file.
 
     Args:
-        config_path: YAML config path, or None to use built-in defaults.
+        config_path: The config file, or None for defaults.
 
     Returns:
-        Dict with ``hosts`` (list), ``ssh_user`` and ``ssh_key`` (may be None),
-        and ``exposure`` (the raw ``pi_cameras.exposure:`` mapping, unparsed so
-        ``calibrate`` can read a config whose calibration file does not exist yet).
+        Dict with `hosts`, `ssh_user`, `ssh_key` and `exposure`.
     """
     if not config_path:
         return {"hosts": [], "ssh_user": DEFAULT_SSH_USER, "ssh_key": None, "exposure": {}}
@@ -63,17 +56,17 @@ def load_pi_settings(config_path: Optional[str]) -> dict:
 
 
 def resolve_host(name: str, hosts: Sequence[str]) -> str:
-    """Map a 1-based index into the configured hosts, or pass a hostname through.
+    """Turn a camera argument into a hostname.
 
     Args:
-        name: ``"2"`` for the second configured host, or a literal hostname/IP.
-        hosts: Configured host list.
+        name: Hostname, or the camera's position in the config, counted from 1.
+        hosts: Configured hostnames.
 
     Returns:
-        The hostname to connect to.
+        The hostname. A name that is not in the config is returned as it is.
 
     Raises:
-        SystemExit: If an index is out of range.
+        SystemExit: If there is no camera at that position.
     """
     if name.isdigit():
         idx = int(name)
@@ -84,9 +77,16 @@ def resolve_host(name: str, hosts: Sequence[str]) -> str:
 
 
 def _remote_tool(tool: str, args: Sequence[str]) -> str:
-    """Build a remote shell line using ``rpicam-*`` or the older ``libcamera-*``.
+    """Build the shell command that runs the Pi's camera program.
 
-    Pi OS Bookworm renamed libcamera-still/-vid to rpicam-*; fleets mix both.
+    Uses `rpicam-*` if the Pi has it, otherwise the older `libcamera-*`.
+
+    Args:
+        tool: `"still"` or `"vid"`.
+        args: Options for the program.
+
+    Returns:
+        The command.
     """
     return (
         "T=rpicam; command -v rpicam-still >/dev/null 2>&1 || T=libcamera; "
@@ -95,10 +95,18 @@ def _remote_tool(tool: str, args: Sequence[str]) -> str:
 
 
 def build_ssh_command(host: str, user: str, ssh_key: Optional[str], remote: str) -> list[str]:
-    """Build the laguna → pi ssh invocation.
+    """Build the SSH command line for a Pi.
 
-    ``BatchMode`` makes a missing/locked key fail fast instead of prompting on
-    a terminal whose stdout is carrying binary image data.
+    SSH will not ask for a password or a passphrase.
+
+    Args:
+        host: The Pi.
+        user: User name on the Pi.
+        ssh_key: Private key file, or None.
+        remote: Command to run there.
+
+    Returns:
+        The command and its arguments.
     """
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
     if ssh_key:
@@ -107,10 +115,13 @@ def build_ssh_command(host: str, user: str, ssh_key: Optional[str], remote: str)
 
 
 def exposure_args(controls: Optional[ExposureControls]) -> list[str]:
-    """``rpicam-*`` flags that fix exposure, gain and white balance.
+    """Turn fixed exposure values into camera program options.
 
-    Setting ``--shutter`` and ``--gain`` turns AE off and ``--awbgains`` turns
-    AWB off, matching what the scheduled capture agent does.
+    Args:
+        controls: The values, or None for automatic.
+
+    Returns:
+        The options. Empty for automatic.
     """
     if controls is None:
         return []
@@ -127,7 +138,17 @@ def still_args(
     quality: int,
     controls: Optional[ExposureControls] = None,
 ) -> list[str]:
-    """Arguments for a single JPEG written to the remote's stdout."""
+    """Build the options for one JPEG on stdout.
+
+    Args:
+        width: Width in pixels. Used only together with `height`.
+        height: Height in pixels.
+        quality: JPEG quality, up to 100.
+        controls: Fixed exposure values, or None for automatic.
+
+    Returns:
+        The options.
+    """
     args = ["-n", "-t", "500", "-e", "jpg", "-q", str(quality)]
     if width and height:
         args += ["--width", str(width), "--height", str(height)]
@@ -141,7 +162,18 @@ def stream_args(
     quality: int,
     controls: Optional[ExposureControls] = None,
 ) -> list[str]:
-    """Arguments for an endless MJPEG stream written to the remote's stdout."""
+    """Build the options for live MJPEG video on stdout.
+
+    Args:
+        width: Width in pixels.
+        height: Height in pixels.
+        framerate: Frames per second.
+        quality: JPEG quality, up to 100.
+        controls: Fixed exposure values, or None for automatic.
+
+    Returns:
+        The options.
+    """
     return [
         "-n", "-t", "0", "-v", "0", "--codec", "mjpeg",
         "--width", str(width), "--height", str(height),
@@ -151,14 +183,18 @@ def stream_args(
 
 
 def resolve_controls(args: argparse.Namespace, settings: dict, host: str) -> Optional[ExposureControls]:
-    """Work out the fixed controls (if any) a ``snap``/``stream`` should use.
+    """Work out the exposure from the command line.
 
-    ``--locked`` applies the config's ``pi_cameras.exposure`` for ``host``, so a
-    preview shows what a scheduled capture will produce. ``--shutter-us`` /
-    ``--gain`` / ``--awbgains`` give explicit values instead.
+    Args:
+        args: Parsed arguments.
+        settings: Settings from `load_pi_settings()`.
+        host: The Pi.
+
+    Returns:
+        Fixed values, or None for automatic.
 
     Raises:
-        SystemExit: On inconsistent flags or a config with no controls for ``host``.
+        SystemExit: If the options conflict or are incomplete.
     """
     explicit = [args.shutter_us, args.gain, args.awbgains]
     if args.locked and any(v is not None for v in explicit):
@@ -184,18 +220,20 @@ def resolve_controls(args: argparse.Namespace, settings: dict, host: str) -> Opt
 
 
 def calibrate(settings: dict, args: argparse.Namespace, user: str, key: Optional[str]) -> int:
-    """Run the operator calibration: converge AE/AWB on every Pi, confirm, save.
+    """Calibrate every camera and save the values.
 
-    Nothing is written unless every camera calibrated and the operator
-    confirms, so a calibration file never covers only some of the cameras. A
-    camera whose AE/AWB had not converged blocks the save unless
-    ``--allow-unconverged`` is given, even with ``--yes``: a scripted run during
-    lamp warm-up must not fix every later frame at the wrong exposure. An
-    existing file is left untouched unless ``--overwrite`` is given (the old
-    one is then kept as a ``.bak``).
+    Asks for confirmation unless `--yes` is given. Nothing is saved if a camera
+    failed. If one had not settled, it is saved only after a person confirms or
+    with `--allow-unconverged`.
+
+    Args:
+        settings: Settings from `load_pi_settings()`.
+        args: Parsed arguments.
+        user: User name on the Pis.
+        key: Private key file, or None.
 
     Returns:
-        Process exit code (0 if a calibration was saved).
+        Exit code. 0 if saved, 1 if not saved, 2 for a usage error.
     """
     from .network import CameraArray
 
@@ -277,20 +315,27 @@ def calibrate(settings: dict, args: argparse.Namespace, user: str, key: Optional
 
 
 def default_snap_path(host: str) -> Path:
-    """Timestamped file name in the current directory."""
+    """Choose a file name for a picture.
+
+    Args:
+        host: The Pi.
+
+    Returns:
+        Name with the host and the UTC time, in the working directory.
+    """
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return Path(f"{host}_{ts}.jpg")
 
 
 def snap(cmd: list[str], out: str) -> int:
-    """Run the ssh command, validate that a JPEG came back, write it to ``out``.
+    """Take one picture and write it.
 
     Args:
-        cmd: Full ssh command line.
-        out: Destination path, or ``"-"`` for stdout.
+        cmd: SSH command that outputs a JPEG.
+        out: File to write, or `-` for stdout. An existing file is replaced.
 
     Returns:
-        Process exit code (0 on success).
+        Exit code. 0 on success.
     """
     proc = subprocess.run(cmd, capture_output=True, timeout=60)
     if proc.returncode != 0 or not proc.stdout.startswith(_JPEG_MAGIC):
@@ -311,7 +356,16 @@ def snap(cmd: list[str], out: str) -> int:
 
 
 def stream(cmd: list[str]) -> int:
-    """Pass the remote MJPEG stream straight through to this process's stdout."""
+    """Write live video to stdout until interrupted.
+
+    Refuses if stdout is a terminal.
+
+    Args:
+        cmd: SSH command that outputs the video.
+
+    Returns:
+        Exit code.
+    """
     if sys.stdout.isatty():
         print("error: refusing to write a binary stream to a terminal; pipe it "
               "to a player (e.g. ... | ffplay -f mjpeg -i -)", file=sys.stderr)  # fmt: skip
@@ -363,7 +417,11 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _add_exposure_flags(sp: argparse.ArgumentParser) -> None:
-    """Add the fixed-exposure flags shared by ``snap`` and ``stream``."""
+    """Add the exposure options to a subcommand.
+
+    Args:
+        sp: Parser of the subcommand.
+    """
     sp.add_argument("--locked", action="store_true",
                     help="use pi_cameras.exposure from the config for this camera")  # fmt: skip
     sp.add_argument("--shutter-us", type=int, help="fixed exposure time (microseconds)")
@@ -372,7 +430,14 @@ def _add_exposure_flags(sp: argparse.ArgumentParser) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """CLI entry point (``laguna-picam``)."""
+    """Run the `laguna-picam` command.
+
+    Args:
+        argv: Arguments. Defaults to the command line.
+
+    Returns:
+        Exit code.
+    """
     args = _parser().parse_args(argv)
     settings = load_pi_settings(args.config)
 

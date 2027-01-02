@@ -1,4 +1,15 @@
-"""Robotic flume control system for experimental data acquisition and processing."""
+"""Control software for robotic systems in flume experiments.
+
+`FlumeLab` is the entry point. It coordinates the hardware subsystems and
+gives them one clock, one scheduler and one event log.
+
+Example:
+    >>> from laguna import FlumeLab
+    >>> lab = FlumeLab("config/my_experiment.yaml", simulate=True)
+    >>> lab.add_all()
+    >>> lab.connect_all()
+    >>> lab.disconnect_all()
+"""
 
 from importlib.metadata import version as _version
 

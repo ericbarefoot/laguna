@@ -1,7 +1,7 @@
-"""OD2000/WTT12L laser rangefinder subsystem.
+"""Laser rangefinders read through an ifm AL1342 IO-Link master.
 
-Typed interface for SICK OD2000/WTT12L distance readings, polled over HTTP from
-an ifm AL1342 IO-Link master.
+`OD2000Rangefinder` and `WTT12LRangefinder` are the two supported sensors.
+The `decode_*` functions turn raw process data into distances.
 """
 
 from .decoders import (

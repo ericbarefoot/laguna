@@ -1,16 +1,7 @@
-"""Persists the gantry's last-known axis positions across power cycles.
+"""Saves the gantry's position to a file, to survive a power cycle.
 
-The OEM-2T's position registers (ACP) live only in the PLC's volatile state —
-a power cycle wipes them. This gives a faster path back to a known position
-than re-running home() every time.
-
-This is a last-known-value cache, not a substitute for homing: it is exactly
-as accurate as "nothing moved an axis between the last write and the power
-cycle." See GantryController.restore_last_position()'s docstring for why
-applying it is a deliberate, explicit call rather than automatic.
-
-Same atomic-write idiom as laguna.timing.checkpoint.CheckpointStore: write to
-a .tmp file, then os.replace() so a crash mid-write can't corrupt it.
+The controller forgets its position when it loses power. See
+`GantryController.restore_last_position()`.
 """
 
 from __future__ import annotations
@@ -23,24 +14,27 @@ from typing import Any, Dict, Optional
 
 
 class GantryPositionStore:
-    """Reads/writes {axis_name: position_mm} to a JSON file."""
+    """A JSON file with the last known position of each axis.
+
+    The file is replaced in one step, so a crash cannot leave half of it.
+    """
 
     def __init__(self, path: str) -> None:
-        """Initialize position store at the given file path.
+        """Choose the file. It is not read or created yet.
 
         Args:
-            path: Filesystem path to the JSON checkpoint file.
+            path: File to use.
         """
         self._path = Path(path)
 
     def save(self, positions: Dict[str, float]) -> None:
-        """Atomically persist `positions`, tagged with the current wall time.
+        """Save positions along with the current time, replacing the earlier ones.
 
         Args:
-            positions: Dictionary mapping axis names to position values in mm.
+            positions: Position in mm by axis name.
 
         Raises:
-            OSError: If file write fails.
+            OSError: If the file cannot be written.
         """
         tmp = self._path.with_suffix(".tmp")
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,11 +42,11 @@ class GantryPositionStore:
         os.replace(tmp, self._path)
 
     def load(self) -> Optional[Dict[str, Any]]:
-        """Return the saved snapshot, or None if there isn't a usable one.
+        """Read the saved positions.
 
-        Yields ``{"positions": {...}, "wall_time": ...}``. Missing,
-        unreadable and malformed files all return None — callers treat them
-        identically, since each means "no checkpoint to restore".
+        Returns:
+            A dict with `positions` (mm by axis name) and `wall_time` (Unix time of the
+            save). None if the file is missing or unreadable.
         """
         if not self._path.exists():
             return None
