@@ -5,18 +5,18 @@ MQTT through one node, so a network fault can affect them together.
 
 !!! danger "Set a pump calibration first"
     Without `flow.calibration_file`, laguna uses built-in numbers from another pump. With
-    them, 0.5 L/min asks for 34 Hz, and **anything above about 0.94 L/min runs the pump at
+    them ([#145](https://github.com/ericbarefoot/laguna/issues/145)), 0.5 L/min asks for 34 Hz, and **anything above about 0.94 L/min runs the pump at
     its 60 Hz maximum**. See [Calibrate the pump](../guides/bench-test.md#calibrate-the-pump).
 
-!!! danger "Open a valve before you start the pump"
-    Nothing in laguna stops you running the pump with both valves closed, which
-    dead-heads it ([#145](https://github.com/ericbarefoot/laguna/issues/145)). Set `qin` or `qaux` first, every time. Stop the pump before you
-    close the last open valve.
+!!! danger "Checking the water's path is your job"
+    laguna switches the pump, `qin` and `qaux` separately, and does not check one against
+    another. It cannot see the manual valves in the circuit at all. Before the pump runs,
+    walk the circuit and make sure that it will not run against closed valves.
 
 ## Set the flow by hand
 
 ```python
-lab.flow.qin = True          # open the inlet valve
+lab.flow.qin = True          # if your circuit uses this valve
 lab.flow.set_flowrate(12.0)  # L/min; does not start the pump
 lab.flow.start()
 ```
@@ -24,7 +24,7 @@ lab.flow.start()
 - `set_flowrate()` and `start()` return `False` if the drive did not answer. They do not
   raise an error, so check the result.
 - With a calibration, a flow that the pump cannot reach raises `ValueError`.
-- `lab.flow.stop()` stops the pump, then closes both valves.
+- `lab.flow.stop()` stops the pump, then closes `qin` and `qaux`.
 - `lab.flow.get_flowrate()` is the flow that was asked for. laguna has no flow meter.
 
 ## What the pump and valves do
@@ -40,16 +40,16 @@ lab.flow.start()
 
 ### Scheduled flow rows
 
-With `flow.use_schedule: true`, each row sets the pump and both valves together.
+With `flow.use_schedule: true`, each row sets the pump, `qin` and `qaux` together.
 
-- A row with flow above zero sets the speed, starts the pump, then sets the valves. The
-  pump therefore runs for a moment before the valves open.
-- A row with zero flow stops the pump, closes both valves, then sets the valves to the
+- A row with flow above zero sets the speed, starts the pump, then sets `qin` and
+  `qaux`. The pump therefore runs for a moment before those valves move.
+- A row with zero flow stops the pump, closes `qin` and `qaux`, then sets them to the
   values in that row.
 
 !!! warning "Always include all three columns"
     - With no `pump_flow_lpm` column, every row stops the pump.
-    - With no valve columns, every row closes both valves while the pump runs.
+    - With no valve columns, every row closes `qin` and `qaux`, even while the pump runs.
     - Write valves as `1` or `0`. The text `no` **opens** a valve.
 
 ## Open pump bugs

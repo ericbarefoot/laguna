@@ -4,8 +4,8 @@ You will connect with motion locked, check the position, unlock the gantry, home
 move an instrument over a point.
 
 !!! danger "Before you start"
-    Locate the physical e-stop. Clear the gantry's whole path. Homing drives to the
-    switches with **no fence check**.
+    Locate the physical e-stop. Clear the gantry's whole path, above and below. Homing
+    drives Z **down** first, with **no fence check**.
 
 ## 1. Connect with motion locked
 
@@ -39,15 +39,15 @@ While `ALLOW_MOTION` is `False`, the moves below raise "blocked by safe_mode".
 
 Home after a power cycle, or whenever the position is in doubt.
 
+!!! danger "Homing drives Z down first"
+    Make sure that the whole path is clear before you run this: nothing below the
+    instruments, and nothing in the way along X and Y. Be ready at the physical e-stop.
+    See [Homing](../manual/gantry.md#homing).
+
 ```python
 lab.gantry.home().wait()
 print(lab.gantry.get_position())
 ```
-
-!!! danger "Watch Z when it homes"
-    +Z is up, and the code homes each axis in its negative direction. That suggests that Z
-    moves **down** first. Make sure that there is room below the instruments, and be ready
-    at the physical e-stop. See [Homing](../manual/gantry.md#homing).
 
 It homes Z, then X, then Y at 10 mm/s, so a long axis takes several minutes. To stop it
 early in a notebook, interrupt the cell, then call `lab.pause()`.

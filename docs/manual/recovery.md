@@ -45,7 +45,8 @@ frozen, so that the flow can settle.
     lab.rearm()   # False means that something is still asserting a halt
     ```
 
-3. Check the gantry's position. If you doubt it, home again before anything else moves.
+3. Check the gantry's position. If you doubt it, clear the whole path and home
+   again before anything else moves. Z goes **down** first.
 
     ```python
     lab.gantry.get_position()
@@ -141,7 +142,8 @@ laguna cannot resume a whole run in a new process
    the event log is still valid.
 4. Start a new run with a schedule cut down to the time that is left.
 
-If the controller also lost power, its position is unreliable. Home the gantry. If you
+If the controller also lost power, its position is unreliable. Clear the whole
+path, then home the gantry. Z goes **down** first. If you
 set `gantry.position_checkpoint_file`, `lab.gantry.restore_last_position()` can write the
 last known position back. It is wrong if the gantry moved while it was off, or if someone
 [rehearsed with the same config](gantry.md#position-after-a-restart) since. **Rig

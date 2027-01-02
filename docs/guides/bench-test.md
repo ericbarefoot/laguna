@@ -59,12 +59,16 @@ means full speed. Measure your own.
 With the same connected `lab`, run the pump at a fixed frequency and measure the discharge
 with a bucket and a stopwatch. Repeat for at least three speeds. Five or more is better.
 
+!!! danger "Walk the water circuit first"
+    laguna cannot see the manual valves. Make sure that there is water for the pump and that
+    it will not run against closed valves.
+
 ```python
-ALLOW_ACTUATION = False  # change to True when the outlet is clear
+ALLOW_ACTUATION = False  # change to True after walking the water circuit
 
 if ALLOW_ACTUATION:
     try:
-        lab.flow.qin = True
+        lab.flow.qin = True  # if your circuit uses this valve
         if lab.flow.set_frequency_hz(20) and lab.flow.start():
             time.sleep(60)
         else:

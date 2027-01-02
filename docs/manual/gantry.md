@@ -52,14 +52,14 @@ Homing finds the switches and sets zero. It runs Z, then X, then Y at 10 mm/s an
 5 mm away from each switch. Theta has no homing. Change the order and speed under
 `gantry.homing`.
 
-!!! danger "Homing looks set to drive Z down"
-    The code moves every axis in its negative direction to find the switch, and Z homes
-    first. With +Z up, that means **down, towards the bed**, at 10 mm/s and with no fence
-    check. A comment in the code says that Z goes up.
-    `home_direction: 1` on an axis in `gantry.axes` reverses it, and is only right if that
-    end has the home switch. **Rig check:** until someone has
-    watched it, make sure that there is room below, and keep a hand on the physical e-stop.
+!!! danger "Homing drives Z down"
+    Z homes first, and it moves **down** until it reaches its switch. Then X and Y move to
+    theirs. Nothing checks the path. Before you call `home()`, make sure that the whole
+    path is clear: nothing below the gantry or its instruments, and nothing in the way
+    along X and Y. Keep a hand on the physical e-stop until it has finished.
 
+- The direction comes from `home_direction` on each axis in `gantry.axes`: `-1` is the
+  default, and `1` reverses it. It must lead to the end that has the home switch.
 - **Homing has no fence check** and ignores soft limits. Clear the whole path to every
   switch.
 - At 10 mm/s, a long axis takes minutes. The X search gives up after about 20 minutes.
@@ -84,7 +84,7 @@ The controller keeps the position. laguna reads it and can save it to a file.
     `position_checkpoint_file` is removed or points to another file.
 
 **Rig check:** restoring after a power cycle is unproven
-([#27](https://github.com/ericbarefoot/laguna/issues/27)). Home if you are not sure.
+([#27](https://github.com/ericbarefoot/laguna/issues/27)). If you are not sure, clear the path and home.
 
 ## Limits and fences
 

@@ -14,6 +14,8 @@ time_s,weir_elevation_mm,pump_flow_lpm,qin_open,qaux_open
 ```
 
 - Include all three flow columns, with valves as `1` or `0`.
+- Set `qin_open` and `qaux_open` to suit your own circuit. The values above are only an
+  example, and laguna does not check them against the pump.
 - End with a row that turns the water off, and give the run a longer duration than the last
   row.
 - Values change at each row, with no ramp. For a gradual change, add rows.

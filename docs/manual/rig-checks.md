@@ -31,13 +31,12 @@ From [#128](https://github.com/ericbarefoot/laguna/issues/128):
 
 ## Gantry
 
-- [ ] Which way Z moves when it homes. The code sends it in the negative direction, which
-      is down. Do this before anyone homes over the bed.
 - [ ] The real travel of each axis
       ([#63](https://github.com/ericbarefoot/laguna/issues/63)).
 - [ ] Whether the position survives a power cycle, and whether `restore_last_position()`
       gives the right one ([#27](https://github.com/ericbarefoot/laguna/issues/27)).
-- [ ] Homing finds all three switches from the far end of each axis.
+- [ ] Homing finds all three switches from the far end of each axis. Z goes down first, so
+      clear the whole path.
 
 ## Scanner
 

@@ -52,7 +52,7 @@ The same word means something different one level down. `lab.gantry.stop()` and
 - `lab.gantry.stop()` halts the gantry, engages the brakes and refuses further motion.
   `lab.gantry.resume()` does not clear it. Call `lab.rearm()`, then
   `lab.gantry.set_safe_mode(False)`.
-- `lab.flow.stop()` stops the pump, then closes both valves.
+- `lab.flow.stop()` stops the pump, then closes `qin` and `qaux`.
 
 Neither changes the lab's state. The run is still `RUNNING`, and later scheduled rows can
 start the pump again. To halt an experiment, use the `lab` commands.
@@ -126,8 +126,8 @@ Four limits apply even to checked moves:
   carriage can hit something while the point stays clear. Make fences larger by the size
   of the instruments.
 - **Fences use gantry coordinates**, not experiment coordinates.
-- **Homing may drive Z down, towards the bed.** +Z is up, and the code homes in the
-  negative direction. See [Homing](gantry.md#homing).
+- **Homing drives Z down first, towards the bed.** Clear the whole path before you home.
+  See [Homing](gantry.md#homing).
 - **Soft limits are not checked by `move_to()`.** In simulation, laguna sent a move to
   X = 3000 with a soft limit of 2130. The controller is expected to refuse it.
   **Rig check:** this has not been confirmed.
@@ -167,7 +167,7 @@ there, so remove the file first.
 | File in `examples/` | What it does | Switch to set to `False` first |
 |---|---|---|
 | `example_11_weir_wait_for_move_race_check.py` | Moves the weir | `ALLOW_MOTION` |
-| `example_12_flow_valve_live_check.py` | Opens and closes both valves | `ALLOW_ACTUATION` |
+| `example_12_flow_valve_live_check.py` | Opens and closes `qin` and `qaux` | `ALLOW_ACTUATION` |
 | `example_13_flow_pump_live_check.py` | Runs the pump | `ALLOW_ACTUATION` |
 
 The notebook `example_15_motion_safety_hardware_check.ipynb` also has `ALLOW_MOTION = True`,
@@ -181,8 +181,13 @@ Read any script's switch before you run it. Do not go by its description.
 |---|---|
 | [#122](https://github.com/ericbarefoot/laguna/issues/122) | A second pause during a slow resume can return, then the pump starts briefly and valves open. |
 | [#123](https://github.com/ericbarefoot/laguna/issues/123) | While a resume is waiting, the state can read `PAUSED` with the clock running. |
-| [#145](https://github.com/ericbarefoot/laguna/issues/145) | The pump can be started with both valves closed, or at full speed by mistake. |
+| [#145](https://github.com/ericbarefoot/laguna/issues/145) | The pump can be started at full speed by mistake. |
 | [#129](https://github.com/ericbarefoot/laguna/issues/129) | Two short windows in which a halt and a flow change can overlap. |
+
+!!! danger "Checking the water's path is your job"
+    laguna switches the pump, `qin` and `qaux` separately and does not check one against
+    another. It cannot see the manual valves. Before the pump runs, walk the circuit and
+    make sure that the pump will not run against closed valves.
 
 After any pause, look at the pump and the valves before you reach into the flume.
 See [Flow, weir and gauge](flow-and-level.md#open-pump-bugs).

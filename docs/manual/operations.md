@@ -16,7 +16,8 @@ that soft limits work, or that safe mode is off.
 
 - [ ] You can reach the physical e-stop, and you know what it cuts.
 - [ ] The gantry's whole path is clear, including what hangs below the carriage.
-- [ ] Water can go where the valves will send it.
+- [ ] You have walked the water circuit, manual valves included. The pump will not run
+      against closed valves. laguna cannot check this.
 - [ ] No `PAUSE`, `STOP` or `ESTOP` file is left in the working directory.
 - [ ] There is room on the disk for the scans and images.
 - [ ] No other laguna process is using the rig.
@@ -49,7 +50,8 @@ lab.pi_cameras.check_clock_sync()
 
 Then make sure that the numbers are believable:
 
-- `lab.gantry.get_position()` matches where the gantry is. If it does not, home it. See
+- `lab.gantry.get_position()` matches where the gantry is. If it does not, clear the
+  whole path and home it. Z goes **down** first. See
   [Position the gantry](../guides/position-the-gantry.md).
 - `lab.gauge.read_mm()` changes when the water level changes. The gauge repeats its last
   reading if the sensor stops publishing
@@ -114,4 +116,4 @@ lab.disconnect_all()
 ```
 
 `end_run()` stops the hardware. `disconnect_all()` closes the connections and completes
-`run.json`. Before you leave, look at the pump, both valves and the gantry.
+`run.json`. Before you leave, look at the pump, the valves and the gantry.
