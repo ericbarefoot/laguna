@@ -44,24 +44,28 @@ lab.gantry.home().wait()
 print(lab.gantry.get_position())
 ```
 
+!!! danger "Watch Z when it homes"
+    +Z is up, and the code homes each axis in its negative direction. That suggests that Z
+    moves **down** first. Make sure that there is room below the instruments, and be ready
+    at the physical e-stop. See [Homing](../manual/gantry.md#homing).
+
 It homes Z, then X, then Y at 10 mm/s, so a long axis takes several minutes. To stop it
 early in a notebook, interrupt the cell, then call `lab.pause()`.
 
 ## 4. Move in small steps first
 
-**Find out which way +Z goes.** The code does not settle whether larger numbers are up or
-down. Put the gantry where it has room both ways, then move 5 mm and watch:
+**+Z is up.** Check that the config agrees with the rig: move up 5 mm and watch.
 
 ```python
 z = lab.gantry.get_position()[2]
 lab.gantry.move_to(Z=z + 5, speed=5).wait()
 ```
 
-Now choose a Z that clears the bed, and go there before you move X and Y. The numbers are
+Now raise Z until it clears everything, before you move X and Y. The numbers are
 examples:
 
 ```python
-CLEAR_Z = 100   # a height that clears everything on your rig
+CLEAR_Z = 100   # high enough to clear everything on your rig
 
 lab.gantry.move_to(Z=CLEAR_Z, speed=10).wait()
 lab.gantry.move_to(X=300, Y=200, speed=20).wait()
@@ -80,7 +84,7 @@ gantry must go:
 lab.place("gocator", [800, 500, 100], speed=20).wait()
 ```
 
-`lab.place()` moves all three axes together. Move Z clear first if there is anything to avoid.
+`lab.place()` moves all three axes together. Raise Z first if there is anything to avoid.
 
 ## 6. Lock it again
 

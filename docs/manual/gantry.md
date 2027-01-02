@@ -29,16 +29,12 @@ move.wait()
 | `lab.gantry.step_unfenced("X", 5, speed=)` | Relative to the current position | **No**, but soft limits are checked |
 | `lab.gantry.jog_unfenced("X", speed)` | Runs until you stop it | **No**, and soft limits are ignored |
 
-!!! danger "Find out which way +Z goes before you move Z"
-    The code does not settle it, and its hints disagree: the homing comments and the
-    repository's tutorial suggest that Z = 0 is at the top and larger numbers go **down**,
-    while the scanner offset in the example config suggests the opposite. Test it with a
-    5 mm step in open space. **Rig check.**
+**+Z is up.** A larger Z moves the instruments away from the bed.
 
-!!! warning "Move Z clear first, as a separate move"
+!!! warning "Raise Z first, as a separate move"
     A move that changes Z and X or Y together is checked over the full range of Z that it
-    sweeps, so it can be refused even if its path looks clear. Moving Z clear of the bed first
-    also protects the instruments.
+    sweeps, so it can be refused even if its path looks clear. Raising Z first also keeps
+    the instruments off the bed.
 
 If the gantry's current position is inside a fence, every checked move is refused. Get out
 with a short `step_unfenced()` in a direction that you have looked at.
@@ -55,6 +51,14 @@ if ALLOW_MOTION:
 Homing finds the switches and sets zero. It runs Z, then X, then Y at 10 mm/s and ends
 5 mm away from each switch. Theta has no homing. Change the order and speed under
 `gantry.homing`.
+
+!!! danger "Homing looks set to drive Z down"
+    The code moves every axis in its negative direction to find the switch, and Z homes
+    first. With +Z up, that means **down, towards the bed**, at 10 mm/s and with no fence
+    check. A comment in the code says that Z goes up.
+    `home_direction: 1` on an axis in `gantry.axes` reverses it, and is only right if that
+    end has the home switch. **Rig check:** until someone has
+    watched it, make sure that there is room below, and keep a hand on the physical e-stop.
 
 - **Homing has no fence check** and ignores soft limits. Clear the whole path to every
   switch.
@@ -76,7 +80,7 @@ The controller keeps the position. laguna reads it and can save it to a file.
     A simulated gantry writes to the same `position_checkpoint_file`. After a rehearsal
     with your real config, the file holds the simulated position, and
     `restore_last_position()` would load that into the real controller. This was
-    confirmed in simulation. Rehearse with a copy of the config in which
+    confirmed in simulation ([#151](https://github.com/ericbarefoot/laguna/issues/151)). Rehearse with a copy of the config in which
     `position_checkpoint_file` is removed or points to another file.
 
 **Rig check:** restoring after a power cycle is unproven
@@ -99,8 +103,8 @@ gantry:
     - {type: cylinder, name: standpipe, center_x: 1200, center_y: 400, radius: 60, z: [0, 300]}
 ```
 
-Fence positions are in gantry coordinates. Give a fence the whole Z range unless you are
-sure which heights are safe.
+Fence positions are in gantry coordinates. Give a fence the whole Z range, or set
+its top above the obstacle by at least the length of what hangs below the carriage.
 
 **Keep fences away from the home position**, which is near X = 0, Y = 0, Z = 0. A box
 that covers it, such as a "bed" from Z = 0, makes every checked move after homing fail.

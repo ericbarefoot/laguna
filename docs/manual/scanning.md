@@ -8,7 +8,7 @@ therefore part of the measurement.
 
 !!! danger "Set `gocator.scan.formats`"
     Without it, scheduled scans and surveys run and are logged as successful, but
-    **no scan file is written**. This was confirmed in simulation.
+    **no scan file is written**. This was confirmed in simulation ([#149](https://github.com/ericbarefoot/laguna/issues/149)).
 
 ```yaml
 gocator:

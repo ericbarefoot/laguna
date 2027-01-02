@@ -60,7 +60,7 @@ start the pump again. To halt an experiment, use the `lab` commands.
 ## Leaving is not stopping
 
 !!! danger "Disconnecting leaves the pump running"
-    `lab.disconnect_all()` sends no stop commands. In simulation it sent nothing to the
+    `lab.disconnect_all()` sends no stop commands ([#147](https://github.com/ericbarefoot/laguna/issues/147)). In simulation it sent nothing to the
     pump, and the lab was still `RUNNING` afterwards. Always call `lab.end_run()` first.
 
 | What happens | What the hardware is told |
@@ -126,8 +126,8 @@ Four limits apply even to checked moves:
   carriage can hit something while the point stays clear. Make fences larger by the size
   of the instruments.
 - **Fences use gantry coordinates**, not experiment coordinates.
-- **The direction of +Z is not confirmed.** Test it with a small step before any larger Z
-  move. See [Moves](gantry.md#moves).
+- **Homing may drive Z down, towards the bed.** +Z is up, and the code homes in the
+  negative direction. See [Homing](gantry.md#homing).
 - **Soft limits are not checked by `move_to()`.** In simulation, laguna sent a move to
   X = 3000 with a soft limit of 2130. The controller is expected to refuse it.
   **Rig check:** this has not been confirmed.
@@ -161,7 +161,7 @@ there, so remove the file first.
 ## Example scripts that act straight away
 
 !!! danger "Examples 11, 12 and 13 are switched on"
-    Their opening text says that nothing happens by default, but the switch in each file
+    See [#152](https://github.com/ericbarefoot/laguna/issues/152). Their opening text says that nothing happens by default, but the switch in each file
     is set to `True`. On the rig, running them as they are acts at once.
 
 | File in `examples/` | What it does | Switch to set to `False` first |
@@ -169,6 +169,9 @@ there, so remove the file first.
 | `example_11_weir_wait_for_move_race_check.py` | Moves the weir | `ALLOW_MOTION` |
 | `example_12_flow_valve_live_check.py` | Opens and closes both valves | `ALLOW_ACTUATION` |
 | `example_13_flow_pump_live_check.py` | Runs the pump | `ALLOW_ACTUATION` |
+
+The notebook `example_15_motion_safety_hardware_check.ipynb` also has `ALLOW_MOTION = True`,
+so running all its cells enables gantry motion.
 
 Read any script's switch before you run it. Do not go by its description.
 
@@ -178,6 +181,7 @@ Read any script's switch before you run it. Do not go by its description.
 |---|---|
 | [#122](https://github.com/ericbarefoot/laguna/issues/122) | A second pause during a slow resume can return, then the pump starts briefly and valves open. |
 | [#123](https://github.com/ericbarefoot/laguna/issues/123) | While a resume is waiting, the state can read `PAUSED` with the clock running. |
+| [#145](https://github.com/ericbarefoot/laguna/issues/145) | The pump can be started with both valves closed, or at full speed by mistake. |
 | [#129](https://github.com/ericbarefoot/laguna/issues/129) | Two short windows in which a halt and a flow change can overlap. |
 
 After any pause, look at the pump and the valves before you reach into the flume.

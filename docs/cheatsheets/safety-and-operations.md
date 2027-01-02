@@ -32,7 +32,7 @@ After an e-stop, the pump stays off and the valves stay closed until the next fl
 - **No fence check:** homing, `*_unfenced` calls, the pendant, Theta.
 - There are no fences until you configure them. Only the commanded point is checked, not
   the instruments.
-- Find out which way +Z goes with a small step. Then move Z clear first, as its own move.
+- +Z is up. Raise Z first, as its own move. **Homing may drive Z down**: leave room below.
 
 ## Session
 
@@ -50,4 +50,5 @@ Ctrl-C once pauses. Ctrl-C twice disconnects.
 
 - `flow.calibration_file` is set. Without it, about 1 L/min already means full pump speed.
 - `gocator.scan.formats` is set. Without it, scheduled scans are **not saved**.
+- A valve is open before the pump starts. laguna does not check.
 - The schedule has `pump_flow_lpm`, `qin_open` **and** `qaux_open`, with valves as 1 or 0.

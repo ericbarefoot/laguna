@@ -8,6 +8,11 @@ MQTT through one node, so a network fault can affect them together.
     them, 0.5 L/min asks for 34 Hz, and **anything above about 0.94 L/min runs the pump at
     its 60 Hz maximum**. See [Calibrate the pump](../guides/bench-test.md#calibrate-the-pump).
 
+!!! danger "Open a valve before you start the pump"
+    Nothing in laguna stops you running the pump with both valves closed, which
+    dead-heads it ([#145](https://github.com/ericbarefoot/laguna/issues/145)). Set `qin` or `qaux` first, every time. Stop the pump before you
+    close the last open valve.
+
 ## Set the flow by hand
 
 ```python

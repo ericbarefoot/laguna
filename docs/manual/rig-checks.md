@@ -31,7 +31,8 @@ From [#128](https://github.com/ericbarefoot/laguna/issues/128):
 
 ## Gantry
 
-- [ ] Which way +Z goes, up or down. Do this before any larger Z move.
+- [ ] Which way Z moves when it homes. The code sends it in the negative direction, which
+      is down. Do this before anyone homes over the bed.
 - [ ] The real travel of each axis
       ([#63](https://github.com/ericbarefoot/laguna/issues/63)).
 - [ ] Whether the position survives a power cycle, and whether `restore_last_position()`

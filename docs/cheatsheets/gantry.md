@@ -18,11 +18,10 @@ Millimetres and mm/s. Safe mode must be off for anything that moves.
 | `lab.place("gocator", [x, y, z], speed=20).wait()` | Yes. Experiment coordinates |
 | `lab.gantry.step_unfenced("X", 5, speed=10).wait()` | **No**. Relative |
 | `lab.gantry.move_to_unfenced("X", 500, speed=10).wait()` | **No** |
-| `lab.gantry.home().wait()` | **No**. Z, X, Y at 10 mm/s |
+| `lab.gantry.home().wait()` | **No**. Z, X, Y at 10 mm/s. Z may go **down** |
 | `lab.gantry.home_axis("Z").wait()` | **No** |
 
-Check which way +Z goes with a small step. Move Z clear first, as its own move. Always
-call `.wait()`.
++Z is up. Raise Z first, as its own move. Always call `.wait()`.
 
 ## Read
 

@@ -1,7 +1,24 @@
 # Rehearse an experiment
 
-You will run your real config and schedule with no hardware, at high speed, and read what
-would have happened.
+A rehearsal is a dry run of your script. You give laguna the same config and schedule with
+`simulate=True`, and it runs the experiment without contacting any hardware. Simulation is
+the means, and rehearsal is what you use it for.
+
+## When it is worth doing
+
+| You want to | Use a rehearsal? |
+|---|---|
+| Find mistakes in a new config, schedule or script, at your desk | **Yes.** This is what it is best at |
+| See the order and timing of a six-hour run in a few minutes | **Yes** |
+| Check that scans will be saved, and where | **Yes** |
+| Practise pause, e-stop and recovery before you need them | **Yes** |
+| Test analysis code on the files that a run produces | **Yes**, but the scans hold made-up surfaces |
+| Learn whether a move is safe, or a target can be reached | **No.** Only fences are checked |
+| Learn whether the pump, weir, cameras or scanner work | **No.** [Bench-test them](bench-test.md) |
+| Predict water levels, flow or bed change | **No.** There is no physics in it |
+
+If you repeat a run that already worked, with the same files, you can skip it. After any
+change to the config, schedule or script, it costs a few minutes and can save a run.
 
 ## 1. Make a copy of the config
 
@@ -13,7 +30,8 @@ If the copy has `gantry.position_checkpoint_file`, delete that line.
 
 !!! danger "A rehearsal overwrites the saved gantry position"
     The simulated gantry writes its own position to that file.
-    `restore_last_position()` would later load it into the real controller.
+    `restore_last_position()` would later load it into the real controller
+    ([#151](https://github.com/ericbarefoot/laguna/issues/151)).
 
 ## 2. Run it
 
