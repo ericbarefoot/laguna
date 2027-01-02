@@ -1,8 +1,12 @@
-"""Flow control: pump discharge and the `qin` and `qaux` inflow valves.
+"""Flow control: pump discharge and the `qin` and `qaux` valves.
 
 `FlowController` defines the interface. `SaflFlowController` implements it for a
 Fuji Frenic variable-frequency drive (VFD) and two on/off valves, both commanded
 over MQTT through the confluence node.
+
+Warning:
+    Many valves in the flow circuit are manual, and laguna cannot see them. Before the
+    pump runs, make sure that the water has an open path. Nothing here checks for it.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ def _parse_hz(raw: Optional[str]) -> float:
 
 
 class FlowController(ABC):
-    """Interface for a pump with two inflow valves.
+    """Interface for a pump and the `qin` and `qaux` valves.
 
     Discharge is always in L/min. The safety verbs follow `laguna.safety`: they
     return a note for the operator instead of raising.
@@ -218,7 +222,7 @@ class SaflFlowController(FlowController, SubsystemLogging):
     Example:
         >>> lab.add("flow")
         >>> lab.connect_all()
-        >>> lab.flow.qin = True
+        >>> lab.flow.qin = True          # if your flow path needs it
         >>> lab.flow.set_flowrate(120.0)
         >>> lab.flow.start()
 
@@ -489,6 +493,9 @@ class SaflFlowController(FlowController, SubsystemLogging):
 
     def start(self) -> bool:
         """Start the pump at the current setpoint.
+
+        Warning:
+            This does not check for an open flow path. Check the manual valves first.
 
         Even if this fails, the pump counts as wanted, so `pause()` followed by
         `resume()` tries to start it again.

@@ -7,9 +7,12 @@ default 10 mm/s that is around 1 mm. The switches are not wired to inputs that t
 controller's own position capture can use.
 
 Warning:
-    Homing ignores fences, because positions mean nothing before it. Clear the
-    path by eye. Start it from `GantryController.home()`, which respects
-    `safe_mode` and halts. Brakes stay released afterwards.
+    Homing ignores fences, because positions mean nothing before it. +Z is up, and Z
+    homes by driving down. Before you start, check by eye that the path of every axis
+    is clear, including below the instruments.
+
+    Start it from `GantryController.home()`, which respects `safe_mode` and halts.
+    Brakes stay released afterwards.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ class AxisHomingConfig:
             switches on this machine read low, and `GantryController.from_config()`
             defaults to False accordingly.
         homing_direction: -1 if the switch is at the negative end, or 1 if it is at
-            the positive end.
+            the positive end. For Z, -1 is down.
         max_travel_mm: Full travel of the axis, in mm. Decides how long to search.
     """
     input_index: int                    # INB index of this axis's home/limit switch
@@ -71,8 +74,8 @@ class HomingConfig:
         timeout_slack_s: Seconds added to that.
         default_timeout_s: Seconds to search if the axis's travel is not known.
         backoff_timeout_s: Seconds allowed for stopping and for short moves.
-        home_order: The axes to home, in order. Z goes first, to get the instruments
-            out of the way before X and Y move.
+        home_order: The axes to home, in order. By default Z goes first, which drives it
+            down, and then X and Y move with Z near its lower end.
         axis_configs: Home switch of each axis. Needed for every axis being homed.
     """
     homing_speed: float = 10.0          # mm/s — slow enough to stop cleanly

@@ -1,4 +1,4 @@
-"""Flow control: the pump drive and the two inflow valves."""
+"""Flow control: the pump drive and the `qin` and `qaux` valves."""
 
 from .controller import FlowController, SaflFlowController
 

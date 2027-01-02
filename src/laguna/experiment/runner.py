@@ -280,7 +280,8 @@ def setup_run(
     Warning:
         Once started, scheduled scans and surveys move the gantry if its
         `safe_mode` is off. Scheduled weir and flow settings move the weir and run
-        the pump.
+        the pump. Check by hand that the pump has an open flow path, because laguna
+        cannot see the manual valves.
 
     Args:
         lab_config: Lab config file.

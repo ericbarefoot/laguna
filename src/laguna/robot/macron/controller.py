@@ -1747,8 +1747,9 @@ class GantryController:
         off. Theta is not homed.
 
         Warning:
-            Fences do not apply. Make sure that the whole path is clear, and watch the
-            gantry.
+            Fences do not apply. Z goes first and drives down, and X and Y then move with Z
+            near its lower end. Make sure that the whole path is clear, including below the
+            instruments, and watch the gantry.
 
         Returns:
             A handle for the move, which is now running. Its `wait()` raises `HomingFailed` if
@@ -1775,7 +1776,8 @@ class GantryController:
         """Home one axis. See `home()`.
 
         Warning:
-            Fences do not apply. Raise Z first if an instrument could hit something.
+            Fences do not apply, and Z homes by driving down. Make sure that the path is
+            clear. Before homing X or Y, raise Z if an instrument could hit something.
 
         Args:
             axis: Name, `Axis` or `AxisHandle`.
