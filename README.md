@@ -1,6 +1,6 @@
 # Laguna
 
-Laguna runs hydraulic flume experiments from Python. You describe your rig in a YAML file and your experiment in a schedule, and one `FlumeLab` object coordinates the gantry, weir, pump, water-level gauge, cameras, rangefinders and laser scanner on a shared clock, with one event log.
+Laguna runs flume experiments from Python. You describe your rig in a YAML file and your experiment in a schedule, and one `FlumeLab` object coordinates the gantry, weir, pump, water-level gauge, cameras, rangefinders and laser scanner on a shared clock, with one event log.
 
 You can learn it with no hardware attached, and rehearse an experiment before the water is on. A rehearsal runs your real script and schedule against pretend devices, so it finds mistakes in your plan. It does not predict what the flume will do. See [when a rehearsal is worth it](docs/getting-started/index.md#when-a-rehearsal-is-worth-it).
 

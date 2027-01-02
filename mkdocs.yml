@@ -1,5 +1,5 @@
 site_name: laguna docs
-site_description: Hydraulic flume lab control framework — manual, guides, tutorials and API reference
+site_description: Flume lab control framework — manual, guides, tutorials and API reference
 docs_dir: docs
 repo_url: https://github.com/ericbarefoot/laguna
 
