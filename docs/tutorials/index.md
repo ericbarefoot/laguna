@@ -11,7 +11,7 @@ Each tutorial teaches one skill and takes 10 to 20 minutes. Do the [quick start]
 | [5. Schedule your own action](05-schedule-your-own-action.md) | Put your own measurement on the clock |
 | [6. From rehearsal to the rig](06-from-rehearsal-to-rig.md) | Take a rehearsed experiment to real hardware |
 
-**Tutorials 1 to 5 run entirely in rehearsal.** Every lab in them is created with `simulate=True`, so you can do them anywhere. Tutorial 6 is the only one that reaches the rig, and it says so before each step that can move something or change the water.
+**Tutorials 1 to 5 run entirely in rehearsal.** Every lab in them is created with `simulate=True`, so you can do them anywhere. [When a rehearsal is worth it](../getting-started/index.md#when-a-rehearsal-is-worth-it) explains what that can and cannot tell you. Tutorial 6 is the only one that reaches the rig, and it says so before each step that can move something or change the water.
 
 For each tutorial, work in an empty folder, save the files it shows under the names it gives, and enter the Python blocks in order in one `python` session.
 

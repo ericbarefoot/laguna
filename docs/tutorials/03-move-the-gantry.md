@@ -23,7 +23,9 @@ frames:
       translation: [52, -18, 0]
 ```
 
-A **fence** is a keep-out zone, in millimetres. This one surrounds a post standing in the flume. The `frames` section says where an instrument sits on the carriage, which you will use at the end.
+**+Z is up.** A larger Z raises the gantry and a smaller Z lowers it towards the bed.
+
+A **fence** is a keep-out zone, in millimetres. This one surrounds a post that stands from Z 0 up to Z 50. The `frames` section says where an instrument sits on the carriage, which you will use at the end.
 
 ```python
 import logging
@@ -113,6 +115,13 @@ You can also ask without moving, and this needs no connection:
 ```python
 problems = lab.gantry.checker.check_ribbon((0, 0, 10), (600, 600, 10))
 print(len(problems), "problem found")
+```
+
+The same path above the post is allowed, because +Z is up:
+
+```python
+problems = lab.gantry.checker.check_ribbon((0, 0, 60), (600, 600, 60))
+print(len(problems), "problems found")
 ```
 
 !!! warning "Fences check the position you command, not the whole machine"

@@ -121,6 +121,17 @@ print(lab.gantry.get_position())
 
 Measure it. It should have gone 10 mm, in the direction you expected. If either is wrong, lock the gantry with `lab.gantry.set_safe_mode(True)` and correct the config.
 
+Check Z the same way. +Z is up, so this raises it:
+
+```python
+# needs the rig: THE GANTRY MOVES UP
+z = lab.gantry.get_position()[2]
+lab.move_to(Z=z + 5, speed=5).wait()
+print(lab.gantry.get_position())
+```
+
+Look above it first. Only lower Z once you have seen it rise.
+
 ## 6. Try the water
 
 !!! danger "The weir, pump and valves have no safe mode"

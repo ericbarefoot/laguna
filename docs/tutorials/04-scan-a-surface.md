@@ -28,6 +28,8 @@ frames:
       translation: [0, 0, -325]
 ```
 
++Z is up, so the `-325` under `frames` says the scanner measures 325 mm below the point you command. To measure the bed at Z 0, the gantry goes to Z 325.
+
 The Gocator measures one line at a time, and the gantry's travel turns lines into a surface. The spacing between lines is speed divided by frame rate, here 20 / 140 = 0.14 mm. Laguna uses `travel_speed_mm_s` to work out that spacing, so it must match the speed you really scan at, or the surface comes out stretched.
 
 ```python
