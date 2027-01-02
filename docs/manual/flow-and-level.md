@@ -16,9 +16,13 @@ MQTT through one node, so a network fault can affect them together.
 ## Set the flow by hand
 
 ```python
-lab.flow.qin = True          # if your circuit uses this valve
-lab.flow.set_flowrate(12.0)  # L/min; does not start the pump
-lab.flow.start()
+ALLOW_ACTUATION = False  # change to True after walking the water circuit
+
+if ALLOW_ACTUATION:
+    lab.flow.qin = True  # if your circuit uses this valve
+    # set_flowrate() takes L/min and does not start the pump
+    if not (lab.flow.set_flowrate(12.0) and lab.flow.start()):
+        print("The drive did not answer. Check the pump")
 ```
 
 - `set_flowrate()` and `start()` return `False` if the drive did not answer. They do not
@@ -74,7 +78,9 @@ Whether a pause closes the valves cannot be configured
 ## Weir
 
 ```python
-if lab.weir.go_to_elevation(85.0):
+ALLOW_MOTION = False  # change to True when the weir is clear
+
+if ALLOW_MOTION and lab.weir.go_to_elevation(85.0):
     lab.weir.wait_for_move(timeout=60)
 print(lab.weir.get_elevation())
 ```
