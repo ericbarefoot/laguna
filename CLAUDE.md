@@ -85,7 +85,7 @@ The docs were restarted from scratch. The old pages exist only on the
 only to check the specific fact a comment cites; don't use the old pages as
 a source or a model when writing new docs. Write from the code instead.
 
-`docs/` is an MkDocs site: every page needs a line in `mkdocs.yml`'s `nav:`,
+`docs/` is a Zensical site: every page needs a line in `mkdocs.yml`'s `nav:`,
 and `make docs-build` fails on a page that has none.
 
 ## Comments and docstrings

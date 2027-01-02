@@ -110,7 +110,7 @@ experiment_events.csv
 experiment_events_simulated.csv
 .claude/
 
-# MkDocs build output (generated via `mkdocs build`, see mkdocs.yml)
+# Docs build output (generated via `make docs-build`, see mkdocs.yml)
 site/
 
 # Jupyter autosave checkpoints

@@ -25,10 +25,10 @@ scheduler and one event log.
 ## Work on this site
 
 ```bash
-make docs-install   # install MkDocs and its plugins
+make docs-install   # install Zensical and mkdocstrings
 make docs-serve     # live preview at http://127.0.0.1:8000
 make docs-build     # strict build into site/
 ```
 
 Every page needs a line in the `nav:` section of `mkdocs.yml`. The strict build fails on
-a page that has none.
+a page that has none. [Zensical](https://zensical.org) builds the site and reads `mkdocs.yml`.
