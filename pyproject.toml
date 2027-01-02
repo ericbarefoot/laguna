@@ -61,8 +61,7 @@ dslr = [
     "gphoto2>=2.5",
 ]
 docs = [
-    "mkdocs>=1.6",
-    "mkdocs-material>=9.5",
+    "zensical>=0.1.9",
     "mkdocstrings[python]>=0.25",
 ]
 storage = [
