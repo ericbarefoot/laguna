@@ -2,15 +2,11 @@
 
 Every subsystem answers the same four verbs, described by `Quiescible`:
 
-===========  ==============================================================
-Verb         Meaning
-===========  ==============================================================
-`pause()`    Hold in a resumable state. A scan in progress is discarded and a
-             move in progress is cancelled. `resume()` repeats neither.
-`resume()`   Undo a `pause()`. It does not undo a `stop()` or an `estop()`.
-`stop()`     End the activity in an orderly way. It is not resumable.
-`estop()`    Make safe now, whatever the cost to the data being collected.
-===========  ==============================================================
+- `pause()`: hold in a resumable state. A scan in progress is discarded and a
+  move in progress is cancelled. `resume()` repeats neither.
+- `resume()`: undo a `pause()`. It does not undo a `stop()` or an `estop()`.
+- `stop()`: end the activity in an orderly way. It is not resumable.
+- `estop()`: make safe now, whatever the cost to the data being collected.
 
 Each verb returns None when it did everything asked of it, and otherwise a
 short note for the operator, such as data that was discarded or a pump that

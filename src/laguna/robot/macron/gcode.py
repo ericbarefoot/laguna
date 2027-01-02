@@ -5,20 +5,16 @@
 
 Supported codes. Any other G or M code is an error.
 
-=============  ============================================================
-Code           Meaning
-=============  ============================================================
-`G0`, `G1`     Straight move to `X`, `Y`, `Z` (mm) and `A` (Theta) at feed
-               rate `F` (mm/min). Both are the same. `F` stays in force.
-`G2`, `G3`     Clockwise or counterclockwise arc in X and Y, with the center
-               at offsets `I` and `J` from the start, or with radius `R`.
-`G4`           Wait for `P` milliseconds or `S` seconds.
-`G21`          Millimetres. This is always the case. `G20` is refused.
-`G28`          Home all axes. Axis words are not used.
-`G90`, `G91`   Absolute (the default) or relative positions.
-`M0`, `M1`     Ask for confirmation, if the executor was given a callback.
-`M114`         Accepted and does nothing.
-=============  ============================================================
+- `G0`, `G1`: straight move to `X`, `Y`, `Z` (mm) and `A` (Theta) at feed rate
+  `F` (mm/min). Both are the same. `F` stays in force.
+- `G2`, `G3`: clockwise or counterclockwise arc in X and Y, with the center at
+  offsets `I` and `J` from the start, or with radius `R`.
+- `G4`: wait for `P` milliseconds or `S` seconds.
+- `G21`: millimetres. This is always the case. `G20` is refused.
+- `G28`: home all axes. Axis words are not used.
+- `G90`, `G91`: absolute (the default) or relative positions.
+- `M0`, `M1`: ask for confirmation, if the executor was given a callback.
+- `M114`: accepted and does nothing.
 
 Warning:
     Put one G or M code on each line. Only the last G on a line is used, so
