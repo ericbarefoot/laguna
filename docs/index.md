@@ -1,6 +1,6 @@
 # laguna
 
-Control software for hydraulic flume experiments. `FlumeLab` runs the gantry, weir,
+Control software for flume experiments. `FlumeLab` runs the gantry, weir,
 gauge, pump and valves, cameras, rangefinders and laser scanner on one clock, one
 scheduler and one event log.
 
