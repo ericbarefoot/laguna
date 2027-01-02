@@ -704,10 +704,10 @@ def run_blocking(lab: FlumeLab, duration: float) -> None:
 
     | Signal | Effect |
     | --- | --- |
-    | Ctrl+C | Pause. A second Ctrl+C ends the run. |
+    | Ctrl+C | Pause. A second Ctrl+C disconnects and exits, and sends no further stop. |
     | `kill -USR1 <pid>` | Pause. |
     | `kill -USR2 <pid>` | Resume. |
-    | `kill <pid>` | End the run. |
+    | `kill <pid>` | Disconnect and exit, without stopping the pump. |
 
     The process ID is printed, and stored in `.experiment.pid` during the run. A
     paused run waits for `USR2`, whatever paused it.
@@ -715,6 +715,11 @@ def run_blocking(lab: FlumeLab, duration: float) -> None:
     Warning:
         Resuming continues the schedule, which can move the gantry and start the
         pump.
+
+    Warning:
+        Disconnecting is not stopping. After `kill <pid>` a running pump keeps
+        running, and after either kind of exit open valves stay open. Neither exit
+        calls `FlumeLab.end_run()`. A run that reaches `duration` does.
 
     Args:
         lab: Lab from `setup_run()`.

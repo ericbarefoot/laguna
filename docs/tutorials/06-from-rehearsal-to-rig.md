@@ -140,16 +140,22 @@ Look above it first. Only lower Z once you have seen it rise.
 ## 6. Try the water
 
 !!! danger "The weir, pump and valves have no safe mode"
-    Each line below acts at once. Laguna cannot see the manual valves, and does not check that the water has somewhere to go. Walk the circuit first, and make sure there is water for the pump and that it will not run against closed valves.
+    Each block below has a switch that is `False`. Once you change it to `True`, its lines act at once. Laguna cannot see the manual valves, and does not check that the water has somewhere to go. Walk the circuit first, and make sure there is water for the pump and that it will not run against closed valves.
 
 ```python
 # needs the rig: THE WEIR MOVES
+ALLOW_MOTION = False    # change to True when the weir is clear
+
 here = lab.weir.get_elevation()
 print("weir at", here)
 assert here == here, "no reading yet: try again"     # nan is never equal to itself
-lab.weir.enable()
-lab.weir.go_to_elevation(here + 5)
-lab.weir.wait_for_move()
+if ALLOW_MOTION:
+    lab.weir.enable()
+    if lab.weir.go_to_elevation(here + 5):
+        lab.weir.wait_for_move()
+    else:
+        print("The weir did not accept the move")
+    print("weir at", lab.weir.get_elevation())
 ```
 
 The check stops you moving from an unknown height. If it fails, no reading has arrived yet, so wait a few seconds and run the block again.
@@ -161,13 +167,22 @@ The check stops you moving from an unknown height. If it fails, no reading has a
 # needs the rig: THE PUMP STARTS
 import time
 
-lab.flow.qin = True             # if your circuit uses this valve
-lab.flow.set_flowrate(2.0)      # a low flow within your calibration
-lab.flow.start()
-time.sleep(10)
-lab.end_run(reason="bench test finished")   # stops the pump, then closes qin and qaux
-lab.disconnect_all()
+ALLOW_ACTUATION = False     # change to True after walking the water circuit
+
+if ALLOW_ACTUATION:
+    try:
+        lab.flow.qin = True     # if your circuit uses this valve
+        # 2 L/min: use a low flow within your calibration
+        if lab.flow.set_flowrate(2.0) and lab.flow.start():
+            time.sleep(10)
+        else:
+            print("The drive did not answer. Check the pump")
+    finally:
+        lab.end_run(reason="bench test finished")   # stops the pump, then closes qin and qaux
+        lab.disconnect_all()
 ```
+
+The `finally` part runs even if you interrupt the wait, so the pump is still told to stop.
 
 Measure the flow while it runs. `get_flowrate()` tells you what you asked for, not what is flowing.
 
