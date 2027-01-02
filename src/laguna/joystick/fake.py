@@ -1,7 +1,6 @@
-"""Scripted pendant for tests and simulation.
+"""Scripted pendant for tests and rehearsals.
 
-It builds real input reports and runs them through the real decoder, so a
-rehearsal exercises the same parsing as the hardware does.
+Uses the real decoder, so the parsing is tested as well.
 """
 
 from __future__ import annotations
@@ -18,10 +17,21 @@ _AXIS_OFF = 0x06
 
 
 class FakePendant:
-    """A pendant driven by method calls instead of hands."""
+    """Pendant whose knobs and buttons are worked by method calls.
+
+    Attributes:
+        displays: Every screen update, as (mode, coordinates, numbered, feed).
+        is_open: Whether it is connected to the program.
+
+    Example:
+        >>> pendant = FakePendant()
+        >>> pendant.connect()
+        >>> pendant.turn_axis_knob("X")
+        >>> pendant.turn_wheel(1)
+    """
 
     def __init__(self) -> None:
-        """Start with the axis knob OFF and the speed knob at its first position."""
+        """Create a closed pendant with the axis knob off and the speed knob at 2%."""
         self._decoder = ReportDecoder()
         self._queue: deque[Event] = deque()  # scripted on one thread, polled on another
         self._axis_code = _AXIS_OFF
@@ -33,22 +43,29 @@ class FakePendant:
 
     @property
     def connected(self) -> bool:
-        """True once a report has arrived and no loss has been seen since."""
+        """Whether the pendant has reported and has not been lost since."""
         return self._decoder.connected
 
     def connect(self) -> None:
-        """Open the fake and report the current knob state."""
+        """Open the pendant and send a first report."""
         self.is_open = True
         self._report()
 
     def disconnect(self) -> None:
-        """Close the fake and forget pendant state."""
+        """Close the pendant and forget any waiting input."""
         self.is_open = False
         self._decoder = ReportDecoder()
         self._queue.clear()
 
     def read(self, timeout_s: float = 0.0) -> list[Event]:
-        """Return queued events, or wait ``timeout_s`` and return nothing."""
+        """Return the scripted events that have not been read yet.
+
+        Args:
+            timeout_s: Time to sleep if there are none, in seconds.
+
+        Returns:
+            Events in order.
+        """
         events = []
         while self._queue:
             events.append(self._queue.popleft())
@@ -63,7 +80,20 @@ class FakePendant:
         numbered: bool = False,
         feed: int = 0,
     ) -> bool:
-        """Record a display update."""
+        """Record a screen update.
+
+        Args:
+            mode: Mode label.
+            coordinates: Three values.
+            numbered: Whether the rows are named X1, Y1 and Z1.
+            feed: Whole number for the feed rate screen.
+
+        Returns:
+            False if the pendant is closed.
+
+        Raises:
+            ValueError: If the real pendant could not show the coordinates.
+        """
         encode_display(mode, coordinates, numbered, feed)  # reject what the real driver rejects
         if not self.is_open:
             return False
@@ -71,40 +101,66 @@ class FakePendant:
         return True
 
     def turn_axis_knob(self, axis: str | None) -> None:
-        """Set the axis knob to "X", "Y", "Z", "A" or None (OFF)."""
+        """Turn the axis knob.
+
+        Args:
+            axis: `"X"`, `"Y"`, `"Z"`, `"A"`, or None for off.
+        """
         self._axis_code = _AXIS_OFF if axis is None else _AXIS_TO_CODE[axis]
         self._report()
 
     def turn_speed_knob(self, speed: SpeedKnob) -> None:
-        """Set the speed knob."""
+        """Turn the speed knob.
+
+        Args:
+            speed: New position.
+        """
         self._speed_code = int(speed)
         self._report()
 
     def turn_wheel(self, ticks: int) -> None:
-        """Send one report carrying ``ticks`` detents (-128 to 127)."""
+        """Turn the handwheel.
+
+        Args:
+            ticks: Number of clicks, from -128 to 127.
+        """
         self._report(ticks)
 
     def press(self, button: Button) -> None:
-        """Hold a button down (the pendant reports at most two)."""
+        """Press a button and hold it.
+
+        Only the last two pressed buttons are held, because a report has room for two.
+
+        Args:
+            button: The button.
+        """
         self._held = (self._held + [button])[-2:]
         self._report()
 
     def release(self, button: Button) -> None:
-        """Let a held button up."""
+        """Let go of a button.
+
+        Args:
+            button: The button.
+        """
         self._held = [b for b in self._held if b != button]
         self._report()
 
     def power_off(self) -> None:
-        """Send the all-zero report of a switch-off or battery removal."""
+        """Switch the pendant off, as the receiver would report it."""
         self._held = []
         self.feed(bytes([INPUT_REPORT_ID, 0x10, 0, 0, 0, 0, 0, 0x10]))
 
     def fail_read(self) -> None:
-        """Behave as if the receiver was unplugged."""
+        """Lose the receiver."""
         self._queue.extend(self._decoder.lose(DisconnectReason.READ_ERROR, "scripted"))
 
     def feed(self, report: bytes) -> None:
-        """Inject a raw input report, for replaying captures."""
+        """Send a raw input report.
+
+        Args:
+            report: The 8 bytes.
+        """
         self._queue.extend(self._decoder.feed(report))
 
     def _report(self, ticks: int = 0) -> None:

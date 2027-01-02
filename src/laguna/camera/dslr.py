@@ -1,17 +1,4 @@
-"""DSLR camera subsystem: any number of Canon EOS bodies, bound by serial.
-
-Wraps laguna.camera.canon (vendored from dualcam-timelapse, see that
-module's docstring) as a FlumeLab subsystem. Each configured camera is found
-by its body serial on every connect and resume — never by a remembered USB
-port — and refuses to connect unless its pre-flight passes.
-
-**A failed capture is a stop-and-fix event.** capture_all() never retries:
-a frame missed at time t can't be retaken at t + 5 s and still mean the same
-thing. It reports each camera's outcome, and laguna.experiment.runner
-escalates any failure to a lab-wide pause so a human looks before more is
-lost. Card copies of a shot whose download failed are kept, and the event
-log names them, so the image itself is usually recoverable from the card.
-"""
+"""Canon DSLRs as one laguna subsystem."""
 
 import logging
 import threading
@@ -35,21 +22,34 @@ DEFAULT_OUTPUT_DIR_TEMPLATE = "./captures/{name}"
 
 
 def default_output_dir(name: str) -> str:
-    """Default output directory for the camera called ``name``."""
+    """Return the folder for a camera that has none configured.
+
+    Args:
+        name: Camera name.
+
+    Returns:
+        The folder, relative to the working directory.
+    """
     return DEFAULT_OUTPUT_DIR_TEMPLATE.format(name=name)
 
 
 class DslrCameraSubsystem(SubsystemLogging):
-    """Canon DSLRs captured in parallel on one trigger.
+    """Set of Canon DSLRs that are triggered together.
 
-    Note: gphoto2 and libgphoto2 are Linux-specific; install the ``dslr``
-    extra (``pip install laguna[dslr]``).
+    Each trigger is tried once. A frame that fails is recorded as
+    `capture_failed` in the event log and is not taken again later, because the
+    moment has passed.
 
-    Example::
+    Example:
+        >>> lab.add("dslr_cameras")
+        >>> lab.connect_all()
+        >>> records = lab.dslr_cameras.capture_all()
 
-        lab.add("dslr_cameras")      # from the config's dslr_cameras: section
-        lab.connect_all()
-        records = lab.dslr_cameras.capture_all()
+    Attributes:
+        subsystem_name: `"dslr_cameras"`.
+        cameras: `CanonDslr` by name. Empty when simulated.
+        log_level: Level of the operational log for this subsystem.
+        event_log_verbosity: Least severe level written to the event log.
     """
 
     subsystem_name = "dslr_cameras"
@@ -63,29 +63,22 @@ class DslrCameraSubsystem(SubsystemLogging):
         event_log_verbosity: str = "INFO",
         simulated: bool = False,
     ) -> None:
-        """Initialize from per-camera config mappings.
+        """Configure the cameras without connecting.
 
         Args:
-            cameras: ``{name: {serial, exposure, output_dir, imageformat?,
-                device?}}``. ``serial`` and ``exposure`` are required unless
-                simulated.
-            card_reserve_shots: Default free-card reserve for every camera;
-                a camera's own ``card_reserve_shots`` overrides it.
-            capture_target: For every camera: ``"card"`` keeps a backup
-                copy on the memory card, ``"ram"`` is for bodies with no card
-                (the download is then the only copy). Section-wide only —
-                libgphoto2 holds one target for the whole host; see
-                laguna.camera.canon.CAPTURE_TARGETS.
-            log_level: Logging level; see laguna.subsystem_logging.
-            event_log_verbosity: Event log verbosity; see
-                laguna.subsystem_logging.
-            simulated: Skip gphoto2/USB entirely — connect()/capture_all()
-                succeed without touching real cameras, returning placeholder
-                filenames instead of real images.
+            cameras: Settings by camera name. Each needs `serial` and `exposure`, and
+                can have `output_dir`, `imageformat`, `device` and
+                `card_reserve_shots`.
+            card_reserve_shots: Free space to keep on each card, in shots.
+            capture_target: `"card"` or `"ram"`, for all cameras.
+            log_level: Level of the operational log.
+            event_log_verbosity: Least severe level written to the event log.
+            simulated: If True, touch no camera and return names of files that do not
+                exist.
 
         Raises:
-            ValueError: If a real (non-simulated) camera lacks serial or a
-                complete exposure, or sets its own ``capture_target``.
+            ValueError: If a camera has no serial or an incomplete exposure, or sets
+                its own `capture_target`.
         """
         self.log_level = log_level
         self.event_log_verbosity = event_log_verbosity
@@ -138,14 +131,18 @@ class DslrCameraSubsystem(SubsystemLogging):
 
     @classmethod
     def from_config(cls, config: "Config") -> "DslrCameraSubsystem":
-        """Build from the lab's Config: its ``dslr_cameras:`` section.
+        """Build the subsystem from the lab config.
 
-        Relative ``output_dir`` values resolve against the config file's
-        directory, so a config means the same thing from any working dir.
+        Relative output folders are resolved from the folder of the config file.
+
+        Args:
+            config: Lab config with a `dslr_cameras` section, loaded from a file.
+
+        Returns:
+            An unconnected subsystem.
 
         Raises:
-            ValueError: If config.config_file is None — there is no YAML
-                location to resolve relative paths against.
+            ValueError: If the config has no file, or if a camera is invalid.
         """
         dslr_cfg = config.get("dslr_cameras")
         if config.config_file is None:
@@ -175,16 +172,12 @@ class DslrCameraSubsystem(SubsystemLogging):
 
     @property
     def camera_names(self) -> List[str]:
-        """Configured camera names, in config order."""
+        """Names of the configured cameras."""
         return list(self._camera_names)
 
     @property
     def output_dirs(self) -> Mapping[str, Path]:
-        """Where each camera's files go, read live from the cameras (read-only).
-
-        Changing a camera's ``output_dir`` is reflected here. A simulated
-        subsystem has no camera objects, so its stand-in directories are shown.
-        """
+        """Output folder of each camera, as a read-only mapping."""
         return MappingProxyType(
             {
                 name: (
@@ -197,10 +190,12 @@ class DslrCameraSubsystem(SubsystemLogging):
         )
 
     def set_output_root(self, root: Path) -> None:
-        """Send files to ``root/<camera name>`` (run directories).
+        """Send each camera's files to a folder under a new root.
 
-        Only for cameras with no ``output_dir`` of their own: an explicit
-        one (a separate drive, say) is a deliberate choice and wins.
+        Cameras with a configured `output_dir` keep it.
+
+        Args:
+            root: Folder that gets one subfolder for each camera.
         """
         root = Path(root)
         for name in self._camera_names:
@@ -218,13 +213,13 @@ class DslrCameraSubsystem(SubsystemLogging):
     # ------------------------------------------------------------------
 
     def connect(self) -> bool:
-        """Bind every configured camera by serial and run its pre-flight.
+        """Connect and check every camera.
 
-        All-or-nothing: a run with a camera missing is not the run that was
-        planned, so one failure leaves every camera disconnected.
+        First makes the desktop release any camera that it has mounted. If one camera
+        fails, all are disconnected.
 
         Returns:
-            True when every camera is connected and passed pre-flight.
+            True if every camera is ready. Otherwise the reasons are logged.
         """
         if self._simulated:
             self._is_connected = True
@@ -261,7 +256,10 @@ class DslrCameraSubsystem(SubsystemLogging):
         return problems
 
     def disconnect(self) -> None:
-        """Close every camera's PTP session. Never raises."""
+        """Close every camera. Never raises.
+
+        Do not call this during a capture. `stop()` handles that case.
+        """
         for cam in self.cameras.values():
             cam.disconnect()
         self._is_connected = False
@@ -279,13 +277,22 @@ class DslrCameraSubsystem(SubsystemLogging):
     # deferred to the end of the in-flight capture.
 
     def pause(self) -> Optional[str]:
-        """Return at once; cameras stay connected. Never blocks."""
+        """Leave any capture to finish. Never waits.
+
+        Returns:
+            A note if a capture is in progress, otherwise None.
+        """
         if self._lock.locked():
             return "a DSLR capture was in flight; it will finish (or fail) on its own"
         return None
 
     def resume(self) -> Optional[str]:
-        """Re-bind every camera by serial and re-run its pre-flight."""
+        """Reconnect every camera and check it again.
+
+        Returns:
+            A note if a capture is still in progress or a camera failed, otherwise
+            None.
+        """
         if self._simulated:
             return None
         if not self._lock.acquire(timeout=0):
@@ -300,11 +307,23 @@ class DslrCameraSubsystem(SubsystemLogging):
         return None
 
     def stop(self) -> Optional[str]:
-        """Disconnect now, or as soon as the in-flight capture ends. Never blocks."""
+        """Disconnect the cameras. Never waits or raises.
+
+        If a capture is in progress, they disconnect when it ends.
+
+        Returns:
+            A note if a capture is in progress or something failed, otherwise None.
+        """
         return self._halt()
 
     def estop(self) -> Optional[str]:
-        """Same as stop(): there is no harder halt for a camera. Never raises or blocks."""
+        """Disconnect the cameras. Never waits or raises.
+
+        If a capture is in progress, they disconnect when it ends.
+
+        Returns:
+            A note if a capture is in progress or something failed, otherwise None.
+        """
         return self._halt()
 
     def _halt(self) -> Optional[str]:
@@ -325,16 +344,16 @@ class DslrCameraSubsystem(SubsystemLogging):
     # ------------------------------------------------------------------
 
     def capture_all(self, runtime_s: Optional[float] = None) -> Dict[str, CaptureRecord]:
-        """Fire every camera at once and wait for every download.
+        """Trigger every camera at once and wait for the downloads.
+
+        If the previous capture is still running, this one is reported as missed.
 
         Args:
-            runtime_s: Experiment runtime of this trigger, embedded in the
-                filenames. Defaults to the attached clock's elapsed time.
+            runtime_s: Experiment time for the file names, in seconds. Defaults to the
+                lab clock.
 
         Returns:
-            ``{camera name: CaptureRecord}`` for every configured camera.
-            A record with ``ok`` False means data was missed; the caller
-            decides whether to escalate (the runner always does).
+            One record for each camera. Check `ok` on each.
         """
         if runtime_s is None and self._clock is not None:
             runtime_s = self._clock.elapsed()
@@ -400,7 +419,12 @@ class DslrCameraSubsystem(SubsystemLogging):
                                camera=name, reason=record.error, card_files=card)
 
     def get_status(self) -> Dict[str, Any]:
-        """Return a status snapshot. Reads nothing from the cameras."""
+        """Report the connection state.
+
+        Returns:
+            Dict with `is_connected`, `simulated` and, for each camera, its `serial`,
+            `port` and `connected`.
+        """
         return {
             "subsystem": self.subsystem_name,
             "is_connected": self._is_connected,

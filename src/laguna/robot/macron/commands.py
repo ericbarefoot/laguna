@@ -1,29 +1,26 @@
-"""Typed ASCII command interface for the Snap2Motion MMC/OEM controller.
+"""Typed wrapper around the Macron SnapMotion controller's ASCII commands.
 
-Command token format (verified against the vendor's shipped ASCII-interpreter
-source, extracted from the compiled help/reference DSM, and independently
-against hardware-tested code already deployed on the lab's bridge Pi):
+`MMCCommands` turns method calls into command strings and converts between real
+millimetres and the controller's own units. `AxisHandle` offers the harmless part
+of it for one axis.
 
-  Single-axis: A<N> CMD [params...]   e.g. "A1 ACP" to read axis 1 position
-  Group:       C<N> CMD [params...]   e.g. "C1 BMT 100.0 200.0 5.0"
-  Global:      CMD [params...]        e.g. "INB 3" to read input bit 3
+Commands look like `A1 SPD 20` for one axis, `C1 BMT 10 20` for a coordinated
+group, or `INB 3` for the controller itself.
 
-Whitespace between the axis/group prefix and the command, and between
-parameters, is optional (the firmware's tokenizer recognizes a fixed
-grammar rather than splitting on delimiters) — this module always emits a
-single space for readability.
+The machine has two controller nodes that share one command link. X (1) and Y (2)
+are on the commander. Z (5) and Theta (6) are on the responder. Slots 3, 4, 7 and 8
+hold only encoders and cannot be moved.
 
-Positions and velocities are in whatever user units the controller is
-configured for. If CountsPerUserUnit is set to the correct belt-pitch
-conversion on the controller, commands are effectively in mm and mm/s.
+Warning:
+    Nothing in this module checks fences, `safe_mode` or the halt state. Move the
+    gantry through `GantryController`.
 
-This machine has 8 physical axis slots split across two PLC nodes,
-addressed transparently through the same grammar:
-  - Commander (local controller), slots 1-4: X(1), Y(2), encoder(3), encoder(4)
-  - Responder (second networked PLC node), slots 5-8: Z(5), Theta(6), encoder(7), encoder(8)
-Axes 3/4/7/8 are internal encoder-only slots, not exposed/commandable motion
-axes — confirmed via the vendor's developers and live hardware queries — so
-this module does not model them as Axis objects or send A3/A4/A7/A8 commands.
+Three things this controller cannot tolerate, and that the code works around:
+
+- Asking often whether a group move has finished makes it stop answering. All
+  waiting goes through `poll_until_move_finished()`, which asks rarely.
+- The `ENA` command crashes the responder node, so it is refused for every axis.
+- Blocking move commands hold the link until the move ends, so they are refused.
 """
 
 from __future__ import annotations
@@ -93,29 +90,30 @@ TIMEOUT_MARGIN = 1.2
 
 
 def resolve_timeout_s(predicted_s: float, timeout_s: Optional[float]) -> float:
-    """The effective timeout_s poll_until_move_finished will use.
+    """Decide how long to wait for a move.
 
-    Same formula it applies internally when `timeout_s` is None — exposed
-    so callers that report the actual value in a timeout message (once
-    `timeout_s` may itself be None, standing for "use the default") don't
-    have to duplicate the formula.
+    Args:
+        predicted_s: How long the move should take, in seconds.
+        timeout_s: An explicit timeout, or None.
+
+    Returns:
+        `timeout_s` if given. Otherwise the prediction plus a margin of 20%, and at
+        least 10 s.
     """
     return timeout_s if timeout_s is not None else max(MIN_TIMEOUT_S, predicted_s * TIMEOUT_MARGIN)
 
 
 def predicted_move_s(distance: float, speed: Optional[float]) -> float:
-    """Nominal duration of a move, for sparse move-completion polling.
+    """Estimate how long a move takes, ignoring acceleration.
 
-    Deliberately ignores accel/decel ramps, which only make the real move
-    take *longer* than this — combined with PREDICTED_SLEEP_FRACTION being
-    below 1.0, that keeps the first poll safely before completion rather
-    than after it. Returns 0.0 when the speed is unknown or non-positive
-    (e.g. a G-code program that never specified an F word, so the
-    controller is using whatever SPD it already had), which just means
-    polling starts immediately — still at the sparse interval.
+    Real moves take longer than this.
 
-    Units only have to be consistent between the two arguments (mm and
-    mm/s, or degrees and degrees/s for Theta).
+    Args:
+        distance: Distance to travel, in mm. The sign does not matter.
+        speed: Speed, in mm/s, or None if unknown.
+
+    Returns:
+        The estimate in seconds, or 0 if the speed is unknown or not positive.
     """
     if not speed or speed <= 0:
         return 0.0
@@ -123,20 +121,16 @@ def predicted_move_s(distance: float, speed: Optional[float]) -> float:
 
 
 def ramp_distance_mm(feed_rate_mm_s: Optional[float], accel_mm_s2: Optional[float]) -> float:
-    """Distance covered while accelerating from rest to feed_rate_mm_s.
+    """Distance needed to reach a speed from standstill.
 
-    v^2 / (2a) — the complement to ``predicted_move_s``'s deliberate
-    omission of ramp time: this is exactly the distance that omission
-    ignores. Used to plan a lead-in so a trigger fired after a fixed delay
-    (or once ``poll_until_move_finished`` reports constant velocity) lands
-    where the caller actually meant it to, not partway into the ramp.
+    Use it to add a run-up, so that a scan begins at constant speed.
 
-    Returns 0.0 when either input is unknown or non-positive, so a caller
-    with no accel figure gets "no lead-in needed" rather than a
-    ZeroDivisionError.
+    Args:
+        feed_rate_mm_s: Speed to reach, in mm/s.
+        accel_mm_s2: Acceleration, in mm/s².
 
-    Units only have to be consistent between the two arguments (mm/s and
-    mm/s^2).
+    Returns:
+        The distance in mm, or 0 if either value is missing or not positive.
     """
     if not feed_rate_mm_s or feed_rate_mm_s <= 0 or not accel_mm_s2 or accel_mm_s2 <= 0:
         return 0.0
@@ -144,9 +138,14 @@ def ramp_distance_mm(feed_rate_mm_s: Optional[float], accel_mm_s2: Optional[floa
 
 
 def ramp_time_s(feed_rate_mm_s: Optional[float], accel_mm_s2: Optional[float]) -> float:
-    """Time to accelerate from rest to feed_rate_mm_s. v / a.
+    """Time needed to reach a speed from standstill.
 
-    See :func:`ramp_distance_mm` — same inputs, same zero-guard behavior.
+    Args:
+        feed_rate_mm_s: Speed to reach, in mm/s.
+        accel_mm_s2: Acceleration, in mm/s².
+
+    Returns:
+        The time in seconds, or 0 if either value is missing or not positive.
     """
     if not feed_rate_mm_s or feed_rate_mm_s <= 0 or not accel_mm_s2 or accel_mm_s2 <= 0:
         return 0.0
@@ -159,35 +158,23 @@ def poll_until_move_finished(
     timeout_s: Optional[float] = None,
     check_halt: Optional[Callable[[], None]] = None,
 ) -> bool:
-    """Wait for a move to finish, querying the controller as little as possible.
+    """Wait for a move, asking the controller as rarely as possible.
 
-    Sleeps through PREDICTED_SLEEP_FRACTION of `predicted_s` before the
-    first `is_finished()` call, then polls every SPARSE_POLL_INTERVAL_S.
-    See this module's "Move-completion polling" note for why the tight
-    polling this replaces is actively harmful on this hardware — this
-    default-timeout scaling changes only how far out the deadline sits,
-    never that sparse shape.
+    Sleeps through most of the predicted time, then asks every 0.5 s. Do not replace
+    this with a tight loop: frequent queries during a group move make this controller
+    stop answering.
 
     Args:
-        is_finished: Callable returning True once the move has completed —
-            typically MMCCommands.move_is_finished/group_move_is_finished
-            bound to an axis (each call is one MIF query on the wire).
-        predicted_s: Expected move duration in seconds, if known (distance
-            / speed at the call site). 0.0 means "no idea" — polling then
-            starts immediately, still at the sparse interval.
-        timeout_s: Give up after this long. The initial predicted sleep
-            counts against it, and is clamped so it can never overshoot it.
-            Defaults to `max(MIN_TIMEOUT_S, predicted_s * TIMEOUT_MARGIN)`
-            when omitted — see those constants above for why.
-        check_halt: Called between sleeps; raises (``MotionHalted``) to
-            abandon the wait as soon as a pause/stop/estop fires, rather
-            than sleeping out the rest of a long predicted duration. Never
-            queries the controller, so it doesn't change the sparse shape.
+        is_finished: Returns True once the move is over. Each call sends one query.
+        predicted_s: How long the move should take, in seconds. With 0, the first
+            query is sent at once.
+        timeout_s: Seconds to wait in total. None derives it from `predicted_s`.
+        check_halt: Called often while waiting, without using the link. It raises
+            to abandon the wait when the gantry is halted.
 
     Returns:
-        True if the move finished, False if `timeout_s` elapsed first. The
-        caller decides what a timeout means (abort and raise, or warn and
-        continue) — see the call sites in gcode.py/homing.py/controller.py.
+        True if the move finished, or False if the wait timed out. A timed-out move
+        may still be running.
     """
     timeout_s = resolve_timeout_s(predicted_s, timeout_s)
     deadline = time.monotonic() + timeout_s
@@ -209,6 +196,12 @@ _HALT_CHECK_INTERVAL_S = 0.05
 
 
 def _sleep_checking_halt(duration: float, check_halt: Optional[Callable[[], None]]) -> None:
+    """Sleep, calling a halt check every 50 ms.
+
+    Args:
+        duration: Seconds to sleep.
+        check_halt: Called repeatedly, and raises to end the sleep. None just sleeps.
+    """
     if duration <= 0:
         return
     if check_halt is None:
@@ -229,12 +222,17 @@ def _sleep_checking_halt(duration: float, check_halt: Optional[Callable[[], None
 
 @dataclass(frozen=True)
 class Axis:
-    """Maps a named axis to its firmware axis index (1-based)."""
+    """One motion axis of the gantry. Axes with equal fields compare equal.
+
+    Attributes:
+        name: Axis name: `"X"`, `"Y"`, `"Z"` or `"Theta"`.
+        index: The controller's number for the axis, starting at 1.
+    """
     name: str
     index: int
 
     def token(self) -> str:
-        """Return the ASCII axis prefix token (e.g. 'A1')."""
+        """Return the axis prefix used in commands, such as `"A1"`."""
         return AXIS_TOKEN_FMT.format(n=self.index)
 
 
@@ -260,13 +258,28 @@ ALL_AXES = (X_AXIS, Y_AXIS, Z_AXIS, THETA_AXIS)
 
 @dataclass
 class AxisState:
-    """Snapshot of a single axis's status.
+    """Snapshot of everything the controller reports about one axis.
 
-    Each field is queried independently by read_axis_state() — if one
-    query fails (e.g. SnapMotionError from a stalled or faulted axis), its
-    field keeps this dataclass's default value and the error is recorded
-    under that field's name in `errors`, rather than losing every other
-    field's value to a single failing query.
+    Linear axes are in mm, mm/s and mm/s². Theta is in the controller's own units.
+
+    Attributes:
+        actual_position: Where the controller believes the axis is. It follows the
+            commanded motion, so it also changes if the motor is off.
+        commanded_position: Most recent commanded position.
+        destination_position: Target of the current or last move.
+        encoder_position: Position measured by the encoder.
+        speed: Speed setting for moves.
+        accel: Acceleration setting.
+        decel: Deceleration setting.
+        motor_on: Whether the motor is powered.
+        enabled: Never filled in, because reading it crashes the controller.
+        move_is_finished: Whether the axis is done moving.
+        capture_bit: Present level of the capture input.
+        capture_position: Position recorded when the capture tripped.
+        capture_has_tripped: Whether the capture has tripped since it was armed.
+        negative_limit: Lower soft limit.
+        positive_limit: Upper soft limit.
+        errors: Error message for each field that could not be read, by field name.
     """
     actual_position: float = 0.0       # ACP — stepper/commanded tracker
     commanded_position: float = 0.0    # COP — last commanded setpoint
@@ -291,7 +304,17 @@ class AxisState:
 
 @dataclass
 class GroupState:
-    """Snapshot of a coordinated group's motion status."""
+    """State of a coordinated group. Nothing in this package fills one in yet.
+
+    Attributes:
+        speed: Group speed, in mm/s.
+        accel: Group acceleration, in mm/s².
+        decel: Group deceleration, in mm/s².
+        motor_on: Whether the motors are powered.
+        move_is_finished: Whether the group is done moving.
+        commanded_position: Most recent commanded position of each axis, in mm.
+        destination_position: Target of the current or last move.
+    """
     speed: float = 0.0
     accel: float = 0.0
     decel: float = 0.0
@@ -303,56 +326,25 @@ class GroupState:
 
 @dataclass
 class IOMap:
-    """Digital IO channel mapping for brakes and home/limit switches.
+    """Which digital inputs and outputs the brakes and switches are wired to.
 
-    Earlier notes on this integration called these "IsoIO expansion-board
-    channels" per the vendor's .dsm project files. That characterization was
-    a misreading: the IsoIO board genuinely isn't installed on this machine
-    (ISI/ISO commands fail with error 263), but the .dsm's own TNamedIO
-    records for these signals use Type=1 (plain digital input) with
-    ModuleNumber=16 ($10) — the vendor's own runtime (standard.inc) treats
-    ModuleNumber=16 as the LOCAL/commander native input bus, not an IsoIO
-    designation. So most of these were never IsoIO channels at all; they're
-    commander-native INB/SOB reads, decoded directly from the .dsm's
-    Named-IO block declarations (eab-2026-07-16.dsm and eab-2026-07-17.dsm
-    agree exactly) and cross-checked against a live INB 1-8 read on
-    2026-07-17 (values 1,1,1,0,1,1,0,0 — consistent with this table).
-    Trip polarity confirmed on hardware 2026-08-25: home switches read LOW
-    when triggered (normally-closed wiring) — see
-    GantryController._build_homing_config's default for
-    home_trip_on_high. Switch-by-switch INB-index confirmation (which
-    physical switch maps to which INB number) uses
-    examples/example_08_gantry_io_verify.py.
+    The defaults match this machine. A channel set to None is not available.
 
-    Commander native IO decode (ModuleNumber=16 in both .dsm files):
-      - x_home_input         = INB 1  (XXHome)
-      - x_limit_input        = INB 2  (XXLim)
-      - y_home_input         = INB 3  (YHome)
-      - y_limit_input        = INB 4  (YLim)
-      - z_home_input         = INB 5  (Zhome)
-      - z_limit_input        = INB 6  (ZLim)
-      - (INB 7 unused/spare in the .dsm)
-      - INB 8 (Y_Brake_Status) — exists, but deliberately not read: it
-        proved unreliable on hardware (2026-10-05); brakes are command-only
-      - y_brake_output       = SOB 4  (Y_Brake)
-      - z_brake_output       = SOB 5  (Z_Brake)
+    Home switches read low when triggered. The controller has eight native inputs.
+    Number 8 carries the Y brake's status, but it proved unreliable and is not used.
+    Theta's limit switch is wired to the responder node, whose inputs cannot be read
+    with ASCII commands.
 
-    Two signals are the exception: Z_Brake_Status and TLim (Theta's limit
-    switch) both have ModuleNumber=1 in the .dsm, not 16 — per the vendor's
-    own local/remote rule, that means they live on the RESPONDER's own
-    input bank (index 1 and 2 there), not the commander's — even though the
-    output side of the Z brake (SOB 5) is still on the commander. Worse:
-    there is no ASCII text command that reaches the responder's own inputs
-    at all — confirmed by tracing the interpreter's dispatch code, INB is a
-    flat, non-scoped call straight into the local InputBit() function with
-    no axis/node prefix in the grammar. The only path to a remote node's IO
-    in this firmware family is the GUI-configured Named IO block feature
-    (which resolves ModuleNumber internally on the controller) or the
-    separate, vendor-encrypted Binary Commands node protocol used for
-    responder axis motion — neither is reachable from here. So
-    theta_limit_input defaults to None and is architecturally
-    unimplemented, not just unprobed. Brake status is not read at all —
-    brakes are driven by their SOB output alone (see INB 8 above).
+    Attributes:
+        y_brake_output: Output that releases the Y brake.
+        z_brake_output: Output that releases the Z brake.
+        x_home_input: Input of the X home switch.
+        x_limit_input: Input of the X limit switch.
+        y_home_input: Input of the Y home switch.
+        y_limit_input: Input of the Y limit switch.
+        z_home_input: Input of the Z home switch.
+        z_limit_input: Input of the Z limit switch.
+        theta_limit_input: Input of the Theta limit switch. None on this machine.
     """
     y_brake_output: Optional[int] = 4    # SOB 4 — confirmed (eab-2026-07-16/17.dsm)
     z_brake_output: Optional[int] = 5    # SOB 5 — confirmed (eab-2026-07-16/17.dsm)
@@ -440,23 +432,18 @@ _ENA_BANNED = (
 
 
 class MMCCommands:
-    """Formats, sends, and parses all Snap2Motion ASCII commands.
+    """Sends individual commands to the motion controller and converts the units.
 
-    Every public method maps to one or a small sequence of ASCII commands.
-    Methods that can both set and get follow the firmware convention: pass a
-    value to set, omit it (or pass None) to read the current value.
+    Positions, speeds and accelerations of linear axes go in and come out in real mm,
+    mm/s and mm/s². Theta is passed through in the controller's own units. Every call
+    sends one command and waits for the answer.
 
-    All position/velocity values are in real mm / mm/s — this class converts
-    to/from the controller's raw ACP user units internally via mm_per_unit/
-    axis_mm_per_unit and coordinate_offset_mm (see
-    docs/archive/GANTRY_UNIT_CALIBRATION.md: on this hardware 1 raw unit is
-    not 1mm, until that's fixed at the Snap2Motion/DSM source — and not
-    even uniformly the same wrong ratio across axes, see
-    axis_mm_per_unit). This is deliberately the single choke point for
-    that conversion — every position/velocity-reading or -writing method
-    below applies it, so callers never see raw units. Theta (rotary) is
-    exempt — it has its own separate, already-correct conversion, unrelated
-    to this finding.
+    Methods raise `SnapMotionError` if the controller reports an error, and whatever
+    the connection raises if the link fails.
+
+    Warning:
+        These methods skip the fence check, `safe_mode` and the halt state. That is
+        why the ones that start motion are private.
     """
 
     def __init__(
@@ -468,33 +455,18 @@ class MMCCommands:
         coordinate_offset_mm: Optional[Dict[str, float]] = None,
         group_axes: tuple[Axis, ...] = (X_AXIS, Y_AXIS, Z_AXIS),
     ):
-        """Initialize ASCII command formatter for a controller connection.
+        """Wrap an open or not yet opened connection. Nothing is sent.
 
         Args:
-            connection: Transport to send formatted ASCII commands over.
-            group_index: Coordinated-group index (the `C<N>` prefix).
-            mm_per_unit: Default real mm per raw controller (ACP) unit,
-                applied to any linear axis (X/Y/Z) not overridden in
-                `axis_mm_per_unit`. Defaults to 1.0 (no conversion) — pass
-                the value from config's `gantry.mm_per_acp_unit` to apply
-                the docs/archive/GANTRY_UNIT_CALIBRATION.md workaround. Not
-                applied to Theta.
-            axis_mm_per_unit: Optional {axis_name: mm_per_unit} overrides
-                for axes whose real ratio differs from the shared default
-                — confirmed necessary for Z on this hardware (measured
-                13.5 mm/unit vs. X/Y's 15.0 on 2026-08-10; the 2026-07-28
-                calibration's "all three axes match" finding didn't hold
-                up under a second measurement, exactly the re-verification
-                its own doc called for and never got). Axes not present
-                use `mm_per_unit`.
-            coordinate_offset_mm: Optional {axis_name: offset_mm} real-mm
-                translation from the gantry's raw zero to a real-world
-                origin, applied to position (not velocity/delta) values for
-                linear axes. Axes not present in the dict get 0.0.
-            group_axes: The axes coordinated-group commands' positional
-                arguments map to, in order — must match how the group was
-                configured (e.g. via GCodeExecutor/GantryController). Used
-                only to look up per-axis mm_per_unit/offset for group moves.
+            connection: Link to the controller.
+            group_index: Number of the coordinated group used by the `group_*` methods.
+            mm_per_unit: Real mm per controller unit, for axes without their own value.
+            axis_mm_per_unit: Real mm per controller unit, by axis name. On this machine
+                Z differs from X and Y.
+            coordinate_offset_mm: Offset in mm added to each axis's position, by axis
+                name. It applies to positions only, not to distances or speeds.
+            group_axes: The group's axes, in the order that `group_*` positions are
+                given. Must match the axes passed to `init_group()`.
         """
         self._conn = connection
         self._group = group_index
@@ -509,23 +481,40 @@ class MMCCommands:
 
     @staticmethod
     def _resolve_axis(axis: "Axis | AxisHandle") -> Axis:
-        """Unwrap an AxisHandle (e.g. lab.gantry.x) to its underlying Axis.
+        """Return the `Axis` behind an `AxisHandle`, or the `Axis` itself.
 
-        Lets every method below accept either form interchangeably — an
-        Axis singleton (X_AXIS) or the AxisHandle a caller already has in
-        hand (lab.gantry.x) — without callers needing to know which one
-        they're holding. Passes a bare Axis through unchanged.
+        Args:
+            axis: The axis or handle.
         """
         return getattr(axis, "_axis", axis)
 
     def _ax(self, axis: Axis) -> str:
+        """Return the command prefix of an axis, such as `"A1"`.
+
+        Args:
+            axis: The axis or handle.
+        """
         axis = self._resolve_axis(axis)
         return axis.token()
 
     def _gx(self) -> str:
+        """Return the command prefix of the coordinated group, such as `"C1"`."""
         return GROUP_TOKEN_FMT.format(n=self._group)
 
     def _send(self, cmd: str, timeout: Optional[float] = None) -> float:
+        """Send a command and read its answer as a number.
+
+        Args:
+            cmd: The full command.
+            timeout: Seconds to wait for the answer. None uses the connection's default.
+
+        Returns:
+            The number the controller answered with.
+
+        Raises:
+            SnapMotionError: If the controller reports an error or answers with
+                something that is not a number.
+        """
         raw = self._conn.send(cmd) if timeout is None else self._conn.send(cmd, timeout=timeout)
         try:
             return float(raw)
@@ -533,6 +522,14 @@ class MMCCommands:
             raise SnapMotionError(0, f"Non-numeric response to {cmd!r}: {raw!r}")
 
     def _fmt_params(self, *values: float) -> str:
+        """Format numbers for a command, with six significant digits.
+
+        Args:
+            *values: The numbers.
+
+        Returns:
+            The numbers, separated by spaces.
+        """
         return " ".join(f"{v:.6g}" for v in values)
 
     # ------------------------------------------------------------------
@@ -541,45 +538,102 @@ class MMCCommands:
 
     @staticmethod
     def _is_linear(axis: Axis) -> bool:
+        """Return True for an axis measured in mm, which is every axis except Theta.
+
+        Args:
+            axis: The axis.
+        """
         return axis.name != "Theta"
 
     def _unit_for(self, axis: Axis) -> float:
-        """This axis's mm_per_unit — the override if one's configured, else the shared default."""
+        """Return the real mm per controller unit for an axis.
+
+        Args:
+            axis: The axis or handle.
+        """
         axis = self._resolve_axis(axis)
         return self._axis_mm_per_unit.get(axis.name, self._mm_per_unit)
 
     def _pos_to_raw(self, axis: Axis, value_mm: float) -> float:
-        """Real mm -> raw units for an absolute position (applies offset)."""
+        """Convert a position from mm to controller units, including the offset.
+
+        Args:
+            axis: The axis or handle. Theta is passed through unchanged.
+            value_mm: Position, in mm.
+
+        Returns:
+            The position in controller units.
+        """
         axis = self._resolve_axis(axis)
         if not self._is_linear(axis):
             return value_mm
         return (value_mm - self._offset.get(axis.name, 0.0)) / self._unit_for(axis)
 
     def _pos_to_mm(self, axis: Axis, value_raw: float) -> float:
-        """Raw units -> real mm for an absolute position (applies offset)."""
+        """Convert a position from controller units to mm, including the offset.
+
+        Args:
+            axis: The axis or handle. Theta is passed through unchanged.
+            value_raw: Position, in controller units.
+
+        Returns:
+            The position in mm.
+        """
         axis = self._resolve_axis(axis)
         if not self._is_linear(axis):
             return value_raw
         return value_raw * self._unit_for(axis) + self._offset.get(axis.name, 0.0)
 
     def _delta_to_raw(self, axis: Axis, value_mm: float) -> float:
-        """Real mm(/s) -> raw units for a relative delta/velocity/accel (no offset)."""
+        """Convert a distance, speed or acceleration from mm to controller units.
+
+        Args:
+            axis: The axis or handle. Theta is passed through unchanged.
+            value_mm: The value in mm, mm/s or mm/s².
+
+        Returns:
+            The value in controller units.
+        """
         axis = self._resolve_axis(axis)
         if not self._is_linear(axis):
             return value_mm
         return value_mm / self._unit_for(axis)
 
     def _delta_to_mm(self, axis: Axis, value_raw: float) -> float:
-        """Raw units -> real mm(/s) for a relative delta/velocity/accel (no offset)."""
+        """Convert a distance, speed or acceleration from controller units to mm.
+
+        Args:
+            axis: The axis or handle. Theta is passed through unchanged.
+            value_raw: The value in controller units.
+
+        Returns:
+            The value in mm, mm/s or mm/s².
+        """
         axis = self._resolve_axis(axis)
         if not self._is_linear(axis):
             return value_raw
         return value_raw * self._unit_for(axis)
 
     def _group_pos_to_raw(self, *positions: float) -> tuple:
+        """Convert one position per group axis from mm to controller units.
+
+        Args:
+            *positions: Positions in mm, in the order of the group's axes.
+
+        Returns:
+            The positions in controller units.
+        """
         return tuple(self._pos_to_raw(axis, v) for axis, v in zip(self._group_axes, positions))
 
     def _group_delta_to_raw(self, *deltas: float) -> tuple:
+        """Convert one distance per group axis from mm to controller units.
+
+        Args:
+            *deltas: Distances in mm, in the order of the group's axes.
+
+        Returns:
+            The distances in controller units.
+        """
         return tuple(self._delta_to_raw(axis, v) for axis, v in zip(self._group_axes, deltas))
 
     # ------------------------------------------------------------------
@@ -587,50 +641,70 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def set_motor(self, axis: "Axis | AxisHandle", on: bool) -> bool:
-        """Enable or disable a single-axis motor drive.
+        """Switch an axis's motor on or off (`MTR`).
+
+        Warning:
+            A motor that is off holds nothing. Engage the brake first on Y or Z. While
+            the motor is off, the controller still accepts moves and updates its
+            position, but the axis does not move.
 
         Args:
-            axis: Target axis.
-            on: True to enable, False to disable.
+            axis: The axis or handle.
+            on: True to power the motor.
 
         Returns:
-            Current motor state (True = on).
+            The motor state that the controller reports.
         """
         axis = self._resolve_axis(axis)
         val = 1 if on else 0
         return bool(self._send(f"{self._ax(axis)} MTR {val}"))
 
     def get_motor(self, axis: "Axis | AxisHandle") -> bool:
-        """Read single-axis motor drive state.
+        """Return True if an axis's motor is on (`MTR`).
 
         Args:
-            axis: Target axis.
-
-        Returns:
-            True if motor is on, False if off.
+            axis: The axis or handle.
         """
         axis = self._resolve_axis(axis)
         return bool(self._send(f"{self._ax(axis)} MTR"))
 
     def set_motor_group(self, on: bool) -> bool:
-        """Enable or disable all motors in the coordinated group.
+        """Switch the motors of the whole group on or off (`MTR`).
 
         Args:
-            on: True to enable, False to disable.
+            on: True to power the motors.
 
         Returns:
-            Current group motor state (True = on).
+            The motor state that the controller reports.
         """
         val = 1 if on else 0
         return bool(self._send(f"{self._gx()} MTR {val}"))
 
     def set_enable(self, axis: "Axis | AxisHandle", enabled: bool) -> bool:
-        """Banned — see _ENA_BANNED."""
+        """Always refuse. The `ENA` command crashes this controller.
+
+        The axes are already enabled when the controller powers up, so nothing needs it.
+        Use `set_motor()` to switch a motor.
+
+        Args:
+            axis: Not used.
+            enabled: Not used.
+
+        Raises:
+            RuntimeError: Always.
+        """
         axis = self._resolve_axis(axis)
         raise RuntimeError(_ENA_BANNED.format(call="set_enable"))
 
     def get_enable(self, axis: "Axis | AxisHandle") -> bool:
-        """Banned — see _ENA_BANNED."""
+        """Always refuse. Even reading `ENA` crashes this controller.
+
+        Args:
+            axis: Not used.
+
+        Raises:
+            RuntimeError: Always.
+        """
         axis = self._resolve_axis(axis)
         raise RuntimeError(_ENA_BANNED.format(call="get_enable"))
 
@@ -639,211 +713,210 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def get_actual_position(self, axis: "Axis | AxisHandle") -> float:
-        """Read the axis stepper position tracker (ACP), in real mm.
+        """Read where the controller believes an axis is (`ACP`).
+
+        This follows the commanded motion, not the encoder. It is wrong if the axis was
+        moved by hand or stalled.
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Current position in real mm.
+            Position, in mm.
         """
         axis = self._resolve_axis(axis)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} ACP"))
 
     def set_actual_position(self, axis: "Axis | AxisHandle", value: float) -> float:
-        """Set/zero the actual position register (ACP), given real mm.
+        """Declare an axis's present position without moving it (`ACP`).
 
         Args:
-            axis: Target axis.
-            value: Position value in real mm.
+            axis: The axis or handle.
+            value: The position to declare, in mm.
 
         Returns:
-            New position value in real mm.
+            The position that the controller reports, in mm.
         """
         axis = self._resolve_axis(axis)
         raw = self._pos_to_raw(axis, value)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} ACP {raw:.6g}"))
 
     def get_encoder_position(self, axis: "Axis | AxisHandle") -> float:
-        """Read raw encoder position (ENP) in real mm.
-
-        Distinct from ACP (stepper position) — use to detect lost steps.
+        """Read an axis's encoder (`ENP`).
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Current encoder position in real mm.
+            Position, in mm.
         """
         axis = self._resolve_axis(axis)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} ENP"))
 
     def set_encoder_position(self, axis: "Axis | AxisHandle", value: float) -> float:
-        """Zero or offset the encoder position register, given real mm.
+        """Declare an axis's present encoder position without moving it (`ENP`).
 
         Args:
-            axis: Target axis.
-            value: Position value in real mm.
+            axis: The axis or handle.
+            value: The position to declare, in mm.
 
         Returns:
-            New encoder position in real mm.
+            The position that the controller reports, in mm.
         """
         axis = self._resolve_axis(axis)
         raw = self._pos_to_raw(axis, value)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} ENP {raw:.6g}"))
 
     def get_commanded_position(self, axis: "Axis | AxisHandle") -> float:
-        """Read the last commanded position (COP), in real mm.
+        """Read an axis's most recent commanded position (`COP`).
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Last commanded position in real mm.
+            Position, in mm.
         """
         axis = self._resolve_axis(axis)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} COP"))
 
     def get_destination_position(self, axis: "Axis | AxisHandle") -> float:
-        """Read the target position of the current or most recent move (DEP), in real mm.
+        """Read the target of an axis's current or last move (`DEP`).
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Move destination in real mm.
+            Position, in mm.
         """
         axis = self._resolve_axis(axis)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} DEP"))
 
     def set_speed(self, axis: "Axis | AxisHandle", value: float) -> float:
-        """Set axis motion speed (SPD), given real mm/s.
+        """Set the speed for an axis's next moves (`SPD`). It stays set.
 
         Args:
-            axis: Target axis.
-            value: Speed in real mm/s.
+            axis: The axis or handle.
+            value: Speed, in mm/s.
 
         Returns:
-            Speed after command in real mm/s.
+            The speed that the controller reports, in mm/s.
         """
         axis = self._resolve_axis(axis)
         raw = self._delta_to_raw(axis, value)
         return self._delta_to_mm(axis, self._send(f"{self._ax(axis)} SPD {raw:.6g}"))
 
     def get_speed(self, axis: "Axis | AxisHandle") -> float:
-        """Read axis motion speed (SPD), in real mm/s.
+        """Read an axis's speed setting (`SPD`).
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Current speed in real mm/s.
+            Speed, in mm/s.
         """
         axis = self._resolve_axis(axis)
         return self._delta_to_mm(axis, self._send(f"{self._ax(axis)} SPD"))
 
     def set_accel(self, axis: "Axis | AxisHandle", value: float) -> float:
-        """Set axis acceleration (ACL), given real mm/s².
+        """Set an axis's acceleration (`ACL`). It stays set.
 
         Args:
-            axis: Target axis.
-            value: Acceleration in real mm/s².
+            axis: The axis or handle.
+            value: Acceleration, in mm/s².
 
         Returns:
-            Acceleration after command in real mm/s².
+            The acceleration that the controller reports, in mm/s².
         """
         axis = self._resolve_axis(axis)
         raw = self._delta_to_raw(axis, value)
         return self._delta_to_mm(axis, self._send(f"{self._ax(axis)} ACL {raw:.6g}"))
 
     def get_accel(self, axis: "Axis | AxisHandle") -> float:
-        """Read axis acceleration (ACL), in real mm/s².
+        """Read an axis's acceleration setting (`ACL`).
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Current acceleration in real mm/s².
+            Acceleration, in mm/s².
         """
         axis = self._resolve_axis(axis)
         return self._delta_to_mm(axis, self._send(f"{self._ax(axis)} ACL"))
 
     def set_decel(self, axis: "Axis | AxisHandle", value: float) -> float:
-        """Set axis deceleration (DCL), given real mm/s².
+        """Set an axis's deceleration (`DCL`). It stays set.
 
         Args:
-            axis: Target axis.
-            value: Deceleration in real mm/s².
+            axis: The axis or handle.
+            value: Deceleration, in mm/s².
 
         Returns:
-            Deceleration after command in real mm/s².
+            The deceleration that the controller reports, in mm/s².
         """
         axis = self._resolve_axis(axis)
         raw = self._delta_to_raw(axis, value)
         return self._delta_to_mm(axis, self._send(f"{self._ax(axis)} DCL {raw:.6g}"))
 
     def get_decel(self, axis: "Axis | AxisHandle") -> float:
-        """Read axis deceleration (DCL), in real mm/s².
+        """Read an axis's deceleration setting (`DCL`).
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Current deceleration in real mm/s².
+            Deceleration, in mm/s².
         """
         axis = self._resolve_axis(axis)
         return self._delta_to_mm(axis, self._send(f"{self._ax(axis)} DCL"))
 
     def set_negative_limit(self, axis: "Axis | AxisHandle", value: float) -> float:
-        """Set software negative travel limit (NLT), given real mm.
-
-        Motion beyond this limit will raise an error.
+        """Set an axis's lower soft limit (`NLT`).
 
         Args:
-            axis: Target axis.
-            value: Limit position in real mm.
+            axis: The axis or handle.
+            value: Limit, in mm.
 
         Returns:
-            Limit position after command in real mm.
+            The limit that the controller reports, in mm.
         """
         axis = self._resolve_axis(axis)
         raw = self._pos_to_raw(axis, value)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} NLT {raw:.6g}"))
 
     def get_negative_limit(self, axis: "Axis | AxisHandle") -> float:
-        """Read software negative travel limit (NLT), in real mm.
+        """Read an axis's lower soft limit (`NLT`).
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Negative limit in real mm.
+            Limit, in mm.
         """
         axis = self._resolve_axis(axis)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} NLT"))
 
     def set_positive_limit(self, axis: "Axis | AxisHandle", value: float) -> float:
-        """Set software positive travel limit (PLT), given real mm.
+        """Set an axis's upper soft limit (`PLT`).
 
         Args:
-            axis: Target axis.
-            value: Limit position in real mm.
+            axis: The axis or handle.
+            value: Limit, in mm.
 
         Returns:
-            Limit position after command in real mm.
+            The limit that the controller reports, in mm.
         """
         axis = self._resolve_axis(axis)
         raw = self._pos_to_raw(axis, value)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} PLT {raw:.6g}"))
 
     def get_positive_limit(self, axis: "Axis | AxisHandle") -> float:
-        """Read software positive travel limit (PLT), in real mm.
+        """Read an axis's upper soft limit (`PLT`).
 
         Args:
-            axis: Target axis.
+            axis: The axis or handle.
 
         Returns:
-            Positive limit in real mm.
+            Limit, in mm.
         """
         axis = self._resolve_axis(axis)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} PLT"))
@@ -851,15 +924,19 @@ class MMCCommands:
     def validate_soft_limits(
         self, axes: tuple[Axis, ...] = ALL_AXES
     ) -> dict[str, tuple[float, float]]:
-        """Read PLT/NLT for each axis and flag any that look uninitialized/garbage.
+        """Check that soft limits have been set to believable values.
 
-        Returns {axis_name: (negative_limit, positive_limit)} for every axis
-        checked. Raises SnapMotionError(0) naming any axes whose limits
-        exceed GARBAGE_LIMIT_THRESHOLD in magnitude — on this hardware, X
-        and Y are known to currently have uninitialized limits (~±8.2e8),
-        meaning software position limiting is NOT active for them. Callers
-        that need to guarantee soft-limit protection before allowing motion
-        should catch this and refuse to proceed rather than ignore it.
+        A limit beyond 1,000,000 mm either way is taken to be uninitialized memory. X and Y
+        have been seen in that state, in which the controller does not limit them at all.
+
+        Args:
+            axes: The axes to check.
+
+        Returns:
+            The lower and upper limit of each axis, in mm, by axis name.
+
+        Raises:
+            SnapMotionError: If any limit looks uninitialized. The message names the axes.
         """
         results: dict[str, tuple[float, float]] = {}
         bad: list[str] = []
@@ -891,53 +968,110 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def _begin_move_to(self, axis: "Axis | AxisHandle", position: float) -> None:
-        """Non-blocking absolute move (BMT), given real mm. Returns immediately; poll MIF to wait."""
+        """Start moving an axis to a position, without waiting (`BMT`).
+
+        Args:
+            axis: The axis or handle.
+            position: Target, in mm.
+        """
         axis = self._resolve_axis(axis)
         raw = self._pos_to_raw(axis, position)
         self._send(f"{self._ax(axis)} BMT {raw:.6g}")
 
     def _begin_move_by(self, axis: "Axis | AxisHandle", delta: float) -> None:
-        """Non-blocking relative move (BMB), given real mm."""
+        """Start moving an axis by a distance, without waiting (`BMB`).
+
+        Args:
+            axis: The axis or handle.
+            delta: Signed distance, in mm.
+        """
         axis = self._resolve_axis(axis)
         raw = self._delta_to_raw(axis, delta)
         self._send(f"{self._ax(axis)} BMB {raw:.6g}")
 
     def move_to(self, axis: "Axis | AxisHandle", position: float) -> None:
-        """Banned — see _BLOCKING_MOTION_BANNED."""
+        """Always refuse. A blocking move would tie up the link until it ends.
+
+        Use `GantryController.move_to()`.
+
+        Args:
+            axis: Not used.
+            position: Not used.
+
+        Raises:
+            RuntimeError: Always.
+        """
         axis = self._resolve_axis(axis)
         raise RuntimeError(_BLOCKING_MOTION_BANNED.format(blocking="move_to", nonblocking="_begin_move_to"))
 
     def move_by(self, axis: "Axis | AxisHandle", delta: float) -> None:
-        """Banned — see _BLOCKING_MOTION_BANNED."""
+        """Always refuse. A blocking move would tie up the link until it ends.
+
+        Use `GantryController.move_to()`.
+
+        Args:
+            axis: Not used.
+            delta: Not used.
+
+        Raises:
+            RuntimeError: Always.
+        """
         axis = self._resolve_axis(axis)
         raise RuntimeError(_BLOCKING_MOTION_BANNED.format(blocking="move_by", nonblocking="_begin_move_by"))
 
     def _jog(self, axis: "Axis | AxisHandle", speed: float) -> float:
-        """Start continuous velocity motion at speed (mm/s) (JOG). Pass 0 to stop.
+        """Start moving an axis at a constant speed until it is stopped (`JOG`).
 
-        Speed sign determines direction. Returns the axis speed (mm/s) after command.
+        Warning:
+            The controller does not apply soft limits to a jog.
+
+        Args:
+            axis: The axis or handle.
+            speed: Signed speed, in mm/s.
+
+        Returns:
+            The speed that the controller reports, in mm/s.
         """
         axis = self._resolve_axis(axis)
         raw = self._delta_to_raw(axis, speed)
         return self._delta_to_mm(axis, self._send(f"{self._ax(axis)} JOG {raw:.6g}"))
 
     def begin_stop(self, axis: "Axis | AxisHandle") -> None:
-        """Controlled deceleration stop (BST)."""
+        """Start slowing an axis to a stop, without waiting (`BST`).
+
+        Args:
+            axis: The axis or handle.
+        """
         axis = self._resolve_axis(axis)
         self._send(f"{self._ax(axis)} BST")
 
     def abort(self, axis: "Axis | AxisHandle") -> None:
-        """Immediate stop with no decel ramp (ABT). Use for emergencies."""
+        """Stop an axis at once, without slowing down first (`ABT`).
+
+        Args:
+            axis: The axis or handle.
+        """
         axis = self._resolve_axis(axis)
         self._send(f"{self._ax(axis)} ABT")
 
     def stop(self, axis: "Axis | AxisHandle") -> None:
-        """Immediate stop (STP)."""
+        """Slow an axis to a stop, and wait until it has stopped (`STP`).
+
+        Args:
+            axis: The axis or handle.
+        """
         axis = self._resolve_axis(axis)
         self._send(f"{self._ax(axis)} STP")
 
     def move_is_finished(self, axis: "Axis | AxisHandle") -> bool:
-        """Poll whether the axis move has completed (MIF)."""
+        """Return True if an axis is done moving (`MIF`).
+
+        To wait for a move, use `poll_until_move_finished()` instead of calling this in a
+        loop.
+
+        Args:
+            axis: The axis or handle.
+        """
         axis = self._resolve_axis(axis)
         return bool(self._send(f"{self._ax(axis)} MIF"))
 
@@ -946,11 +1080,15 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def init_group(self, *axis_indices: int) -> None:
-        """Initialize the coordinated group with specified axis indices (INI).
+        """Choose which axes belong to the coordinated group (`INI`).
 
-        Call once after connecting if the group hasn't been initialized in
-        firmware. e.g. init_group(1, 2, 3) sets up a 3-axis XYZ group. A
-        group can hold at most 6 axes.
+        Needed before the first group move, and again after the controller restarts.
+
+        Args:
+            *axis_indices: Controller numbers of up to six axes, such as `1, 2`.
+
+        Raises:
+            ValueError: If there are more than six.
         """
         if len(axis_indices) > 6:
             raise ValueError(
@@ -960,21 +1098,47 @@ class MMCCommands:
         self._send(f"{self._gx()} INI {indices}")
 
     def _group_begin_move_to(self, *positions: float) -> None:
-        """Non-blocking coordinated absolute move (BMT on group), given real mm."""
+        """Start a coordinated move to a position, without waiting (`BMT`).
+
+        Args:
+            *positions: Target of each group axis, in mm, in the group's order.
+        """
         self._send(f"{self._gx()} BMT {self._fmt_params(*self._group_pos_to_raw(*positions))}")
 
     def _group_begin_move_by(self, *deltas: float) -> None:
-        """Non-blocking coordinated relative move (BMB on group), given real mm."""
+        """Start a coordinated move by a distance, without waiting (`BMB`).
+
+        Args:
+            *deltas: Signed distance of each group axis, in mm, in the group's order.
+        """
         self._send(f"{self._gx()} BMB {self._fmt_params(*self._group_delta_to_raw(*deltas))}")
 
     def group_move_to(self, *positions: float) -> None:
-        """Banned — see _BLOCKING_MOTION_BANNED."""
+        """Always refuse. A blocking move would tie up the link until it ends.
+
+        Use `GantryController.move_to()`.
+
+        Args:
+            *positions: Not used.
+
+        Raises:
+            RuntimeError: Always.
+        """
         raise RuntimeError(
             _BLOCKING_MOTION_BANNED.format(blocking="group_move_to", nonblocking="_group_begin_move_to")
         )
 
     def group_move_by(self, *deltas: float) -> None:
-        """Banned — see _BLOCKING_MOTION_BANNED."""
+        """Always refuse. A blocking move would tie up the link until it ends.
+
+        Use `GantryController.move_to()`.
+
+        Args:
+            *deltas: Not used.
+
+        Raises:
+            RuntimeError: Always.
+        """
         raise RuntimeError(
             _BLOCKING_MOTION_BANNED.format(blocking="group_move_by", nonblocking="_group_begin_move_by")
         )
@@ -1001,27 +1165,37 @@ class MMCCommands:
     # the only arc-motion path that actually works on this controller.
 
     def append_move_to(self, *positions: float) -> None:
-        """Queue an absolute waypoint into the curve buffer (AMT), given real mm.
+        """Add a target to the curve buffer (`AMT`). Does not work on this machine.
 
-        See the "CONFIRMED NON-FUNCTIONAL" note above this method group —
-        the curve buffer this appends into cannot be linked on this
-        hardware, so nothing queued here can ever run.
+        The controller lacks the curve buffer option, so a buffered path can never run.
+
+        Args:
+            *positions: Target of each group axis, in mm, in the group's order.
         """
         self._send(f"{self._gx()} AMT {self._fmt_params(*self._group_pos_to_raw(*positions))}")
 
     def append_move_by(self, *deltas: float) -> None:
-        """Queue a relative waypoint into the curve buffer (AMB), given real mm.
+        """Add a relative move to the curve buffer (`AMB`). Does not work on this machine.
 
-        See the "CONFIRMED NON-FUNCTIONAL" note above this method group.
+        The controller lacks the curve buffer option, so a buffered path can never run.
+
+        Args:
+            *deltas: Signed distance of each group axis, in mm, in the group's order.
         """
         self._send(f"{self._gx()} AMB {self._fmt_params(*self._group_delta_to_raw(*deltas))}")
 
     def append_arc(self, radius: float, theta: float, phi: float, extra: Optional[float] = None) -> None:
-        """Queue an arc segment (ARC). 3D arc takes radius, theta, phi, plus one extra param.
+        """Add an arc to the curve buffer (`ARC`). Does not work on this machine.
 
-        See the "CONFIRMED NON-FUNCTIONAL" note above this method group —
-        never reached on real hardware; link_curve_buffer() fails first.
-        radius/theta/phi's geometric meaning was never determined.
+        The controller lacks the curve buffer option, so a buffered path can never run.
+        The geometric meaning of the values is not known, and they are sent without any
+        conversion from mm.
+
+        Args:
+            radius: First value sent.
+            theta: Second value sent.
+            phi: Third value sent.
+            extra: Fourth value sent, if given.
         """
         if extra is not None:
             self._send(f"{self._gx()} ARC {radius:.6g} {theta:.6g} {phi:.6g} {extra:.6g}")
@@ -1029,120 +1203,123 @@ class MMCCommands:
             self._send(f"{self._gx()} ARC {radius:.6g} {theta:.6g} {phi:.6g}")
 
     def clear_curve_buffer(self) -> None:
-        """Clear the group's queued waypoints (CLR).
+        """Empty the curve buffer (`CLR`). Does not work on this machine.
 
-        See the "CONFIRMED NON-FUNCTIONAL" note above this method group.
+        The controller lacks the curve buffer option.
         """
         self._send(f"{self._gx()} CLR")
 
     def link_curve_buffer(self) -> None:
-        """Attach the group to a curve buffer (LNK), required before begin_move_along_curve().
+        """Prepare the curve buffer for motion (`LNK`). Does not work on this machine.
 
-        CONFIRMED NON-FUNCTIONAL on this hardware — see the note above this
-        method group. This is the exact call that fails: SnapMotion error
-        33 ("Option Not Present"), confirmed on real hardware via
-        sandbox/probe_arc.py on 2026-08-25. The curve-buffer feature is
-        gated behind an optional firmware/hardware configuration this
-        controller was not purchased/configured with.
+        The controller lacks the curve buffer option and answers with error 33, "Option
+        Not Present".
         """
         self._send(f"{self._gx()} LNK")
 
     def _begin_move_along_curve(self) -> None:
-        """Start the group's queued curve-buffer moves, non-blocking (BMC).
+        """Start moving along the curve buffer (`BMC`). Does not work on this machine.
 
-        See the "CONFIRMED NON-FUNCTIONAL" note above this method group —
-        never reachable, since link_curve_buffer() always fails first.
+        The controller lacks the curve buffer option.
         """
         self._send(f"{self._gx()} BMC")
 
     def group_begin_stop(self) -> None:
-        """Start controlled deceleration of coordinated group (BST)."""
+        """Start slowing the group to a stop, without waiting (`BST`)."""
         self._send(f"{self._gx()} BST")
 
     def group_abort(self) -> None:
-        """Immediate stop with no decel ramp for coordinated group (ABT)."""
+        """Stop the group at once, without slowing down first (`ABT`)."""
         self._send(f"{self._gx()} ABT")
 
     def group_stop(self) -> None:
-        """Immediate stop of coordinated group (STP)."""
+        """Slow the group to a stop, and wait until it has stopped (`STP`)."""
         self._send(f"{self._gx()} STP")
 
     def group_move_is_finished(self) -> bool:
-        """Poll whether coordinated group move has completed (MIF).
+        """Return True if the group is done moving (`MIF`).
 
-        Returns:
-            True if move is finished, False if still in progress.
+        Warning:
+            Calling this often during a move makes the controller stop answering. To
+            wait for a move, use `poll_until_move_finished()`.
         """
         return bool(self._send(f"{self._gx()} MIF"))
 
     def group_set_speed(self, value: float) -> float:
-        """Set the group's coordinated move speed, given real mm/s.
+        """Set the speed for the group's next moves (`SPD`). It stays set.
 
-        Converted using the group's first axis — coordinated speed is a
-        single scalar shared by all group axes, so this assumes uniform
-        mm_per_unit across the group (true for this hardware: X/Y/Z all
-        measured at the same 15 mm/unit ratio, see
-        docs/archive/GANTRY_UNIT_CALIBRATION.md).
+        The group has a single speed, converted with the first axis's mm per unit. It is
+        wrong if the group's axes do not share that value.
+
+        Args:
+            value: Speed, in mm/s.
+
+        Returns:
+            The speed that the controller reports, in mm/s.
         """
         raw = self._delta_to_raw(self._group_axes[0], value) if self._group_axes else value
         result = self._send(f"{self._gx()} SPD {raw:.6g}")
         return self._delta_to_mm(self._group_axes[0], result) if self._group_axes else result
 
     def group_get_speed(self) -> float:
-        """Read coordinated group speed (SPD), in real mm/s.
+        """Read the group's speed setting (`SPD`).
 
         Returns:
-            Current group speed in real mm/s.
+            Speed, in mm/s, converted with the first axis's mm per unit.
         """
         result = self._send(f"{self._gx()} SPD")
         return self._delta_to_mm(self._group_axes[0], result) if self._group_axes else result
 
     def group_set_accel(self, value: float) -> float:
-        """Set coordinated group acceleration (ACL), given real mm/s².
+        """Set the group's acceleration (`ACL`). It stays set.
 
         Args:
-            value: Acceleration in real mm/s².
+            value: Acceleration, in mm/s², converted with the first axis's mm per unit.
 
         Returns:
-            Acceleration after command in real mm/s².
+            The acceleration that the controller reports, in mm/s².
         """
         raw = self._delta_to_raw(self._group_axes[0], value) if self._group_axes else value
         result = self._send(f"{self._gx()} ACL {raw:.6g}")
         return self._delta_to_mm(self._group_axes[0], result) if self._group_axes else result
 
     def group_get_accel(self) -> float:
-        """Read coordinated group acceleration (ACL), in real mm/s².
+        """Read the group's acceleration setting (`ACL`).
 
         Returns:
-            Current group acceleration in real mm/s².
+            Acceleration, in mm/s², converted with the first axis's mm per unit.
         """
         result = self._send(f"{self._gx()} ACL")
         return self._delta_to_mm(self._group_axes[0], result) if self._group_axes else result
 
     def group_set_decel(self, value: float) -> float:
-        """Set coordinated group deceleration (DCL), given real mm/s².
+        """Set the group's deceleration (`DCL`). It stays set.
 
         Args:
-            value: Deceleration in real mm/s².
+            value: Deceleration, in mm/s², converted with the first axis's mm per unit.
 
         Returns:
-            Deceleration after command in real mm/s².
+            The deceleration that the controller reports, in mm/s².
         """
         raw = self._delta_to_raw(self._group_axes[0], value) if self._group_axes else value
         result = self._send(f"{self._gx()} DCL {raw:.6g}")
         return self._delta_to_mm(self._group_axes[0], result) if self._group_axes else result
 
     def group_get_decel(self) -> float:
-        """Read coordinated group deceleration (DCL), in real mm/s².
+        """Read the group's deceleration setting (`DCL`).
 
         Returns:
-            Current group deceleration in real mm/s².
+            Deceleration, in mm/s², converted with the first axis's mm per unit.
         """
         result = self._send(f"{self._gx()} DCL")
         return self._delta_to_mm(self._group_axes[0], result) if self._group_axes else result
 
     def group_set_actual_position(self, *positions: float) -> None:
-        """Zero or offset all group axes simultaneously (ACP on group), given real mm."""
+        """Declare the present position of every group axis without moving (`ACP`).
+
+        Args:
+            *positions: Position of each group axis, in mm, in the group's order.
+        """
         self._send(f"{self._gx()} ACP {self._fmt_params(*self._group_pos_to_raw(*positions))}")
 
     # ------------------------------------------------------------------
@@ -1150,51 +1327,67 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def set_capture_source(self, axis: "Axis | AxisHandle", source_index: int) -> None:
-        """Configure which digital input index triggers capture for this axis (SCS).
+        """Choose the input that triggers an axis's position capture (`SCS`).
 
-        source_index corresponds to the INB index of the limit switch.
-        Must be called before arm_capture.
+        Args:
+            axis: The axis or handle.
+            source_index: Number of the digital input.
         """
         axis = self._resolve_axis(axis)
         self._send(f"{self._ax(axis)} SCS {source_index}")
 
     def set_capture_trip(self, axis: "Axis | AxisHandle", trip_on_high: bool) -> None:
-        """Set capture trip polarity (SCT).
+        """Choose which input level triggers an axis's position capture (`SCT`).
 
         Args:
-            axis: Target axis.
-            trip_on_high: True = trip on input HIGH, False = trip on LOW.
+            axis: The axis or handle.
+            trip_on_high: True to trigger when the input reads high, False when low.
         """
         axis = self._resolve_axis(axis)
         val = 1 if trip_on_high else 0
         self._send(f"{self._ax(axis)} SCT {val}")
 
     def arm_capture(self, axis: "Axis | AxisHandle") -> None:
-        """Arm the hardware capture latch (AIC).
+        """Clear an axis's last capture and wait for the next one (`AIC`).
 
-        Once armed, the next input event on the configured source latches the
-        current axis position into the capture register (read with get_capture_position).
-        capture_has_tripped() returns True after the event; arm again to re-use.
+        When the input triggers, the controller records the axis's position at that
+        moment. Choose the input and level first.
+
+        Args:
+            axis: The axis or handle.
         """
         axis = self._resolve_axis(axis)
         self._send(f"{self._ax(axis)} AIC")
 
     def get_capture_bit(self, axis: "Axis | AxisHandle") -> bool:
-        """Read the live state of the capture input (CAB). Not latched."""
+        """Return the present level of an axis's capture input (`CAB`).
+
+        Args:
+            axis: The axis or handle.
+        """
         axis = self._resolve_axis(axis)
         return bool(self._send(f"{self._ax(axis)} CAB"))
 
     def get_capture_position(self, axis: "Axis | AxisHandle") -> float:
-        """Read the hardware-latched position at the moment of the capture event (CAP), in real mm.
+        """Read the position recorded by the last capture (`CAP`).
 
-        This is more precise than polling actual_position because it is
-        timestamped at the interrupt level rather than at the poll interval.
+        Only meaningful if `capture_has_tripped()` is True.
+
+        Args:
+            axis: The axis or handle.
+
+        Returns:
+            Position, in mm.
         """
         axis = self._resolve_axis(axis)
         return self._pos_to_mm(axis, self._send(f"{self._ax(axis)} CAP"))
 
     def capture_has_tripped(self, axis: "Axis | AxisHandle") -> bool:
-        """Return True if a capture event has occurred since last arm_capture (CAT)."""
+        """Return True if the capture has triggered since it was armed (`CAT`).
+
+        Args:
+            axis: The axis or handle.
+        """
         axis = self._resolve_axis(axis)
         return bool(self._send(f"{self._ax(axis)} CAT"))
 
@@ -1203,19 +1396,18 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def read_input_bit(self, index: int, timeout: Optional[float] = None) -> bool:
-        """Read native digital input by index (INB).
-
-        Used for: limit switch status, brake status, external sensors. This
-        hardware's native input bus has only 8 bits (INB 9+ raises error 31,
-        despite generic docs allowing up to 48) — index mapping depends on
-        controller wiring, see IOMap for the confirmed/unconfirmed channels.
+        """Read a digital input (`INB`).
 
         Args:
-            index: Input bit index (1-8) — the number alone, not "INB 3".
-            timeout: Reply timeout override, seconds (see SnapConnection.send).
+            index: Number of the input. This controller has inputs 1 to 8.
+            timeout: Seconds to wait for the answer. None uses the connection's default.
 
         Returns:
-            Input state (True = HIGH, False = LOW).
+            True if the input is high.
+
+        Raises:
+            TypeError: If `index` is not an integer.
+            SnapMotionError: If the controller has no such input (error 31).
         """
         if isinstance(index, bool) or not isinstance(index, int):
             # A string like "INB 3" used to go out as "INB INB 3" and come
@@ -1224,17 +1416,20 @@ class MMCCommands:
         return bool(self._send(f"INB {index}", timeout=timeout))
 
     def read_home_switch(self, axis: "Axis | AxisHandle", io_map: IOMap) -> bool:
-        """Read the home switch state for X, Y, or Z (INB, via IOMap).
+        """Read the level of an axis's home switch.
+
+        This is the electrical level. On this machine, a triggered home switch reads low,
+        which is False.
 
         Args:
-            axis: Target axis. Theta has no home switch.
-            io_map: IOMap with the confirmed home-input channel for this axis.
+            axis: The axis or handle. Theta has no home switch.
+            io_map: Wiring of the switches.
 
         Returns:
-            Input state (True = HIGH, False = LOW).
+            True if the input is high.
 
         Raises:
-            ValueError: If the relevant IOMap channel hasn't been set yet.
+            ValueError: If the axis has no home switch or `io_map` has no channel for it.
         """
         axis = self._resolve_axis(axis)
         if axis == X_AXIS:
@@ -1254,21 +1449,22 @@ class MMCCommands:
     def read_limit_switch(
         self, axis: "Axis | AxisHandle", io_map: IOMap, timeout: Optional[float] = None
     ) -> bool:
-        """Read the limit switch state for X, Y, Z, or Theta (INB, via IOMap).
+        """Read the level of an axis's limit switch.
+
+        This is the electrical level, not whether the switch is triggered.
 
         Args:
-            axis: Target axis.
-            io_map: IOMap with the confirmed limit-input channel for this axis.
-            timeout: Reply timeout override, seconds (see SnapConnection.send).
+            axis: The axis or handle.
+            io_map: Wiring of the switches.
+            timeout: Seconds to wait for the answer. None uses the connection's default.
 
         Returns:
-            Input state (True = HIGH, False = LOW).
+            True if the input is high.
 
         Raises:
-            ValueError: If the relevant IOMap channel hasn't been set yet.
-            NotImplementedError: For Theta — its limit switch lives on the
-                responder node's own input bank and is architecturally
-                unreachable via the plain ASCII INB command; see IOMap.
+            ValueError: If `io_map` has no channel for the axis.
+            NotImplementedError: For Theta, whose switch cannot be read with ASCII
+                commands on this machine.
         """
         axis = self._resolve_axis(axis)
         if axis == X_AXIS:
@@ -1298,33 +1494,35 @@ class MMCCommands:
         return self.read_input_bit(index, timeout=timeout)
 
     def set_output_bit(self, index: int, state: bool) -> None:
-        """Set native digital output by index (SOB).
+        """Switch a digital output (`SOB`).
 
-        Used for: brake engagement/disengagement, indicator lights.
+        Warning:
+            The brakes are on these outputs. See `IOMap`.
 
         Args:
-            index: Output bit index.
-            state: Desired state (True = HIGH, False = LOW).
+            index: Number of the output.
+            state: True to switch it on.
         """
         val = 1 if state else 0
         self._send(f"SOB {index} {val}")
 
     def read_iso_input(self, index: int) -> bool:
-        """Read isolated IO input by index 1–18 (ISI). Uses IsoIO expansion module.
+        """Read an input on an isolated I/O board (`ISI`). This machine has no such board.
 
-        This machine does not have the IsoIO board installed — calling this
-        will raise SnapMotionError(263). Kept for other Snap2Motion hardware
-        that does have the board; not used elsewhere in this codebase for
-        this machine's brakes/limit switches (those are wired to native
-        INB/SOB — see IOMap).
+        Args:
+            index: Number of the input.
+
+        Returns:
+            True if the input is high.
         """
         return bool(self._send(f"ISI {index}"))
 
     def set_iso_output(self, index: int, state: bool) -> None:
-        """Set isolated IO output by index 1–8 (ISO).
+        """Switch an output on an isolated I/O board (`ISO`). This machine has no such board.
 
-        This machine does not have the IsoIO board installed — calling this
-        will raise SnapMotionError(263). See read_iso_input.
+        Args:
+            index: Number of the output.
+            state: True to switch it on.
         """
         val = 1 if state else 0
         self._send(f"ISO {index} {val}")
@@ -1334,11 +1532,18 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def disengage_brake(self, axis: "Axis | AxisHandle", io_map: IOMap) -> None:
-        """Disengage the electromagnetic brake on Y or Z axis.
+        """Release the brake on Y or Z. Does nothing for other axes.
 
-        Brake output ON = brake disengaged (spring-return design: power
-        releases brake). Raises ValueError if the relevant IOMap channel
-        hasn't been set yet (physical probing required — see IOMap).
+        Warning:
+            Switch the motor on first. Z can drop if neither the motor nor the brake is
+            holding it.
+
+        Args:
+            axis: The axis or handle.
+            io_map: Wiring of the brakes. Switching the output on releases the brake.
+
+        Raises:
+            ValueError: If `io_map` has no channel for the brake.
         """
         axis = self._resolve_axis(axis)
         if axis == Y_AXIS:
@@ -1351,9 +1556,16 @@ class MMCCommands:
             self.set_output_bit(io_map.z_brake_output, True)
 
     def engage_brake(self, axis: "Axis | AxisHandle", io_map: IOMap) -> None:
-        """Engage the electromagnetic brake on Y or Z axis.
+        """Apply the brake on Y or Z. Does nothing for other axes.
 
-        Raises ValueError if the relevant IOMap channel hasn't been set yet.
+        Do not move the axis while its brake is on, because the motor would stall.
+
+        Args:
+            axis: The axis or handle.
+            io_map: Wiring of the brakes. Switching the output off applies the brake.
+
+        Raises:
+            ValueError: If `io_map` has no channel for the brake.
         """
         axis = self._resolve_axis(axis)
         if axis == Y_AXIS:
@@ -1370,20 +1582,16 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def read_axis_state(self, axis: "Axis | AxisHandle") -> AxisState:
-        """Read all readable axis properties in one batch of queries.
+        """Read everything the controller reports about an axis, for troubleshooting.
 
-        Each query is issued and caught independently — a single failing
-        query (e.g. a stalled/faulted axis erroring on one specific
-        register) does not lose the rest; that field keeps its default and
-        the failure is recorded in the returned AxisState.errors dict,
-        keyed by field name. This is what made it possible to see, live,
-        that a stalled Y axis's stepper-side bookkeeping was fine while its
-        encoder/capture registers had gone unreachable — a precise signal
-        that an all-or-nothing read would have hidden entirely.
+        A value that cannot be read keeps its default, and its error goes into
+        `AxisState.errors`. Sends 14 queries, so don't call it during a move.
 
-        Note: `enabled` is NOT queried. Reading ENA on a responder-node
-        axis crashes the controller (see _ENA_BANNED), so that field always
-        keeps its default here.
+        Args:
+            axis: The axis or handle.
+
+        Returns:
+            The snapshot.
         """
         axis = self._resolve_axis(axis)
         state = AxisState()
@@ -1416,22 +1624,23 @@ class MMCCommands:
     # ------------------------------------------------------------------
 
     def startup(self, axes: tuple[Axis, ...] = ALL_AXES) -> None:
-        """Enable motors for the given axes.
+        """Switch motors on. Brakes are left as they are.
 
-        Does not disengage brakes — call disengage_brake separately before
-        commanding motion on Y or Z, and re-engage after stopping.
+        Args:
+            axes: The axes to switch on.
         """
         for axis in axes:
             self.set_motor(axis, True)
             logger.debug("Motor enabled: %s", axis.name)
 
     def shutdown(self, axes: tuple[Axis, ...] = ALL_AXES, io_map: Optional[IOMap] = None) -> None:
-        """Stop all motion, engage brakes, disable motors. Never raises.
+        """Abort all motion, apply the brakes, then switch the motors off.
 
-        Every command is guarded individually and broadly — any exception,
-        not just SnapMotionError — so one failing axis (or a transport that
-        raises something unexpected) can never abandon the brakes and
-        motor-off steps for the rest.
+        Errors are logged and never stop the remaining steps.
+
+        Args:
+            axes: The axes to abort and switch off.
+            io_map: Wiring of the brakes. With None, no brake is applied.
         """
         for axis in axes:
             try:
@@ -1459,18 +1668,12 @@ class MMCCommands:
 
 
 class AxisHandle:
-    """Binds one configured Axis to MMCCommands, exposed as lab.gantry.<name>.
+    """One gantry axis: reading, settings, brake and stopping.
 
-    And lab.gantry.axis("<Name>") by GantryController — see controller.py.
+    Get one from the gantry, such as `lab.gantry.y`. It has no methods that start
+    motion. Use `GantryController.move_to()`, which checks the fences.
 
-    Pure delegation to the matching MMCCommands method (same axis-prefixed
-    ASCII commands, same units/conversion). Reads, speed/ramp settings,
-    brakes, switches and *stopping* only — deliberately no motion-starting
-    methods. Per-axis motion skips the fence check, so it lives on
-    GantryController under names that say so (move_to_unfenced()/
-    jog_unfenced()), where safe_mode, the halt latch and the arbiter still
-    apply and the planning position is resynced afterwards. See
-    docs/MOTION_CONTROL_LAYERS.md.
+    Linear axes are in mm, mm/s and mm/s². Theta is in the controller's own units.
     """
 
     def __init__(
@@ -1479,12 +1682,12 @@ class AxisHandle:
         axis: Axis,
         io_map: Optional[IOMap] = None,
     ):
-        """Bind an axis to MMCCommands.
+        """Wrap one axis. Nothing is sent.
 
         Args:
-            cmd: MMCCommands instance to delegate to.
-            axis: Target Axis object.
-            io_map: IOMap for brake control (optional).
+            cmd: Command interface to use.
+            axis: The axis.
+            io_map: Wiring of the brakes and switches. None uses the default `IOMap`.
         """
         self._cmd = cmd
         self._axis = axis
@@ -1492,64 +1695,89 @@ class AxisHandle:
 
     @property
     def name(self) -> str:
-        """Axis name (e.g. 'X', 'Y', 'Z', 'Theta')."""
+        """The axis's name, such as `"Y"`."""
         return self._axis.name
 
     @property
     def index(self) -> int:
-        """Firmware axis index (1-based)."""
+        """The controller's number for the axis."""
         return self._axis.index
 
     # -- speed / accel / decel -----------------------------------------
 
     def get_speed(self) -> float:
-        """Read axis speed (mm/s)."""
+        """Return the speed setting, in mm/s."""
         return self._cmd.get_speed(self._axis)
 
     def set_speed(self, value: float) -> float:
-        """Set axis speed (mm/s)."""
+        """Set the speed for the axis's next moves. It stays set.
+
+        Args:
+            value: Speed, in mm/s.
+
+        Returns:
+            The speed that the controller reports, in mm/s.
+        """
         return self._cmd.set_speed(self._axis, value)
 
     def get_accel(self) -> float:
-        """Read axis acceleration (mm/s²)."""
+        """Return the acceleration setting, in mm/s²."""
         return self._cmd.get_accel(self._axis)
 
     def set_accel(self, value: float) -> float:
-        """Set axis acceleration (mm/s²)."""
+        """Set the acceleration. It stays set.
+
+        Args:
+            value: Acceleration, in mm/s².
+
+        Returns:
+            The acceleration that the controller reports, in mm/s².
+        """
         return self._cmd.set_accel(self._axis, value)
 
     def get_decel(self) -> float:
-        """Read axis deceleration (mm/s²)."""
+        """Return the deceleration setting, in mm/s²."""
         return self._cmd.get_decel(self._axis)
 
     def set_decel(self, value: float) -> float:
-        """Set axis deceleration (mm/s²)."""
+        """Set the deceleration. It stays set.
+
+        Args:
+            value: Deceleration, in mm/s².
+
+        Returns:
+            The deceleration that the controller reports, in mm/s².
+        """
         return self._cmd.set_decel(self._axis, value)
 
     # -- position --------------------------------------------------------
 
     def get_position(self) -> float:
-        """Read axis stepper position tracker (ACP), in real mm."""
+        """Return where the controller believes the axis is, in mm.
+
+        This follows the commanded motion. For the measured position, see
+        `get_encoder_position()`.
+        """
         return self._cmd.get_actual_position(self._axis)
 
     def get_commanded_position(self) -> float:
-        """Read last commanded position (COP), in real mm."""
+        """Return the most recent commanded position, in mm."""
         return self._cmd.get_commanded_position(self._axis)
 
     def get_destination_position(self) -> float:
-        """Read move destination (DEP), in real mm."""
+        """Return the target of the current or last move, in mm."""
         return self._cmd.get_destination_position(self._axis)
 
     def get_encoder_position(self) -> float:
-        """Read encoder position (ENP), in real mm."""
+        """Return the position measured by the encoder, in mm."""
         return self._cmd.get_encoder_position(self._axis)
 
     def get_negative_limit(self) -> float:
-        """Read software negative travel limit (NLT), in real mm."""
+        """Return the lower soft limit, in mm."""
         return self._cmd.get_negative_limit(self._axis)
 
     def get_positive_limit(self) -> float:
-        """Read software positive travel limit (PLT), in real mm."""
+        """Return the upper soft limit, in mm."""
         return self._cmd.get_positive_limit(self._axis)
 
     # -- motor -------------------------------------------------------------
@@ -1559,52 +1787,55 @@ class AxisHandle:
     # the controller's own DSM program anyway.
 
     def enable(self) -> None:
-        """Turn this axis's motor drive on (MTR). Does not send ENA."""
+        """Switch the motor on. The brake is left as it is."""
         self._cmd.set_motor(self._axis, True)
 
     def disable(self) -> None:
-        """Turn this axis's motor drive off (MTR). Does not send ENA."""
+        """Switch the motor off.
+
+        Warning:
+            The motor then holds nothing. Engage the brake first on Y or Z.
+
+            The gantry is not told about this, so it will still accept moves, which
+            change the recorded position while the axis stands still. Use
+            `GantryController.disable()` to have moves refused.
+        """
         self._cmd.set_motor(self._axis, False)
 
     def get_motor(self) -> bool:
-        """True if this axis's motor drive (MTR) is currently on."""
+        """Return True if the motor is on."""
         return self._cmd.get_motor(self._axis)
 
     # -- stopping (never gated) ------------------------------------------
 
     def stop(self) -> None:
-        """Immediate stop (STP).
-
-        Never gated; stopping is always allowed.
-        """
+        """Slow the axis to a stop, and wait until it has stopped. Always allowed."""
         self._cmd.stop(self._axis)
 
     def abort(self) -> None:
-        """Immediate stop with no decel ramp (ABT).
-
-        Never gated; always allowed.
-        """
+        """Stop the axis at once, without slowing down first. Always allowed."""
         self._cmd.abort(self._axis)
 
     def is_move_finished(self) -> bool:
-        """Poll whether axis move has completed (MIF).
-
-        Returns:
-            True if move is finished, False if still in progress.
-        """
+        """Return True if the axis is done moving."""
         return self._cmd.move_is_finished(self._axis)
 
     def state(self) -> AxisState:
-        """Read all readable axis properties in one batch of queries.
+        """Read everything the controller reports about the axis, for troubleshooting.
 
         Returns:
-            AxisState snapshot; individual failed queries recorded in errors dict.
+            The snapshot. See `MMCCommands.read_axis_state()`.
         """
         return self._cmd.read_axis_state(self._axis)
 
     # -- brakes (Y/Z only) -------------------------------------------------
 
     def _require_brake(self) -> None:
+        """Raise unless this axis has a brake.
+
+        Raises:
+            ValueError: If the axis is not Y or Z.
+        """
         if self._axis not in (Y_AXIS, Z_AXIS):
             raise ValueError(
                 f"Axis {self._axis.name!r} has no brake — only Y and Z do "
@@ -1612,21 +1843,25 @@ class AxisHandle:
             )
 
     def disengage_brake(self) -> None:
-        """Disengage this axis's electromagnetic brake.
+        """Release the axis's brake.
 
-        Raises ValueError if this axis has no brake (X/Theta), or if the
-        underlying IOMap channel hasn't been configured yet — see
-        MMCCommands.disengage_brake.
+        Warning:
+            Switch the motor on first. Z can drop if neither the motor nor the brake is
+            holding it.
+
+        Raises:
+            ValueError: If the axis is not Y or Z, or its brake channel is not set.
         """
         self._require_brake()
         self._cmd.disengage_brake(self._axis, self._io_map)
 
     def engage_brake(self) -> None:
-        """Engage this axis's electromagnetic brake.
+        """Apply the axis's brake.
 
-        Raises ValueError if this axis has no brake (X/Theta), or if the
-        underlying IOMap channel hasn't been configured yet — see
-        MMCCommands.engage_brake.
+        Do not move the axis while its brake is on, because the motor would stall.
+
+        Raises:
+            ValueError: If the axis is not Y or Z, or its brake channel is not set.
         """
         self._require_brake()
         self._cmd.engage_brake(self._axis, self._io_map)
@@ -1634,19 +1869,24 @@ class AxisHandle:
     # -- home / limit switches ---------------------------------------------
 
     def read_home_switch(self) -> bool:
-        """Read this axis's home switch state (INB, via IOMap).
+        """Read the electrical level of the home switch.
 
-        X/Y/Z only. Raises ValueError if the underlying IOMap channel
-        hasn't been configured yet — see MMCCommands.read_home_switch.
+        Returns:
+            True if the input is high. On this machine a triggered switch reads low.
+
+        Raises:
+            ValueError: If the axis has no home switch or its channel is not set.
         """
         return self._cmd.read_home_switch(self._axis, self._io_map)
 
     def read_limit_switch(self) -> bool:
-        """Read this axis's limit switch state (INB, via IOMap).
+        """Read the electrical level of the limit switch.
 
-        Raises ValueError if the underlying IOMap channel hasn't been
-        configured yet, or NotImplementedError for Theta — its limit
-        switch is architecturally unreachable via ASCII on this hardware.
-        See MMCCommands.read_limit_switch.
+        Returns:
+            True if the input is high.
+
+        Raises:
+            ValueError: If the axis's channel is not set.
+            NotImplementedError: For Theta, whose switch cannot be read on this machine.
         """
         return self._cmd.read_limit_switch(self._axis, self._io_map)

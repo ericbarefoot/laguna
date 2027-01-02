@@ -1,9 +1,4 @@
-"""MQTT subscriber subsystem for laguna.
-
-Wraps paho-mqtt with the standard laguna connect/disconnect/get_status interface
-and a thread-safe per-topic message buffer so callers can drain samples at any
-rate without missing messages.
-"""
+"""MQTT client that buffers incoming messages by topic."""
 
 from __future__ import annotations
 
@@ -24,11 +19,20 @@ logger = logging.getLogger(__name__)
 
 
 class MqttSubscriber:
-    """MQTT subscriber with per-topic message buffering.
+    """Background MQTT client with one message buffer for each topic.
 
-    Wraps paho-mqtt with the standard laguna subsystem interface
-    (connect/disconnect/get_status). The paho network loop runs in a
-    background thread; all callbacks are thread-safe.
+    Messages arrive on a network thread and wait in an unbounded queue until
+    `drain()` or `get_latest()` takes them. Payloads are decoded from JSON, or
+    kept as text if they are not valid JSON.
+
+    After an unexpected disconnect the client reconnects and subscribes again.
+    Each instance adds a random suffix to its client ID, because a broker drops
+    the older of two clients that share one.
+
+    The safety verbs do nothing and keep the buffered messages.
+
+    Attributes:
+        subsystem_name: `"mqtt"`, the attribute name on `FlumeLab`.
     """
 
     subsystem_name = "mqtt"
@@ -39,15 +43,14 @@ class MqttSubscriber:
         event_log: Optional["EventLog"] = None,
         clock: Optional["ExperimentClock"] = None,
     ):
-        """Build the subscriber from a config dict; does not open a connection.
+        """Configure the client without connecting.
 
         Args:
-            config: Subsystem configuration dictionary with keys:
-                broker_host, broker_port, client_id, keepalive,
-                topics (list of initial topics to subscribe), qos.
-            event_log: Optional EventLog instance; if provided, each incoming
-                message is logged immediately (in the paho thread).
-            clock: Unused; reserved for future ExperimentClock integration.
+            config: The `mqtt` config section. Reads `broker_host`, `broker_port`,
+                `client_id`, `keepalive` (s), `topics` (to subscribe at connect) and
+                `qos`.
+            event_log: Log meant to receive a row for each message.
+            clock: Unused.
         """
         self._host = config.get("broker_host", "red.lab")
         self._port = int(config.get("broker_port", 1883))
@@ -81,7 +84,14 @@ class MqttSubscriber:
 
     @classmethod
     def from_config(cls, config: "Config") -> "MqttSubscriber":
-        """Build from the lab's Config (its 'mqtt:' section)."""
+        """Build a client from the lab config.
+
+        Args:
+            config: Lab config with an `mqtt` section.
+
+        Returns:
+            An unconnected client.
+        """
         return cls(config.get("mqtt"))
 
     # ------------------------------------------------------------------
@@ -89,10 +99,14 @@ class MqttSubscriber:
     # ------------------------------------------------------------------
 
     def connect(self) -> bool:
-        """Connect to the MQTT broker and start the background network loop.
+        """Start connecting to the broker in the background.
+
+        Returns before the handshake finishes. Call `wait_until_connected()` before
+        publishing.
 
         Returns:
-            True if the connection was established, False on error.
+            True if the attempt started. False if paho-mqtt is missing or the broker
+            cannot be reached; the reason is logged.
         """
         try:
             import paho.mqtt.client as mqtt  # type: ignore[import]
@@ -118,20 +132,14 @@ class MqttSubscriber:
         return True
 
     def wait_until_connected(self, timeout: float = 5.0, poll_interval: float = 0.05) -> bool:
-        """Block until the broker handshake actually completes, or timeout.
+        """Block until the broker accepts the connection.
 
-        connect() only starts paho's background connect/loop — the real
-        handshake completes asynchronously via the on_connect callback,
-        which is what actually flips _is_connected. A caller that publishes
-        (or expects subscriptions to be live) immediately after connect()
-        can lose this race: publish() raises "MqttSubscriber is not
-        connected" if called before the handshake finishes, and
-        subscribe() silently defers rather than failing, so neither one
-        surfaces the gap on its own. Call this after connect() before
-        relying on either.
+        Args:
+            timeout: Longest wait in seconds.
+            poll_interval: Seconds between checks.
 
         Returns:
-            True once connected; False if `timeout` elapses first.
+            True if connected.
         """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -141,7 +149,10 @@ class MqttSubscriber:
         return self._is_connected
 
     def disconnect(self) -> None:
-        """Stop the background loop and disconnect from the broker."""
+        """Stop the network thread and disconnect. Buffered messages are kept.
+
+        Safe to call when already disconnected.
+        """
         client = self._client
         self._client = None
         self._is_connected = False
@@ -154,7 +165,12 @@ class MqttSubscriber:
         logger.info("MQTT subscriber disconnected")
 
     def get_status(self) -> Dict[str, Any]:
-        """Return connection state and per-topic queue depths (no I/O)."""
+        """Report connection and buffer state.
+
+        Returns:
+            Dict with `is_connected`, `broker` (`host:port`), `subscribed_topics` and
+            `queue_depths` (messages waiting, by topic).
+        """
         return {
             "is_connected": self._is_connected,
             "broker": f"{self._host}:{self._port}",
@@ -171,19 +187,35 @@ class MqttSubscriber:
     # with lab.add() doesn't log a false "NOT quiesced" on every halt.
 
     def pause(self) -> Optional[str]:
-        """Nothing to quiesce: the subscriber is passive."""
+        """Do nothing; the client only listens.
+
+        Returns:
+            None.
+        """
         return None
 
     def resume(self) -> Optional[str]:
-        """Nothing to restore: pause() changed nothing."""
+        """Do nothing; the client only listens.
+
+        Returns:
+            None.
+        """
         return None
 
     def stop(self) -> Optional[str]:
-        """Nothing to quiesce: the subscriber is passive."""
+        """Do nothing; the client only listens.
+
+        Returns:
+            None.
+        """
         return None
 
     def estop(self) -> Optional[str]:
-        """Nothing to quiesce: the subscriber is passive. Never raises."""
+        """Do nothing; the client only listens.
+
+        Returns:
+            None.
+        """
         return None
 
     # ------------------------------------------------------------------
@@ -191,11 +223,14 @@ class MqttSubscriber:
     # ------------------------------------------------------------------
 
     def subscribe(self, topic: str) -> None:
-        """Subscribe to an additional topic.
+        """Subscribe to a topic and start buffering it.
 
-        Safe to call before or after connect(); if already connected the
-        subscription is sent immediately, otherwise it is applied in
-        on_connect once the broker connection is established.
+        Can be called before connecting; the subscription is then sent once the
+        broker accepts the connection.
+
+        Args:
+            topic: Exact topic name. Wildcards do not work, because messages are
+                buffered under the topic they arrive on.
         """
         if topic not in self._queues:
             self._queues[topic] = queue.Queue()
@@ -205,13 +240,13 @@ class MqttSubscriber:
             logger.info("MQTT subscribed to %s", topic)
 
     def publish(self, topic: str, payload: Any, qos: Optional[int] = None) -> None:
-        """Publish a message to the broker.
+        """Publish a message without waiting for delivery.
 
         Args:
             topic: Topic to publish on.
-            payload: JSON-serialized if not already a str/bytes (dicts are
-                the common case — command/reply envelopes).
-            qos: Overrides the subscriber's default qos for this publish only.
+            payload: Text or bytes to send as they are. Anything else is encoded as
+                JSON.
+            qos: MQTT quality of service, 0 to 2. Defaults to the configured value.
 
         Raises:
             RuntimeError: If not connected.
@@ -222,22 +257,16 @@ class MqttSubscriber:
         self._client.publish(topic, body, qos=self._qos if qos is None else qos)
 
     def get_latest(self, topic: str) -> Optional[Dict[str, Any]]:
-        """Return the most recently published message for a topic, or None.
+        """Return the newest message on a topic.
 
-        Coalesces any backlog into a per-topic "last seen" slot (discarding
-        older duplicates) and returns that slot, rather than handing the one
-        buffered message to whichever caller happens to ask first and
-        leaving every other caller reading None until the next publish.
-        This matters because several read-only accessors on one subsystem
-        (e.g. get_elevation()/get_velocity()/get_status() on the weir) can
-        all call get_latest() on the same status topic close together — with
-        pure drain-and-discard semantics, only the first of those calls
-        would see the message and the rest would get None/stale fallbacks,
-        which is exactly the get_velocity()-vs-get_status() mismatch this
-        was built to fix. Only drain() actually forgets a topic's last-seen
-        message (see its docstring) — that is the deliberate way to say "I
-        don't trust anything buffered before this point," e.g.
-        go_to_elevation() using it to discard a pre-move status reading.
+        Older buffered messages are discarded. The newest is remembered, so calling
+        again returns it until another arrives or `drain()` is called.
+
+        Args:
+            topic: Topic to read.
+
+        Returns:
+            The message, or None if there is none.
         """
         if topic not in self._queues:
             return None
@@ -250,12 +279,16 @@ class MqttSubscriber:
         return self._last_seen.get(topic)
 
     def drain(self, topic: str) -> List[Dict[str, Any]]:
-        """Return and remove all buffered messages for a topic.
+        """Take every buffered message on a topic.
 
-        Also forgets that topic's get_latest() "last seen" message, so a
-        subsequent get_latest() call returns None until a message arrives
-        after this call — the explicit way to discard backlog a caller
-        knows is stale (see get_latest()'s docstring).
+        Also forgets the message that `get_latest()` remembers. Call it to make sure
+        that later reads only see new messages.
+
+        Args:
+            topic: Topic to read.
+
+        Returns:
+            Messages, oldest first.
         """
         self._last_seen.pop(topic, None)
         if topic not in self._queues:
@@ -274,7 +307,16 @@ class MqttSubscriber:
     # ------------------------------------------------------------------
 
     def _on_connect(self, client, userdata, flags, rc):
-        """Handle broker connection completion (paho callback)."""
+        """Handle the broker's answer to a connection attempt.
+
+        Subscribes to every known topic if the connection was accepted.
+
+        Args:
+            client: The paho client.
+            userdata: Unused.
+            flags: Unused.
+            rc: Result code. 0 means accepted.
+        """
         if rc == 0:
             self._is_connected = True
             logger.info("MQTT connected to %s:%d", self._host, self._port)
@@ -290,13 +332,25 @@ class MqttSubscriber:
             logger.error("MQTT connection refused (rc=%d)", rc)
 
     def _on_disconnect(self, client, userdata, rc):
-        """Handle broker disconnection (paho callback)."""
+        """Mark the client disconnected. paho reconnects on its own.
+
+        Args:
+            client: The paho client. Unused.
+            userdata: Unused.
+            rc: Reason code. 0 means it was requested.
+        """
         self._is_connected = False
         if rc != 0:
             logger.warning("MQTT disconnected unexpectedly (rc=%d); will retry", rc)
 
     def _on_message(self, client, userdata, msg):
-        """Handle inbound message (paho callback)."""
+        """Decode a message and add it to its topic's buffer.
+
+        Args:
+            client: The paho client. Unused.
+            userdata: Unused.
+            msg: Message from paho, with `topic` and `payload`.
+        """
         try:
             payload = json.loads(msg.payload.decode("utf-8"))
         except Exception:

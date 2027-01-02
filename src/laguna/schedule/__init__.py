@@ -1,4 +1,4 @@
-"""Experiment schedule loading and interpolation."""
+"""Experiment schedules: weir, flow and valve settings over time."""
 
 from .experiment_schedule import REQUIRED_COLUMNS, ExperimentSchedule
 

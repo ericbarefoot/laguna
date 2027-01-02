@@ -1,29 +1,11 @@
-"""One lock over the gantry, so two things can't drive it at once.
+"""Lets only one activity use the gantry at a time.
 
-``Scheduler._fire()`` dispatches every scheduled action in its own daemon
-thread with no coordination between them. That is harmless only while nothing
-schedulable moves the gantry — the moment a Gocator scan or a rangefinder
-transect becomes a scheduled action (see
-``laguna.experiment.runner.setup_run``), two threads can be commanding motion
-at the same time.
+The gantry controller, the scanner and the profiler each drive the same machine,
+and scheduled actions run in separate threads. Without this, a move from one thread
+could interrupt a scan from another. Whoever wants to move reserves the gantry for
+the whole activity, and anyone else waits or is refused.
 
-The transports already serialise individual commands: ``PiGantryConnection``
-holds a lock across each request/response pair, so bytes never interleave on
-the wire. But that is per *command*, not per *operation*. A scan is hundreds
-of commands with a physical traverse in between, and nothing stopped a
-``move_to()`` from another thread landing in the middle of one. Both would
-succeed on the wire and the gantry would go somewhere neither caller intended.
-
-This module adds the missing layer: a re-entrant lock held for the duration of
-a whole motion operation.
-
-Re-entrant on purpose — ``scan_with_gantry()`` acquires it and then calls
-``AxisHandle.begin_move_to()``, which acquires it again on the same thread.
-A plain :class:`threading.Lock` would deadlock on that.
-
-Timeouts, not blocking forever. A scheduled action that cannot get the gantry
-should fail loudly and let the scheduler log it, rather than piling up threads
-that all wake later and move the machine in some unpredictable order.
+This only prevents interference. Stops do not go through it, so they never wait.
 """
 
 from __future__ import annotations
@@ -41,27 +23,20 @@ DEFAULT_TIMEOUT_S = 120.0
 
 
 class MotionBusyError(RuntimeError):
-    """The gantry was already in use and did not free up in time.
-
-    Names the current holder, because "resource busy" with no attribution is
-    close to useless when the contender is a background scheduler thread.
-    """
+    """Raised when something else is using the gantry."""
 
 
 class MotionArbiter:
-    """Serialises whole motion operations on one gantry.
+    """A reservation on the gantry, held by one thread at a time.
 
-    Args:
-        timeout_s: Default seconds to wait before raising
-            :class:`MotionBusyError`.
+    The same thread can reserve it again, so a scan can call an ordinary move.
     """
 
     def __init__(self, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
-        """Create an arbiter with no current holder.
+        """Create a free reservation.
 
         Args:
-            timeout_s: Default seconds to wait for the gantry before raising
-                :class:`MotionBusyError`.
+            timeout_s: How long `hold()` waits by default, in seconds.
         """
         self._lock = threading.RLock()
         self._timeout_s = timeout_s
@@ -71,21 +46,16 @@ class MotionArbiter:
 
     @property
     def holder(self) -> Optional[str]:
-        """Description of whatever currently holds the gantry, or None."""
+        """What is using the gantry, in words, or None."""
         return self._holder
 
     @property
     def is_held(self) -> bool:
-        """True if any thread currently holds the gantry."""
+        """True if something is using the gantry."""
         return self._holder is not None
 
     def held_by_current_thread(self) -> bool:
-        """True if the calling thread is the one holding the gantry.
-
-        GantryController.move_to() runs inline rather than on a background
-        thread when this is true — a background thread would wait on the
-        very hold its caller is sitting in.
-        """
+        """Return True if the calling thread has reserved the gantry."""
         return self._owner == threading.get_ident()
 
     @contextmanager
@@ -94,19 +64,18 @@ class MotionArbiter:
         description: str,
         timeout_s: Optional[float] = None,
     ) -> Iterator[None]:
-        """Hold the gantry for the duration of the block.
-
-        Re-entrant on the same thread, so nesting (``scan_with_gantry`` ->
-        ``begin_move_to``) is fine and only the outermost description is
-        reported as the holder.
+        """Reserve the gantry for the length of a `with` block.
 
         Args:
-            description: What is being done, e.g. ``"scan X 0->200mm"``. This
-                is what a blocked caller sees, so make it identifiable.
-            timeout_s: Override the default wait.
+            description: The activity, in words. Shown to anyone who is refused.
+            timeout_s: Seconds to wait for the gantry. 0 refuses at once, and None uses
+                the arbiter's own default.
+
+        Yields:
+            None.
 
         Raises:
-            MotionBusyError: If another thread holds it beyond the timeout.
+            MotionBusyError: If the gantry did not become free in time.
         """
         timeout = self._timeout_s if timeout_s is None else timeout_s
         if not self._lock.acquire(timeout=timeout):

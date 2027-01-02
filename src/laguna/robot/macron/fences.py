@@ -1,37 +1,13 @@
-"""Exclusion zone (fence) geometry and trajectory safety checking.
+"""Exclusion zones, and the check that a move stays out of them.
 
-Fences define regions of the 3D work envelope the robot must never enter.
-The enforcement design makes it structurally impossible to execute a trajectory
-without first checking it: GCodeExecutor only accepts a CheckedTrajectory, which
-can only be created by TrajectoryChecker — so the check cannot be skipped.
+`GantryController.move_to()` checks each move's whole path before it starts. All
+coordinates are gantry positions in mm.
 
-Fence types:
-  BoxFence       — axis-aligned bounding box
-  CylinderFence  — vertical cylinder (useful for mounting posts, sensors)
+Warning:
+    Only the gantry's own X, Y, Z position is checked, as a point. Make fences
+    larger by the size of whatever the gantry carries. Theta is not checked.
 
-Checking is analytic, not sampled: each fence answers exactly whether a
-segment (or a swept region, below) touches it. Sampling every 0.5 mm used to
-miss a fence thinner than that, or a path grazing a cylinder along a chord
-shorter than one step.
-
-Two swept shapes are checked:
-
-- ``check_segment`` — a straight 3D line. Used for single-axis moves (scan
-  passes), where the path really is a line.
-- ``check_ribbon`` — the X/Y straight line, with Z free to be anywhere in its
-  start–end range at any point along it. This is what a G-code move that
-  changes both X/Y and Z actually sweeps on this hardware: X/Y run as one
-  coordinated group (so they stay on the line), but Z is on a different PLC
-  node and runs as an independent leg — see gcode.py's module docstring. The
-  old check (two "elbow" paths at the corners of the bounding box) missed the
-  interior entirely, including the straight diagonal itself.
-
-Non-finite coordinates (NaN, inf) raise ValueError rather than passing:
-every comparison with NaN is false, so a NaN would otherwise sail through.
-
-Only XYZ coordinates are checked. The Theta (rotational) axis is not considered
-in spatial fence tests — if instrument orientation affects reach, define a BoxFence
-that conservatively covers the swept volume.
+    Homing, jogging and the methods named `*_unfenced` do not use fences.
 """
 
 from __future__ import annotations
@@ -50,48 +26,78 @@ Point3D = tuple[float, float, float]
 # ---------------------------------------------------------------------------
 
 class Fence(ABC):
-    """A 3D exclusion-zone geometry that trajectories are checked against."""
+    """A region that the gantry must not enter. Its boundary belongs to it."""
 
     @property
     @abstractmethod
     def name(self) -> str:
-        """Unique identifier, used in the registry and violation messages."""
+        """Name of the fence, unique within a registry."""
         ...
 
     @abstractmethod
     def contains(self, x: float, y: float, z: float) -> bool:
-        """Return True if the point (x, y, z) is inside this exclusion zone."""
+        """Return True if a point is inside the fence or on its boundary.
+
+        Args:
+            x: X position, in mm.
+            y: Y position, in mm.
+            z: Z position, in mm.
+        """
         ...
 
     @abstractmethod
     def describe(self) -> str:
-        """Human-readable description for violation messages."""
+        """Return the fence's shape and name, for error messages."""
         ...
 
     @abstractmethod
     def first_hit_on_ribbon(
         self, start: Point3D, end: Point3D, z_lo: float, z_hi: float
     ) -> Optional[Point3D]:
-        """First point inside this fence on the X/Y line start→end, with Z anywhere in [z_lo, z_hi].
+        """Find where a move would enter the fence if Z may be anywhere in a range.
 
-        A straight 3D segment is checked by passing ``z_lo == z_hi`` per
-        sub-interval — see TrajectoryChecker.check_segment, which handles
-        the Z-varies-with-X/Y case separately.
+        On this gantry Z does not move in step with X and Y. During a move that changes
+        both, every height between the two ends is possible at every point of the path.
+
+        Args:
+            start: Start of the move, in mm. Its Z is not used.
+            end: End of the move, in mm. Its Z is not used.
+            z_lo: Lowest Z during the move, in mm.
+            z_hi: Highest Z during the move, in mm.
 
         Returns:
-            A representative violating point, or None if the region misses
-            this fence entirely.
+            The first point inside the fence, or None if the move stays clear of it.
         """
         ...
 
     @abstractmethod
     def first_hit_on_segment(self, start: Point3D, end: Point3D) -> Optional[Point3D]:
-        """First point inside this fence along the straight 3D segment start→end, or None."""
+        """Find where a straight line enters the fence.
+
+        Args:
+            start: Start of the line, in mm.
+            end: End of the line, in mm.
+
+        Returns:
+            The first point inside the fence, or None if the line stays clear of it.
+        """
         ...
 
 
 def _clip_slab(p: float, d: float, lo: float, hi: float, t0: float, t1: float) -> Optional[tuple[float, float]]:
-    """Clip parameter interval [t0, t1] of p + t*d to the slab lo <= x <= hi (inclusive)."""
+    """Narrow a line's parameter range to where one coordinate is within bounds.
+
+    Args:
+        p: The coordinate at the start of the line.
+        d: How much it changes along the whole line.
+        lo: Lower bound.
+        hi: Upper bound.
+        t0: Start of the range so far, as a fraction of the line.
+        t1: End of the range so far.
+
+    Returns:
+        The narrowed range, or None if nothing is left.
+    """
     if d == 0.0:
         return (t0, t1) if lo <= p <= hi else None
     ta = (lo - p) / d
@@ -107,7 +113,22 @@ def _clip_disc(
     px: float, py: float, dx: float, dy: float, cx: float, cy: float, r: float,
     t0: float, t1: float,
 ) -> Optional[tuple[float, float]]:
-    """Clip [t0, t1] of (px, py) + t*(dx, dy) to the closed disc of radius r about (cx, cy)."""
+    """Narrow a line's parameter range to where it is inside a circle.
+
+    Args:
+        px: X at the start of the line.
+        py: Y at the start of the line.
+        dx: Change in X along the whole line.
+        dy: Change in Y along the whole line.
+        cx: X of the circle's center.
+        cy: Y of the circle's center.
+        r: Radius of the circle.
+        t0: Start of the range so far, as a fraction of the line.
+        t1: End of the range so far.
+
+    Returns:
+        The narrowed range, or None if nothing is left.
+    """
     fx, fy = px - cx, py - cy
     a = dx * dx + dy * dy
     c = fx * fx + fy * fy - r * r
@@ -124,6 +145,13 @@ def _clip_disc(
 
 
 def _at(start: Point3D, end: Point3D, t: float) -> Point3D:
+    """Return the point at a fraction of the way along a line.
+
+    Args:
+        start: Start of the line.
+        end: End of the line.
+        t: Fraction, from 0 to 1.
+    """
     return (
         start[0] + t * (end[0] - start[0]),
         start[1] + t * (end[1] - start[1]),
@@ -133,11 +161,22 @@ def _at(start: Point3D, end: Point3D, t: float) -> Point3D:
 
 @dataclass
 class BoxFence(Fence):
-    """Axis-aligned bounding box exclusion zone.
+    """A box with its sides along the gantry's axes. Bounds are in mm.
 
-    Example — protect a sensor mount between x=100–150, y=200–250, z=0–200::
+    Warning:
+        A box whose minimum is above its maximum contains nothing. This is not
+        reported.
 
-        BoxFence("sensor_mount", 100, 150, 200, 250, 0, 200)
+    Example:
+        >>> BoxFence("weir", x_min=0, x_max=200, y_min=0, y_max=900, z_min=-50, z_max=150)
+
+    Attributes:
+        x_min: Lowest X.
+        x_max: Highest X.
+        y_min: Lowest Y.
+        y_max: Highest Y.
+        z_min: Lowest Z.
+        z_max: Highest Z.
     """
     _name: str
     x_min: float
@@ -149,11 +188,17 @@ class BoxFence(Fence):
 
     @property
     def name(self) -> str:
-        """Unique identifier for this fence."""
+        """Name of the fence."""
         return self._name
 
     def contains(self, x: float, y: float, z: float) -> bool:
-        """True if (x, y, z) is inside the box, inclusive of its bounds."""
+        """Return True if a point is inside the box or on its surface.
+
+        Args:
+            x: X position, in mm.
+            y: Y position, in mm.
+            z: Z position, in mm.
+        """
         return (
             self.x_min <= x <= self.x_max
             and self.y_min <= y <= self.y_max
@@ -161,7 +206,15 @@ class BoxFence(Fence):
         )
 
     def first_hit_on_segment(self, start: Point3D, end: Point3D) -> Optional[Point3D]:
-        """First point inside the box along start→end, or None."""
+        """Find where a straight line enters the box.
+
+        Args:
+            start: Start of the line, in mm.
+            end: End of the line, in mm.
+
+        Returns:
+            The first point inside the box, or None if the line stays clear of it.
+        """
         span: Optional[tuple[float, float]] = (0.0, 1.0)
         for i, (lo, hi) in enumerate(
             ((self.x_min, self.x_max), (self.y_min, self.y_max), (self.z_min, self.z_max))
@@ -174,7 +227,17 @@ class BoxFence(Fence):
     def first_hit_on_ribbon(
         self, start: Point3D, end: Point3D, z_lo: float, z_hi: float
     ) -> Optional[Point3D]:
-        """First point inside the box on the X/Y line, Z anywhere in [z_lo, z_hi], or None."""
+        """Find where a move would enter the box if Z may be anywhere in a range.
+
+        Args:
+            start: Start of the move, in mm. Its Z is not used.
+            end: End of the move, in mm. Its Z is not used.
+            z_lo: Lowest Z during the move, in mm.
+            z_hi: Highest Z during the move, in mm.
+
+        Returns:
+            The first point inside the box, or None if the move stays clear of it.
+        """
         if z_hi < self.z_min or z_lo > self.z_max:
             return None
         span: Optional[tuple[float, float]] = (0.0, 1.0)
@@ -186,7 +249,7 @@ class BoxFence(Fence):
         return (x, y, min(max(z_lo, self.z_min), self.z_max))
 
     def describe(self) -> str:
-        """Human-readable description for violation messages."""
+        """Return the box's name and bounds, for error messages."""
         return (
             f"BoxFence({self._name!r} "
             f"x=[{self.x_min},{self.x_max}] "
@@ -197,14 +260,14 @@ class BoxFence(Fence):
 
 @dataclass
 class CylinderFence(Fence):
-    """Vertical cylinder exclusion zone.
+    """An upright cylinder, for posts and probes. Dimensions are in mm.
 
-    Useful for upright posts, sensor probes, cable bundles, and other
-    obstacles with circular cross-sections.
-
-    Example — protect a 30 mm radius post at x=300, y=100::
-
-        CylinderFence("flow_sensor_post", 300.0, 100.0, 30.0, 0.0, 300.0)
+    Attributes:
+        center_x: X of the axis.
+        center_y: Y of the axis.
+        radius: Radius.
+        z_min: Lowest Z.
+        z_max: Highest Z.
     """
     _name: str
     center_x: float
@@ -215,18 +278,32 @@ class CylinderFence(Fence):
 
     @property
     def name(self) -> str:
-        """Unique identifier for this fence."""
+        """Name of the fence."""
         return self._name
 
     def contains(self, x: float, y: float, z: float) -> bool:
-        """True if (x, y, z) is inside the cylinder, inclusive of its bounds."""
+        """Return True if a point is inside the cylinder or on its surface.
+
+        Args:
+            x: X position, in mm.
+            y: Y position, in mm.
+            z: Z position, in mm.
+        """
         return (
             math.hypot(x - self.center_x, y - self.center_y) <= self.radius
             and self.z_min <= z <= self.z_max
         )
 
     def first_hit_on_segment(self, start: Point3D, end: Point3D) -> Optional[Point3D]:
-        """First point inside the cylinder along start→end, or None."""
+        """Find where a straight line enters the cylinder.
+
+        Args:
+            start: Start of the line, in mm.
+            end: End of the line, in mm.
+
+        Returns:
+            The first point inside the cylinder, or None if the line stays clear of it.
+        """
         span = _clip_slab(start[2], end[2] - start[2], self.z_min, self.z_max, 0.0, 1.0)
         if span is None:
             return None
@@ -239,7 +316,17 @@ class CylinderFence(Fence):
     def first_hit_on_ribbon(
         self, start: Point3D, end: Point3D, z_lo: float, z_hi: float
     ) -> Optional[Point3D]:
-        """First point inside the cylinder on the X/Y line, Z anywhere in [z_lo, z_hi], or None."""
+        """Find where a move would enter the cylinder if Z may be anywhere in a range.
+
+        Args:
+            start: Start of the move, in mm. Its Z is not used.
+            end: End of the move, in mm. Its Z is not used.
+            z_lo: Lowest Z during the move, in mm.
+            z_hi: Highest Z during the move, in mm.
+
+        Returns:
+            The first point inside the cylinder, or None if the move stays clear of it.
+        """
         if z_hi < self.z_min or z_lo > self.z_max:
             return None
         span = _clip_disc(
@@ -252,7 +339,7 @@ class CylinderFence(Fence):
         return (x, y, min(max(z_lo, self.z_min), self.z_max))
 
     def describe(self) -> str:
-        """Human-readable description for violation messages."""
+        """Return the cylinder's name and dimensions, for error messages."""
         return (
             f"CylinderFence({self._name!r} "
             f"center=({self.center_x},{self.center_y}) "
@@ -266,53 +353,66 @@ class CylinderFence(Fence):
 # ---------------------------------------------------------------------------
 
 class FenceRegistry:
-    """Mutable collection of active fences."""
+    """The set of fences in force. Changes apply to the next move that is planned."""
 
     def __init__(self) -> None:
         """Create an empty registry."""
         self._fences: dict[str, Fence] = {}
 
     def add(self, fence: Fence) -> None:
-        """Register a fence.
+        """Put a fence in force.
 
         Args:
-            fence: The fence to add.
+            fence: The fence.
 
         Raises:
-            ValueError: A fence with this name is already registered.
+            ValueError: If there is already a fence with that name.
         """
         if fence.name in self._fences:
             raise ValueError(f"A fence named {fence.name!r} already exists. Remove it first.")
         self._fences[fence.name] = fence
 
     def remove(self, name: str) -> None:
-        """Unregister a fence by name.
+        """Take a fence out of force.
+
+        Args:
+            name: Name of the fence.
 
         Raises:
-            KeyError: No fence with this name is registered.
+            KeyError: If there is no such fence.
         """
         if name not in self._fences:
             raise KeyError(f"No fence named {name!r}")
         del self._fences[name]
 
     def get(self, name: str) -> Fence:
-        """Look up a registered fence by name.
+        """Look up a fence.
+
+        Args:
+            name: Name of the fence.
+
+        Returns:
+            The fence.
 
         Raises:
-            KeyError: No fence with this name is registered.
+            KeyError: If there is no such fence.
         """
         return self._fences[name]
 
     def list(self) -> list[Fence]:
-        """All registered fences, in no particular order."""
+        """Return all fences, in the order they were added."""
         return list(self._fences.values())
 
     def __len__(self) -> int:
-        """Count of registered fences."""
+        """Return the number of fences."""
         return len(self._fences)
 
     def __contains__(self, name: str) -> bool:
-        """True if a fence with this name is registered."""
+        """Return True if there is a fence with this name.
+
+        Args:
+            name: Name of the fence.
+        """
         return name in self._fences
 
 
@@ -321,10 +421,12 @@ class FenceRegistry:
 # ---------------------------------------------------------------------------
 
 class FenceViolation(Exception):
-    """Raised when a trajectory intersects an exclusion zone.
+    """Raised when a move would enter a fence.
 
-    Carries the specific fence hit, the violating point, and — for segment
-    checks — the segment endpoints so the caller can report or visualize it.
+    Attributes:
+        fence: The fence.
+        point: The first position inside it, in mm.
+        segment: Start and end of the move that enters it, or None for a single point.
     """
 
     def __init__(
@@ -333,14 +435,12 @@ class FenceViolation(Exception):
         point: Point3D,
         segment: tuple[Point3D, Point3D] | None = None,
     ):
-        """Build the violation and its message.
+        """Describe the violation.
 
         Args:
-            fence: The exclusion zone that was entered.
-            point: The specific (x, y, z) found inside the fence.
-            segment: The trajectory segment (start, end) being checked when
-                the violation was found, if this came from a segment check
-                rather than a single-point check.
+            fence: The fence.
+            point: The first position inside it, in mm.
+            segment: Start and end of the move that enters it, if any.
         """
         self.fence = fence
         self.point = point
@@ -358,16 +458,17 @@ class FenceViolation(Exception):
 
 @dataclass
 class CheckedTrajectory:
-    """A waypoint sequence that has been validated against the active fence registry.
+    """A path that has been checked against the fences.
 
-    GCodeExecutor.execute() only accepts this type — passing a raw list or
-    string raises TypeError. This makes it structurally impossible to send
-    motion commands without the fence check having been run.
+    `GCodeExecutor.execute()` accepts only this, so an unchecked path cannot be run.
+    Get one from `TrajectoryChecker.check_and_wrap()`.
 
-    If violations is non-empty the trajectory is NOT safe; GCodeExecutor will
-    refuse to execute it. TrajectoryChecker.check_and_wrap() raises FenceViolation
-    before creating a CheckedTrajectory with violations, so in normal usage this
-    list will always be empty.
+    The check is not repeated. If fences are added afterwards, plan again.
+
+    Attributes:
+        waypoints: The corners of the path, in mm.
+        checked_at: Local time of the check.
+        violations: The fences that the path enters. Empty for a safe path.
     """
     waypoints: list[Point3D]
     checked_at: datetime
@@ -375,10 +476,7 @@ class CheckedTrajectory:
 
     @property
     def is_safe(self) -> bool:
-        """True if no violations were recorded.
-
-        Always true in normal usage — see class docstring.
-        """
+        """True if the path enters no fence."""
         return len(self.violations) == 0
 
 
@@ -387,39 +485,45 @@ class CheckedTrajectory:
 # ---------------------------------------------------------------------------
 
 def _require_finite(*points: Point3D) -> None:
+    """Raise unless every point has three finite coordinates.
+
+    A NaN would compare as outside every fence and pass the check.
+
+    Args:
+        *points: The points.
+
+    Raises:
+        ValueError: If a point does not have three finite coordinates.
+    """
     for point in points:
         if len(point) != 3 or not all(math.isfinite(v) for v in point):
             raise ValueError(f"Fence check needs finite (x, y, z) coordinates, got {point!r}")
 
 
 class TrajectoryChecker:
-    """Validates waypoint sequences against a FenceRegistry.
-
-    Exact, not sampled — see the module docstring for the two swept shapes
-    (``check_segment`` and ``check_ribbon``) and which moves use which.
-    """
+    """Checks points and paths against the fences in a registry."""
 
     def __init__(self, registry: FenceRegistry):
-        """Bind a checker to a fence registry.
+        """Check against a registry.
 
         Args:
-            registry: Fences to check trajectories against.
+            registry: The fences. Later changes to it are seen.
         """
         self._registry = registry
 
     def check_point(self, x: float, y: float, z: float) -> list[FenceViolation]:
-        """Return violations for a single point (may hit more than one fence).
+        """Find the fences that contain a point.
 
         Args:
-            x: X coordinate.
-            y: Y coordinate.
-            z: Z coordinate.
+            x: X position, in mm.
+            y: Y position, in mm.
+            z: Z position, in mm.
 
         Returns:
-            List of FenceViolation objects for any fences containing this point.
+            One violation for each fence. Empty if the point is clear.
 
         Raises:
-            ValueError: A coordinate is NaN or infinite.
+            ValueError: If a coordinate is not finite.
         """
         _require_finite((x, y, z))
         return [
@@ -429,14 +533,19 @@ class TrajectoryChecker:
         ]
 
     def check_segment(self, p1: Point3D, p2: Point3D) -> list[FenceViolation]:
-        """Return one violation per fence the straight segment p1→p2 touches.
+        """Find the fences that a straight line enters.
+
+        The check is exact, so a thin fence cannot be stepped over.
 
         Args:
-            p1: Segment start point (x, y, z).
-            p2: Segment end point (x, y, z).
+            p1: Start of the line, in mm.
+            p2: End of the line, in mm.
+
+        Returns:
+            One violation for each fence. Empty if the line is clear.
 
         Raises:
-            ValueError: A coordinate is NaN or infinite.
+            ValueError: If a coordinate is not finite.
         """
         _require_finite(p1, p2)
         violations: list[FenceViolation] = []
@@ -447,13 +556,20 @@ class TrajectoryChecker:
         return violations
 
     def check_ribbon(self, p1: Point3D, p2: Point3D) -> list[FenceViolation]:
-        """Like check_segment, but with Z free anywhere in its p1–p2 range along the X/Y line.
+        """Find the fences that a move could enter if Z runs independently of X and Y.
 
-        The swept region of a move whose X/Y and Z legs run independently —
-        see the module docstring.
+        This covers every height between the two ends, all along the path. It is stricter
+        than `check_segment()`.
+
+        Args:
+            p1: Start of the move, in mm.
+            p2: End of the move, in mm.
+
+        Returns:
+            One violation for each fence. Empty if the move is clear.
 
         Raises:
-            ValueError: A coordinate is NaN or infinite.
+            ValueError: If a coordinate is not finite.
         """
         _require_finite(p1, p2)
         z_lo, z_hi = min(p1[2], p2[2]), max(p1[2], p2[2])
@@ -467,13 +583,19 @@ class TrajectoryChecker:
     def check_trajectory(
         self, waypoints: Sequence[Point3D], independent_z: bool = False
     ) -> list[FenceViolation]:
-        """Check every leg of a waypoint sequence. Returns all violations.
+        """Find the fences that a path enters.
 
         Args:
-            waypoints: Points visited in order.
-            independent_z: Check each leg as a ribbon (check_ribbon) rather
-                than a straight segment — for G-code moves, whose Z leg
-                isn't coordinated with X/Y.
+            waypoints: The corners of the path, in mm. A single one is checked as a
+                point.
+            independent_z: Assume that Z runs independently of X and Y, as it does on
+                this gantry.
+
+        Returns:
+            The violations of each leg, in order. Empty if the path is clear.
+
+        Raises:
+            ValueError: If a coordinate is not finite.
         """
         if len(waypoints) < 2:
             if len(waypoints) == 1:
@@ -489,18 +611,19 @@ class TrajectoryChecker:
     def check_and_wrap(
         self, waypoints: Sequence[Point3D], independent_z: bool = False
     ) -> CheckedTrajectory:
-        """Check the trajectory and return a CheckedTrajectory if safe.
-
-        Raises FenceViolation (the first one found) if any part of the path
-        enters an exclusion zone. This is the primary entry point for callers
-        who want the check-then-execute pattern enforced.
-
-        To inspect ALL violations before deciding what to do, call
-        check_trajectory() directly instead.
+        """Check a path, and certify it if it is clear.
 
         Args:
-            waypoints: Points visited in order.
-            independent_z: See check_trajectory().
+            waypoints: The corners of the path, in mm.
+            independent_z: Assume that Z runs independently of X and Y, as it does on
+                this gantry.
+
+        Returns:
+            The certified path.
+
+        Raises:
+            FenceViolation: If the path enters a fence. Only the first is reported.
+            ValueError: If a coordinate is not finite.
         """
         violations = self.check_trajectory(waypoints, independent_z=independent_z)
         if violations:

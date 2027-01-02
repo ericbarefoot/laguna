@@ -1,31 +1,19 @@
-"""Turn saved scans into ground-surface DEMs on a fixed grid.
+"""Process scans into DEMs, and skip those that are up to date.
 
-Per scan: orient the points (:mod:`~laguna.postprocess.orient`, per
-``cfg.orient``), then ROI rectangle and z window (``las2las``), then
-include/exclude shapes, then ``lasnoise``, then ``lasground_new``, then
-``las2dem``, then DEM cells in excluded areas set to nodata.
+The steps are: clip to the region, apply the shapes, remove noise, find the
+ground, and make the grid. Noise goes first because the ground step starts from the
+lowest points, and stray low points would leave pits in the DEM.
 
-Order matters. Noise is removed *before* ground filtering because
-``lasground_new`` seeds its surface from the lowest points. Stray low
-returns left in the data get taken as ground and pull the surface down
-around them. On the first gantry dataset, ground-then-denoise left pits up
-to 18 mm deep and ground-only left pits up to 111 mm deep; denoise-first
-left none. Exclusion zones (e.g. an obstruction that distorts the scan
-around it) are applied before both, so they can't influence the surface
-next to them.
+For each scan, the output folder gets:
 
-Outputs under ``cfg.out_path`` for each scan:
+- `dem/<scan>.tif`: the DEM.
+- `clip/<scan>.laz`: the points that the DEM was made from.
+- `meta/<scan>.json`: settings, input file and point counts.
+- `logs/<scan>.log`: output of the LAStools programs.
+- one row in `manifest.csv`.
 
-- ``dem/<scan>.tif``: float32 DEM, nodata = ``cfg.dem.nodata``
-- ``clip/<scan>.laz``: points that fed the DEM (class 2 = ground)
-- ``meta/<scan>.json``: config, input fingerprint and point counts
-- ``logs/<scan>.log``: LAStools output
-- one row appended to ``manifest.csv``
-
-Files are built in a temp dir and renamed into place, so an interrupted
-run never leaves a half-written output. A scan is skipped when its outputs
-came from the same input file (size + mtime) and the same
-:meth:`~laguna.postprocess.config.PostprocessConfig.processing_hash`.
+Output files are named after the scan only. Scans with the same name from
+different folders replace each other's results.
 """
 
 from __future__ import annotations
@@ -58,19 +46,18 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ScanResult:
-    """Outcome of processing one scan.
+    """Result for one scan.
 
     Attributes:
-        scan: Scan file stem.
-        status: ``"ok"``, ``"skipped"`` (already up to date) or ``"failed"``.
-        n_input: Valid points in the input file.
-        n_roi: Points left after the ROI rectangle and z window.
-        n_shapes: Points left after the include/exclude shapes.
-        n_denoised: Points left after denoising.
-        n_ground: Points classified as ground (None if ground filtering is off).
-        dem_nodata_frac: Share of empty DEM cells within the kept area
-            (excluded areas are not counted).
-        error: Error message when ``status == "failed"``.
+        scan: Scan name.
+        status: `"ok"`, `"skipped"` (up to date) or `"failed"`.
+        n_input: Number of points read.
+        n_roi: Points left after the region and z range.
+        n_shapes: Points left after the include and exclude shapes.
+        n_denoised: Points left after noise removal.
+        n_ground: Ground points. None if that step is off.
+        dem_nodata_frac: Empty part of the kept area, from 0 to 1.
+        error: What went wrong, or None.
     """
 
     scan: str
@@ -98,7 +85,15 @@ MANIFEST_FIELDS = [
 
 
 def output_paths(scan: str | Path, cfg: PostprocessConfig) -> dict[str, Path]:
-    """Return the ``clip``/``dem``/``meta``/``log`` output paths for a scan."""
+    """List where a scan's results go.
+
+    Args:
+        scan: Scan file.
+        cfg: Settings.
+
+    Returns:
+        Paths by kind: `clip`, `dem`, `meta` and `log`.
+    """
     b, out = Path(scan).stem, cfg.out_path
     return {
         "clip": out / "clip" / f"{b}.laz",
@@ -114,7 +109,18 @@ def _fingerprint(path: Path) -> dict:
 
 
 def is_current(scan: str | Path, cfg: PostprocessConfig) -> bool:
-    """Return True if the scan's outputs match its input file and ``cfg``."""
+    """Check whether a scan's results are up to date.
+
+    They are if all files exist, and neither the settings nor the scan file has
+    changed since.
+
+    Args:
+        scan: Scan file.
+        cfg: Settings.
+
+    Returns:
+        True if there is nothing to do.
+    """
     p = output_paths(scan, cfg)
     if not all(p[k].exists() for k in ("clip", "dem", "meta")):
         return False
@@ -132,7 +138,16 @@ def is_current(scan: str | Path, cfg: PostprocessConfig) -> bool:
 
 
 def _require_points(n: int, stage: str, before: int | None) -> None:
-    """Fail the scan if a stage left nothing, rather than write an empty DEM as ``ok``."""
+    """Fail if a step left no points.
+
+    Args:
+        n: Number of points left.
+        stage: Name of the step, for the error message.
+        before: Number of points before it.
+
+    Raises:
+        ValueError: If `n` is 0.
+    """
     if n <= 0:
         raise ValueError(f"no points left after {stage} (had {before})")
 
@@ -150,7 +165,16 @@ def _apply_shapes(src: Path, dst: Path, cfg: PostprocessConfig) -> None:
 
 
 def _mask_dem(src: Path, dst: Path, cfg: PostprocessConfig) -> float:
-    """Blank cells outside the kept area; return the nodata share inside it."""
+    """Empty the DEM cells outside the kept area and write the final file.
+
+    Args:
+        src: DEM from LAStools.
+        dst: File to write.
+        cfg: Settings.
+
+    Returns:
+        Empty part of the kept area, from 0 to 1.
+    """
     with rasterio.open(src) as ds:
         z = ds.read(1).astype("float32")
         profile = ds.profile
@@ -188,20 +212,18 @@ def _append_manifest(out: Path, row: dict) -> None:
 
 
 def process_scan(scan: str | Path, cfg: PostprocessConfig, force: bool = False) -> ScanResult:
-    """Process one scan into a DEM.
+    """Process one scan. Errors are reported in the result, not raised.
 
-    Errors are caught and returned as ``status="failed"`` rather than
-    raised, so one bad scan doesn't stop a batch.
+    Results replace the old ones only when every step has worked. After a failure,
+    the output of the programs is in `logs/<scan>.failed.log`.
 
     Args:
-        scan: The scan's ``.laz``, ``.las`` or ``.npz``; the file actually
-            read is chosen by ``cfg.orient`` (see
-            :func:`~laguna.postprocess.orient.source_file`).
-        cfg: Processing settings.
-        force: Reprocess even if the outputs are already current.
+        scan: Scan file.
+        cfg: Settings.
+        force: If True, process it even if it is up to date.
 
     Returns:
-        The result, with point counts after each stage.
+        The result.
     """
     scan = Path(scan).resolve()
     if not force and is_current(scan, cfg):
@@ -355,7 +377,12 @@ def process_scan(scan: str | Path, cfg: PostprocessConfig, force: bool = False) 
 
 
 def _sweep_stale_tmp(tmp: Path, max_age_s: float = 24 * 3600) -> None:
-    """Remove work dirs left by a killed run. Recent ones may belong to a live run."""
+    """Delete temporary folders left by interrupted runs.
+
+    Args:
+        tmp: Folder that holds them.
+        max_age_s: Only delete those older than this, in seconds.
+    """
     if not tmp.is_dir():
         return
     cutoff = time.time() - max_age_s
@@ -368,10 +395,13 @@ def _sweep_stale_tmp(tmp: Path, max_age_s: float = 24 * 3600) -> None:
 
 
 def find_scans(inputs: Iterable[str | Path]) -> list[Path]:
-    """Expand files and directories (not recursive) to one path per scan, sorted.
+    """List the scans in files and folders.
 
-    A scan saved as both ``.laz`` and ``.npz`` is listed once, by its point
-    file; one saved only as ``.npz`` is listed by that.
+    Args:
+        inputs: Scan files, or folders. Subfolders are not searched.
+
+    Returns:
+        One file for each scan, sorted. The point file is preferred to the `.npz`.
     """
     paths = []
     for i in map(Path, inputs):
@@ -393,19 +423,21 @@ def run(
     force: bool = False,
     progress: Callable[[ScanResult], None] | None = None,
 ) -> list[ScanResult]:
-    """Process every scan in ``inputs`` in parallel.
+    """Process several scans at once.
+
+    A scan that fails does not stop the others.
 
     Args:
-        inputs: Scan files and/or directories of scans.
-        cfg: Processing settings; ``cfg.cores`` scans run at once.
-        force: Reprocess scans whose outputs are already current.
-        progress: Called with each result as it finishes.
+        inputs: Scan files or folders.
+        cfg: Settings.
+        force: If True, process scans that are up to date as well.
+        progress: Called with each result as it is ready.
 
     Returns:
-        One result per scan, sorted by name.
+        The results, sorted by scan name. Check `status` on each.
 
     Raises:
-        ValueError: If ``cfg`` fails :meth:`PostprocessConfig.validate`.
+        ValueError: If the settings are not valid.
     """
     cfg.validate()
     _sweep_stale_tmp(cfg.out_path / "tmp")

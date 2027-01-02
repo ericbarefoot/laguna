@@ -1,4 +1,4 @@
-"""Experiment clock — tracks wall time and experiment runtime simultaneously."""
+"""Experiment clock that can be paused."""
 
 import logging
 import threading
@@ -9,30 +9,29 @@ logger = logging.getLogger(__name__)
 
 
 class ExperimentClock:
-    """Tracks wall clock and experiment runtime independently.
+    """Clock that measures experiment time separately from wall time.
 
-    Runtime advances only while running; it freezes during pause() and resumes
-    from where it left off after resume(). This lets you distinguish elapsed
-    wall time from time spent collecting data. Useful for rehearsals under
-    accelerated time via speed_factor > 1.0.
+    Runtime starts at 0 when the clock starts, stands still while the clock is
+    paused and keeps its final value after `stop()`. It is safe to use from
+    several threads.
 
-    Thread-safe: the scheduler thread reads elapsed() every poll while
-    pause()/resume() are called from the main thread, the safety monitor,
-    and signal handlers. Each transition updates several fields, and a
-    reader landing between two of them saw either a None pause start (a
-    TypeError that silently killed the scheduler thread) or runtime jumping
-    backwards by the length of the pause.
+    It is based on the system clock, so a change to the system time during a run
+    shifts the runtime too.
+
+    Attributes:
+        on_pause: Called with no arguments after each pause. None to disable.
+        on_resume: Called with no arguments after each resume. None to disable.
     """
 
     def __init__(self, speed_factor: float = 1.0) -> None:
-        """Initialize the experiment clock.
+        """Create a stopped clock.
 
         Args:
-            speed_factor: Experiment seconds per real second. 1.0 is real
-                time. Above 1.0 the clock runs fast, so an offline rehearsal
-                of a two-hour run finishes in minutes — see
-                laguna.simulation. Only sensible when nothing is waiting on
-                real hardware, since physical motion cannot be sped up.
+            speed_factor: Experiment seconds per real second. Use values other than 1
+                only for rehearsals, because real hardware does not speed up.
+
+        Raises:
+            ValueError: If `speed_factor` is not positive.
         """
         if speed_factor <= 0:
             raise ValueError(
@@ -64,7 +63,7 @@ class ExperimentClock:
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """Mark T=0 and begin counting runtime.
+        """Start the clock from a runtime of 0. This discards any earlier run.
 
         Raises:
             RuntimeError: If the clock is already running.
@@ -80,12 +79,7 @@ class ExperimentClock:
             self._paused = False
 
     def stop(self) -> None:
-        """Freeze the clock and finalize runtime.
-
-        After this call, elapsed() returns the final runtime value — frozen
-        at this instant, not still counting (it used to keep growing with
-        wall time, so every runtime logged after the run ended was wrong).
-        """
+        """Stop the clock and freeze its runtime. Does nothing if not running."""
         with self._lock:
             if not self._running:
                 return
@@ -98,7 +92,7 @@ class ExperimentClock:
             self._paused = False
 
     def pause(self) -> None:
-        """Freeze the runtime counter while wall clock continues.
+        """Hold the runtime where it is. Does nothing if already paused.
 
         Raises:
             RuntimeError: If the clock is not running.
@@ -113,7 +107,7 @@ class ExperimentClock:
         self._notify(self.on_pause)
 
     def resume(self) -> None:
-        """Unfreeze the runtime counter after a pause().
+        """Let the runtime advance again. Does nothing if not paused.
 
         Raises:
             RuntimeError: If the clock is not running.
@@ -130,10 +124,10 @@ class ExperimentClock:
 
     @staticmethod
     def _notify(hook: Optional[Callable[[], None]]) -> None:
-        """Fire an observer callback; suppress exceptions to protect the clock.
+        """Call an observer, logging any exception instead of raising it.
 
         Args:
-            hook: Optional callback to invoke; no-op if None.
+            hook: `on_pause` or `on_resume`. May be None.
         """
         if hook is None:
             return
@@ -147,7 +141,14 @@ class ExperimentClock:
     # ------------------------------------------------------------------
 
     def _runtime_at(self, wall: float) -> float:
-        """Runtime at wall time `wall`; caller holds the lock."""
+        """Convert a wall time to runtime. The caller must hold the lock.
+
+        Args:
+            wall: Unix time. Ignored while paused or stopped.
+
+        Returns:
+            Runtime in experiment seconds, or 0.0 if never started.
+        """
         if self._start_wall is None:
             return 0.0
         if not self._running:
@@ -158,29 +159,28 @@ class ExperimentClock:
         return (wall - self._start_wall - self._pause_offset) * self._speed
 
     def elapsed(self) -> float:
-        """Return experiment runtime in seconds (excludes paused intervals).
+        """Return the current runtime.
 
         Returns:
-            Runtime in seconds, multiplied by speed_factor. Frozen while
-            paused and once stopped; 0.0 before the first start().
+            Experiment seconds since the start, without paused time. 0.0 if the clock
+            was never started.
         """
         with self._lock:
             return self._runtime_at(time.time())
 
     def wall_time(self) -> float:
-        """Return current Unix wall time.
+        """Return the current wall time.
 
         Returns:
-            Unix epoch timestamp (seconds since 1970-01-01 UTC).
+            Unix time in seconds.
         """
         return time.time()
 
     def now(self) -> Tuple[float, float]:
-        """Capture wall time and runtime simultaneously.
+        """Return wall time and runtime for the same instant.
 
         Returns:
-            Tuple of (wall_time_unix, runtime_s) sampled atomically to prevent
-            drift between the two readings.
+            Tuple of Unix time and runtime, both in seconds.
         """
         with self._lock:
             w = time.time()
@@ -188,12 +188,12 @@ class ExperimentClock:
 
     @property
     def is_running(self) -> bool:
-        """Whether the clock is currently running (started and not stopped)."""
+        """Whether the clock has started and not stopped. True while paused."""
         return self._running
 
     @property
     def is_paused(self) -> bool:
-        """Whether the runtime counter is currently paused (running but paused)."""
+        """Whether the clock is paused."""
         return self._paused
 
     # ------------------------------------------------------------------
@@ -201,17 +201,17 @@ class ExperimentClock:
     # ------------------------------------------------------------------
 
     def wait_until(self, runtime_s: float, poll_interval: float = 0.01) -> None:
-        """Block until elapsed() >= runtime_s.
+        """Block until the runtime reaches a value.
 
-        Uses short polling so pause/resume is respected and the wait can be
-        interrupted cleanly.
+        Runtime does not advance while paused, so a pause extends the wait. If the
+        clock is stopped before the target is reached, this never returns.
 
         Args:
-            runtime_s: Target experiment runtime in seconds.
-            poll_interval: How often to check the clock (seconds).
+            runtime_s: Target runtime in experiment seconds.
+            poll_interval: Real seconds between checks.
 
         Raises:
-            RuntimeError: If the clock is not running.
+            RuntimeError: If the clock is not running when called.
         """
         if not self._running:
             raise RuntimeError("Clock is not running. Call start() first.")

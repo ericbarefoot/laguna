@@ -1,4 +1,4 @@
-"""Rangefinder subsystem classes read on demand from an AL1342 IO-Link master over HTTP."""
+"""Rangefinder subsystems that poll an AL1342 IO-Link master over HTTP."""
 
 from __future__ import annotations
 
@@ -22,33 +22,29 @@ SAFETY_WRITE_TIMEOUT_S = 2.0
 
 
 class RangefinderSubsystem:
-    """Base rangefinder subsystem: synchronous reads over the AL1342's HTTP API.
+    """Base class for a rangefinder behind an AL1342.
 
-    Every reading is a poll of the IO-Link master's process-data endpoint
-    (``read_mm``), the same path the Pi-side profiler uses during a scan, so
-    live readings, scans and calibration all go through one decode. The
-    AL1342's MQTT push is not used: it tops out near 2 Hz where HTTP polling
-    delivers hundreds of samples per second (see docs/MQTT_AL1342_SETUP.md),
-    and nothing was ever configured to publish rangefinder data to it
-    (GH #22). That leaves the master's MQTT features free for other tools.
+    Each `read_mm()` is one HTTP request for the sensor's process data. This
+    class does not use the AL1342's MQTT output. Subclasses supply the decoder
+    and, where the sensor allows it, the emitter control.
 
-    Prefer OD2000Rangefinder or WTT12LRangefinder subclasses in practice,
-    which set subsystem_name and configure the correct decode/calibration.
+    The safety verbs switch the emitter off. They do not stop a scan; the
+    gantry does that.
 
-    Args:
-        config: Dict with keys: pdin_port (1-8), offset_mm (mounting
-            offset), al1342_host (IP of the IO-Link master, required for any
-            real read), calibration_file (optional LinearCalibration CSV),
-            simulated (bool, disables real I/O when True).
+    Attributes:
+        subsystem_name: Config section and `FlumeLab` attribute name.
     """
 
     subsystem_name = "rangefinder"
 
     def __init__(self, config: Dict[str, Any]):
-        """Initialize a rangefinder subsystem.
+        """Configure the sensor without contacting it.
 
         Args:
-            config: Configuration dict (see class docstring for keys).
+            config: Config section. Reads `al1342_host` (needed for real reads),
+                `pdin_port` (1 to 8), `offset_mm` (added to every reading, in mm),
+                `calibration_file` (a `LinearCalibration` CSV) and `simulated`. A
+                `topic` key is ignored with a warning.
         """
         if "topic" in config:
             logger.warning(
@@ -77,13 +73,13 @@ class RangefinderSubsystem:
 
     @classmethod
     def from_config(cls, config: "Config") -> "RangefinderSubsystem":
-        """Build a rangefinder subsystem from lab configuration.
+        """Build the sensor from the lab config.
 
         Args:
-            config: Lab Config with a section named by ``subsystem_name``.
+            config: Lab config with a section named after `subsystem_name`.
 
         Returns:
-            Rangefinder subsystem instance.
+            An unconnected rangefinder.
         """
         return cls(config.get(cls.subsystem_name))
 
@@ -92,17 +88,11 @@ class RangefinderSubsystem:
     # ------------------------------------------------------------------
 
     def connect(self) -> bool:
-        """Confirm the AL1342 answers a process-data read for this port.
-
-        There is no persistent connection — every reading is its own HTTP
-        request — so "connected" means a probe read just succeeded. That
-        catches a wrong host or port here, at connect time, instead of as a
-        mysteriously empty stream later (the failure #22 reported).
+        """Check the configuration with one reading.
 
         Returns:
-            True if the probe read succeeded (or simulated); False if no
-            ``al1342_host`` is configured or the read failed. The reason is
-            logged.
+            True if the reading succeeded, or if simulated. False if `al1342_host`
+            is missing or the reading failed; the reason is logged.
         """
         if self._simulated:
             self._is_connected = True
@@ -125,14 +115,17 @@ class RangefinderSubsystem:
         return True
 
     def disconnect(self) -> None:
-        """Mark disconnected. Nothing is held open, so there is nothing to release."""
+        """Mark the sensor disconnected. The emitter is left as it is."""
         self._is_connected = False
 
     def get_status(self) -> Dict[str, Any]:
-        """Return connection state and the last on-demand reading (no I/O).
+        """Report the last reading without contacting the sensor.
 
-        Readings only happen when something asks for one (``read_mm()``), so
-        ``latest_*`` are as old as the last caller's read, not a live feed.
+        Returns:
+            Dict with `is_connected`, `pdin_port`, `latest_distance_mm` (mm),
+            `latest_wall_time` (Unix time) and `sample_count`. The latest values are
+            None before the first reading. When simulated, the distance is NaN and
+            the time is now.
         """
         if self._simulated:
             return {
@@ -165,20 +158,18 @@ class RangefinderSubsystem:
             )
 
     def activate(self, timeout: float = 5.0) -> None:
-        """Turn on whatever the sensor needs to produce valid readings.
-
-        Default is a no-op; override per device (e.g. for laser emitter control).
+        """Do nothing. Subclasses with a controllable emitter switch it on.
 
         Args:
-            timeout: HTTP timeout, seconds, for devices controlled over HTTP.
+            timeout: HTTP timeout in seconds.
         """
         pass
 
     def deactivate(self, timeout: float = 5.0) -> None:
-        """Undo activate(). Default is a no-op — override per device.
+        """Do nothing. Subclasses with a controllable emitter switch it off.
 
         Args:
-            timeout: HTTP timeout, seconds, for devices controlled over HTTP.
+            timeout: HTTP timeout in seconds.
         """
         pass
 
@@ -193,7 +184,14 @@ class RangefinderSubsystem:
     # confirmed off — which a human reading the event log needs to know.
 
     def _emitter_off(self) -> Optional[str]:
-        """Switch the emitter off, best-effort and bounded. Never raises."""
+        """Switch the emitter off for a safety verb. Never raises.
+
+        Uses the short `SAFETY_WRITE_TIMEOUT_S`, so an unreachable AL1342 does not
+        hold up the rest of a halt.
+
+        Returns:
+            None if it worked. Otherwise a note that the emitter state is unknown.
+        """
         try:
             self.deactivate(timeout=SAFETY_WRITE_TIMEOUT_S)
         except Exception as exc:
@@ -203,12 +201,23 @@ class RangefinderSubsystem:
         return None
 
     def pause(self) -> Optional[str]:
-        """Switch the emitter off; resume() restores it if this object had it on."""
+        """Switch the emitter off and remember whether this object had it on.
+
+        Returns:
+            A note if the emitter could not be switched off, otherwise None.
+        """
         self._laser_on_before_pause = self._laser_on
         return self._emitter_off()
 
     def resume(self) -> Optional[str]:
-        """Switch the emitter back on if it was on when pause() was called."""
+        """Switch the emitter back on if it was on at the last `pause()`.
+
+        Warning:
+            This can turn the laser on.
+
+        Returns:
+            A note if the emitter could not be restored, otherwise None.
+        """
         if not self._laser_on_before_pause:
             return None
         self._laser_on_before_pause = False
@@ -221,27 +230,42 @@ class RangefinderSubsystem:
         return None
 
     def stop(self) -> Optional[str]:
-        """Switch the emitter off. Not resumable: start a new run instead."""
+        """Switch the emitter off. A later `resume()` will not restore it.
+
+        Returns:
+            A note if the emitter could not be switched off, otherwise None.
+        """
         self._laser_on_before_pause = False
         return self._emitter_off()
 
     def estop(self) -> Optional[str]:
-        """Same as stop(): the emitter has no harder halt. Never raises."""
+        """Switch the emitter off. A later `resume()` will not restore it.
+
+        Returns:
+            A note if the emitter could not be switched off, otherwise None.
+        """
         self._laser_on_before_pause = False
         return self._emitter_off()
 
     def read_mm(self, timeout: float = 5.0) -> float:
-        """Take a single on-demand HTTP reading with offset and calibration.
+        """Take one reading over HTTP.
+
+        With a calibration file, the result is the calibrated height. Without one,
+        it is the decoded distance from the sensor. `offset_mm` is added in both
+        cases.
+
+        This does not switch the emitter on first.
 
         Args:
-            timeout: HTTP request timeout in seconds (default 5.0).
+            timeout: HTTP timeout in seconds.
 
         Returns:
-            Calibrated and offset distance in millimeters.
+            Reading in mm. NaN when simulated.
 
         Raises:
-            RuntimeError: If 'al1342_host' not in config, or AL1342
-                returns non-200 code.
+            RuntimeError: If `al1342_host` is not configured, or if the AL1342
+                reports an error.
+            OSError: If the AL1342 cannot be reached.
         """
         if self._simulated:
             return float("nan")
@@ -258,15 +282,13 @@ class RangefinderSubsystem:
         return distance_mm
 
     def _calibration_raw_value(self, decoded: Dict[str, Any]) -> float:
-        """Extract the field from decoded values used for calibration.
-
-        Override for devices calibrated against fields other than distance_mm.
+        """Pick the decoded value that the calibration takes as input.
 
         Args:
-            decoded: Decoded PDIN values dict.
+            decoded: Result of `_decode()`.
 
         Returns:
-            Calibration input value (default: distance_mm).
+            The decoded distance in mm.
         """
         return decoded["distance_mm"]
 
@@ -275,35 +297,50 @@ class RangefinderSubsystem:
     # ------------------------------------------------------------------
 
     def _decode(self, hex_str: str) -> Dict[str, Any]:
-        """Decode raw PDIN hex string to engineering values.
+        """Decode process data. Subclasses override this for their sensor.
 
         Args:
-            hex_str: Hex-encoded PDIN payload.
+            hex_str: Process data as hex.
 
         Returns:
-            Dict of decoded values (layout depends on device subclass).
+            Decoded fields, including `distance_mm`. The base class assumes the
+            OD2000 layout.
         """
         return decode_od2000_pdin(hex_str)
 
 
 class OD2000Rangefinder(RangefinderSubsystem):
-    """OD2000 7002T15 rangefinder subsystem with laser control.
+    """SICK OD2000 laser displacement sensor connected over IO-Link.
 
-    Activates and deactivates the laser emitter via IO-Link acyclic write
-    (IODD index 97/0: value "00" enables laser, "01" disables).
+    Attributes:
+        subsystem_name: `"od2000"`.
     """
 
     subsystem_name = "od2000"
 
     def _decode(self, hex_str: str) -> Dict[str, Any]:
-        """Decode OD2000 PDIN hex string."""
+        """Decode OD2000 process data.
+
+        Args:
+            hex_str: Process data as hex.
+
+        Returns:
+            See `decode_od2000_pdin()`.
+        """
         return decode_od2000_pdin(hex_str)
 
     def activate(self, timeout: float = 5.0) -> None:
-        """Enable the OD2000 laser emitter.
+        """Switch the laser on.
+
+        Writes `00` to IO-Link parameter 97. Writes nothing when simulated.
 
         Args:
-            timeout: HTTP timeout, seconds.
+            timeout: HTTP timeout in seconds.
+
+        Raises:
+            RuntimeError: If `al1342_host` is not configured, or if the AL1342
+                rejects the write.
+            OSError: If the AL1342 cannot be reached.
         """
         if not self._simulated:
             self._require_al1342_host()
@@ -314,10 +351,17 @@ class OD2000Rangefinder(RangefinderSubsystem):
         self._laser_on = True
 
     def deactivate(self, timeout: float = 5.0) -> None:
-        """Disable the OD2000 laser emitter.
+        """Switch the laser off.
+
+        Writes `01` to IO-Link parameter 97. Writes nothing when simulated.
 
         Args:
-            timeout: HTTP timeout, seconds.
+            timeout: HTTP timeout in seconds.
+
+        Raises:
+            RuntimeError: If `al1342_host` is not configured, or if the AL1342
+                rejects the write.
+            OSError: If the AL1342 cannot be reached.
         """
         if not self._simulated:
             self._require_al1342_host()
@@ -329,25 +373,38 @@ class OD2000Rangefinder(RangefinderSubsystem):
 
 
 class WTT12LRangefinder(RangefinderSubsystem):
-    """WTT12L PowerProx rangefinder subsystem via DP4200 analog input bridge.
+    """SICK WTT12L distance sensor read as 4-20 mA through a DP4200 converter.
 
-    The sensor's analog output is digitized through an ifm DP4200 IO-Link
-    analog-input bridge. Laser control not available on this path.
+    Its emitter cannot be switched from here, so `activate()`, `deactivate()`
+    and the safety verbs leave it on.
+
+    A calibration file for this sensor maps current in mA to height, not
+    distance to height.
+
+    Attributes:
+        subsystem_name: `"wtt12l"`.
     """
 
     subsystem_name = "wtt12l"
 
     def _decode(self, hex_str: str) -> Dict[str, Any]:
-        """Decode DP4200 PDIN hex string (WTT12L via analog path)."""
+        """Decode the DP4200's reading of the sensor current.
+
+        Args:
+            hex_str: Process data as hex.
+
+        Returns:
+            See `decode_dp4200_wtt12l_analog_pdin()`. The default span is used.
+        """
         return decode_dp4200_wtt12l_analog_pdin(hex_str)
 
     def _calibration_raw_value(self, decoded: Dict[str, Any]) -> float:
-        """Return current_ma (not distance_mm) for calibration.
+        """Use the sensor current as the calibration input.
 
         Args:
-            decoded: Decoded PDIN values dict.
+            decoded: Result of `_decode()`.
 
         Returns:
-            Current in mA from channel 1 (used as calibration input).
+            Current in mA.
         """
         return decoded["current_ma"]

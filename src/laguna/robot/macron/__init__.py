@@ -1,4 +1,7 @@
-"""Macron Dynamics gantry robot driver for Modusystems OEM-2T/MMC-3T controllers."""
+"""Driver for the Macron Dynamics gantry and its SnapMotion controller.
+
+Most code needs only `GantryController`. The rest are the parts it is built from.
+"""
 
 from .connection import (
     EthernetConnection,

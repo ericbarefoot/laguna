@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-"""Networked Raspberry Pi camera array — synchronised capture over SSH.
+"""Raspberry Pi cameras triggered together over SSH.
 
-This module is the authoritative home of CameraArray and CaptureResult.
-The sandbox/camera_coordinator.py CLI re-exports from here.
-
-Standalone CLI usage (same as the sandbox script):
-    python3 -m laguna.camera.network
-    python3 -m laguna.camera.network --cameras antares.laguna sirius.laguna
-    python3 -m laguna.camera.network --fetch-images --output-dir ./captures
-    python3 -m laguna.camera.network --ssh-key ~/.ssh/id_rsa --check-sync
+The lab computer measures how far each Pi's clock is off, gives every Pi the
+same capture time in its own clock, and collects the images afterwards.
 """
 
 import json
@@ -36,13 +30,14 @@ logger = logging.getLogger(__name__)
 
 
 def assess_spread(spread_ms: float) -> str:
-    """Return a quality label for inter-camera capture spread.
+    """Rate how close together a set of captures was.
 
-    Thresholds:
-        EXCELLENT  < 20 ms
-        GOOD       < 50 ms
-        MARGINAL   < 200 ms
-        POOR       >= 200 ms  — likely an NTP sync problem
+    Args:
+        spread_ms: Time between the first and the last capture, in ms.
+
+    Returns:
+        `EXCELLENT` below 20 ms, `GOOD` below 50, `MARGINAL` below 200, otherwise
+        a text that starts with `POOR`.
     """
     if spread_ms < 20:
         return "EXCELLENT"
@@ -88,37 +83,33 @@ REMOTE_CLOCK_CMD = 'python3 -u -c "import sys,time; [print(time.time(), flush=Tr
 
 @dataclass
 class CaptureResult:
-    """Result of a single camera capture from the networked array.
+    """Result of one trigger on one Pi.
 
     Attributes:
-        hostname: Hostname of the Raspberry Pi camera.
-        success: True if capture succeeded, False otherwise.
-        filename: Path to captured image file on the Pi (None if capture failed).
-        target_time: Target Unix timestamp for capture (PC clock).
-        capture_time_mid: Actual mid-capture Unix timestamp (Pi clock frame).
-        capture_time_mid_pc: Actual mid-capture Unix timestamp (converted to PC clock).
-        capture_duration_ms: Duration of capture exposure in milliseconds.
-        latency_ms: Time from target to actual capture start in milliseconds.
-        clock_offset_s: Measured clock offset (Pi time − PC time) in seconds.
-        error: Error message if capture failed.
-        exposure_mode: "locked" if AE/AWB were disabled and fixed controls applied,
-            "auto" otherwise (None if the agent did not say).
-        exposure_time_us: Exposure the camera reported for the frame (locked captures).
-        analogue_gain: Gain the camera reported for the frame (locked captures).
-        colour_gains: ``[red, blue]`` white-balance gains reported for the frame.
-        exposure_warning: Set when a locked capture's reported values differ from
-            what was commanded; the frame is kept but should not be trusted.
-        timing_warning: Set when a locked capture's exposure started more than
-            half a frame duration plus TIMING_SLACK_MS from its target, early or
-            late (the frame is kept; simultaneity is degraded).
-        frame_duration_us: Frame duration the camera reported (locked captures).
-        runtime_s: Experiment runtime of the trigger (the schedule row's time), used in
-            the local file name; None if there is no experiment clock.
-        target_pc: Wall-clock time (PC clock) the shutter was scheduled for, used in the
-            local file name so every camera in one trigger agrees.
-        timing_source: "sensor" if the times come from the sensor's own exposure
-            timestamp, "call" if they come from when the capture call was made
-            (which can be off by a frame period plus save time).
+        hostname: The Pi.
+        success: Whether it captured a frame.
+        filename: Path of the image on the Pi.
+        target_time: Planned capture time on the Pi's clock, as Unix time.
+        capture_time_mid: Middle of the exposure on the Pi's clock.
+        capture_time_mid_pc: Middle of the exposure on the lab computer's clock.
+        capture_duration_ms: Duration of the capture call in ms. Longer than the
+            exposure.
+        latency_ms: Start minus target in ms. Negative means early.
+        clock_offset_s: Pi clock minus lab clock in seconds. 0 if it could not be
+            measured.
+        error: What went wrong, or None.
+        exposure_mode: `"locked"` or `"auto"`.
+        exposure_time_us: Exposure time used, in µs.
+        analogue_gain: Gain used.
+        colour_gains: White-balance gains used, red and blue.
+        exposure_warning: Set if a locked frame was not taken with the requested
+            values.
+        timing_warning: Set if a locked frame was too far from its target time.
+        timing_source: `"sensor"` if the times come from the sensor, or `"call"`
+            for less exact times.
+        frame_duration_us: Frame period in µs.
+        runtime_s: Experiment time of the trigger, in seconds.
+        target_pc: Planned capture time on the lab computer's clock.
     """
 
     hostname: str
@@ -145,20 +136,18 @@ class CaptureResult:
 
 @dataclass
 class CalibrationResult:
-    """Outcome of calibrating one Pi's exposure and white balance.
+    """Result of calibrating one Pi's exposure.
 
     Attributes:
-        hostname: Hostname of the Raspberry Pi camera.
-        success: True if AE/AWB values were read back.
-        controls: The converged values, ready to confirm and save.
-        converged: True if the sampled frames agreed closely enough.
-        spread: Largest relative max-min across the sampled frames.
-        at_limit: Ways AE ran out of range (exposure at the frame-duration
-            ceiling, gain at the sensor maximum): the scene is too dark to
-            expose well, even though the values converged.
-        filename: Preview JPEG on the Pi (None on failure).
-        local_preview: Where the preview was fetched to, if it was.
-        error: Error message if calibration failed.
+        hostname: The Pi.
+        success: Whether values were measured.
+        controls: The measured values.
+        converged: Whether they had settled.
+        spread: Relative variation while measuring.
+        at_limit: Warnings that the scene is too dark for auto exposure.
+        filename: Path of the preview on the Pi.
+        local_preview: Path of the downloaded preview.
+        error: What went wrong, or None.
     """
 
     hostname: str
@@ -173,7 +162,23 @@ class CalibrationResult:
 
 
 class CameraArray(SubsystemLogging):
-    """Manages a set of networked Raspberry Pi cameras for synchronised capture."""
+    """Raspberry Pi cameras that capture at the same moment.
+
+    There is no lasting connection. Each capture opens SSH to every Pi, copies the
+    agent there and runs it. SSH accepts unknown host keys without asking, so use
+    this only on a trusted network.
+
+    Attributes:
+        subsystem_name: `"pi_cameras"`.
+        hosts: Hostnames of the Pis.
+        ssh_user: User name on the Pis.
+        ssh_key: Private key file, or None.
+        ssh_passphrase: Passphrase of the key, or None.
+        exposure: Exposure settings.
+        output_dir: Folder for downloaded frames.
+        log_level: Level of the operational log for this subsystem.
+        event_log_verbosity: Least severe level written to the event log.
+    """
 
     subsystem_name = "pi_cameras"
 
@@ -189,27 +194,21 @@ class CameraArray(SubsystemLogging):
         exposure: Optional[ExposureSettings] = None,
         output_dir: Optional[str] = None,
     ):
-        """Initialize a networked Pi camera array.
+        """Configure the array without contacting the Pis.
 
         Args:
-            hosts: List of Pi hostnames (default: DEFAULT_CAMERAS).
-            ssh_user: SSH user for Pi connections (default: DEFAULT_SSH_USER).
-            ssh_key: Path to SSH private key file (optional).
-            ssh_passphrase: Passphrase for encrypted SSH key (optional).
-            log_level: Logging level (default 'INFO').
-            event_log_verbosity: Event log verbosity (default 'INFO').
-            simulated: If True, skip real SSH and hardware I/O, return placeholder
-                results (default False; see laguna.simulation module docstring).
-            exposure: Fixed exposure / white-balance settings (default: automatic,
-                the historical behaviour). See laguna.camera.exposure.
-            output_dir: Where fetched frames are written (default:
-                DEFAULT_PI_OUTPUT_DIR). ``setup_run()`` may route it under the
-                run directory unless this was set on purpose.
+            hosts: Hostnames of the Pis.
+            ssh_user: User name on the Pis.
+            ssh_key: Private key file.
+            ssh_passphrase: Passphrase of the key.
+            log_level: Level of the operational log.
+            event_log_verbosity: Least severe level written to the event log.
+            simulated: If True, contact no Pi and return placeholder results.
+            exposure: Exposure settings. Automatic if omitted.
+            output_dir: Folder for downloaded frames. `./captures/pi` if omitted.
 
         Raises:
-            ValueError: If ``exposure`` is a locked mode that has no controls for
-                one of ``hosts`` — found here, before a run starts, so a gap never
-                becomes silently automatic frames.
+            ValueError: If exposure is locked and a host has no values.
         """
         self.hosts = hosts
         self.ssh_user = ssh_user
@@ -227,14 +226,18 @@ class CameraArray(SubsystemLogging):
 
     @classmethod
     def from_config(cls, config: "Config") -> "CameraArray":
-        """Build from the lab's Config (its 'pi_cameras:' section).
+        """Build the array from the lab config.
 
-        hosts defaults to [] here, not this class's own DEFAULT_CAMERAS
-        (real named lab cameras) — a pi_cameras: section with some other
-        key set but no explicit hosts: must not silently target real
-        hardware. ssh_user defaults to "ucrs" here, not this class's own
-        "pi" default — both match laguna.experiment.runner's historical
-        setup_run() defaults, which this classmethod replaces.
+        Without `hosts`, the array is empty. The default user is `ucrs`.
+
+        Args:
+            config: Lab config with a `pi_cameras` section.
+
+        Returns:
+            The array.
+
+        Raises:
+            ValueError: If the exposure settings are invalid.
         """
         pi_cfg = config.get("pi_cameras")
         return cls(
@@ -271,17 +274,15 @@ class CameraArray(SubsystemLogging):
     def _exec_agent(
         self, hostname: str, agent_args: str, timeout: float
     ) -> "tuple[Optional[dict], Optional[str]]":
-        """Deploy the agent to one Pi, run it, and parse its JSON line.
+        """Copy the agent to one Pi, run it and read its answer. Never raises.
 
         Args:
-            hostname: Pi to run on.
-            agent_args: Already shell-quoted arguments after the agent path
-                (e.g. ``"capture 1700000000.0 /tmp/x"``).
-            timeout: Seconds from now (PC clock) to wait for the agent to finish.
+            hostname: The Pi.
+            agent_args: Command line for the agent, quoted for the shell.
+            timeout: Longest time the agent may run, in seconds.
 
         Returns:
-            ``(data, None)`` on success, or ``(None, error_message)``. An
-            ``{"error": ...}`` result from the agent is returned as an error.
+            Tuple of the answer and an error text. One of the two is None.
         """
         self._log(hostname, "Connecting via SSH...")
         try:
@@ -358,13 +359,15 @@ class CameraArray(SubsystemLogging):
     def _run_capture_on_host(
         self, hostname: str, target_time: float, timeout: float = 60.0
     ) -> CaptureResult:
-        """Open SSH connection, deploy agent, execute capture, return result.
+        """Capture one frame on one Pi and check its exposure and timing.
 
-        timeout: seconds from now (PC clock) to wait for the agent to finish.
+        Args:
+            hostname: The Pi.
+            target_time: Capture time on the Pi's clock, as Unix time.
+            timeout: Longest time the agent may run, in seconds.
 
-        In a locked exposure mode the host's fixed controls are sent to the
-        agent, and the frame's reported values are checked against them: a
-        difference sets ``exposure_warning`` on the result.
+        Returns:
+            The result. A frame with the wrong exposure or timing is kept and marked.
         """
         try:
             controls = self.exposure.controls_for(hostname)
@@ -410,12 +413,15 @@ class CameraArray(SubsystemLogging):
 
     @staticmethod
     def _timing_warning(result: CaptureResult) -> Optional[str]:
-        """Describe a locked capture whose exposure start is off its target.
+        """Check whether a frame was close enough to its target time.
 
-        The allowed window is half a frame duration (the agent targets the
-        first frame starting after target minus half a frame) plus
-        TIMING_SLACK_MS. Frames that started early are flagged as well as late
-        ones: an early frame is just as far from simultaneous.
+        Half a frame period plus 50 ms is allowed.
+
+        Args:
+            result: The capture.
+
+        Returns:
+            A warning, or None.
         """
         if result.latency_ms is None:
             return None
@@ -430,19 +436,16 @@ class CameraArray(SubsystemLogging):
         )
 
     def calibrate(self, warmup_s: Optional[float] = None) -> Dict[str, CalibrationResult]:
-        """Let AE/AWB converge on every Pi and read back the values they chose.
+        """Measure settled exposure values on every Pi at once.
 
-        Meant to be run by an operator at the start of an experiment, under
-        the lighting the run will use, via ``laguna-picam calibrate``. It
-        captures nothing for the dataset and is never scheduled.
+        Run this under the experiment's lighting. It changes no settings; save the
+        values with `save_calibration()`.
 
         Args:
-            warmup_s: Seconds to run auto mode before sampling (default: the
-                ``exposure.warmup_s`` setting).
+            warmup_s: Settling time in seconds. Defaults to the configured one.
 
         Returns:
-            Results keyed by hostname. Failures are returned, not raised, so
-            one dead Pi does not hide the others' results.
+            One result for each host. When simulated, all of them are failures.
         """
         warmup = self.exposure.warmup_s if warmup_s is None else warmup_s
         if self._simulated:
@@ -499,13 +502,14 @@ class CameraArray(SubsystemLogging):
     def fetch_calibration_previews(
         self, results: Dict[str, CalibrationResult], output_dir: Path
     ) -> None:
-        """Download each calibration preview JPEG so the operator can eyeball it.
+        """Download the calibration previews and set `local_preview`.
 
-        Sets ``local_preview`` on each result that was fetched. Once the local
-        copy is non-empty and the same size as the Pi's, the Pi copy is
-        removed so previews do not pile up in the Pi's ``/tmp``. A failed fetch
-        is reported on stdout and does not fail calibration; the Pi copy is
-        then left in place.
+        A preview is deleted from its Pi once it has arrived. Failures are printed and
+        skipped.
+
+        Args:
+            results: Results from `calibrate()`. Updated in place.
+            output_dir: Folder for the previews.
         """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -544,10 +548,9 @@ class CameraArray(SubsystemLogging):
                             pass
 
     def log_exposure_settings(self) -> None:
-        """Record the exposure mode (and fixed values) for each host in the event log.
+        """Write the exposure settings to the event log.
 
-        Called once at the start of a run so the log says what the frames
-        that follow were captured with.
+        Logs a warning if exposure is automatic.
         """
         if not self.exposure.locked:
             logger.warning(
@@ -568,11 +571,15 @@ class CameraArray(SubsystemLogging):
             )
 
     def connect(self) -> bool:
-        """No persistent connection needed — SSH is opened per capture."""
+        """Do nothing. Use `check_connectivity()` to test the Pis.
+
+        Returns:
+            Always True.
+        """
         return True
 
     def disconnect(self) -> None:
-        """No persistent connection to close."""
+        """Do nothing; no connection stays open."""
         pass
 
     # ------------------------------------------------------------------
@@ -586,23 +593,43 @@ class CameraArray(SubsystemLogging):
     # means a real gap.
 
     def pause(self) -> Optional[str]:
-        """Nothing to quiesce: captures are one-shot and scheduler-driven."""
+        """Do nothing. A capture already sent to the Pis will finish.
+
+        Returns:
+            None.
+        """
         return None
 
     def resume(self) -> Optional[str]:
-        """Nothing to restore: pause() changed nothing."""
+        """Do nothing.
+
+        Returns:
+            None.
+        """
         return None
 
     def stop(self) -> Optional[str]:
-        """Nothing to quiesce: captures are one-shot and scheduler-driven."""
+        """Do nothing. A capture already sent to the Pis will finish.
+
+        Returns:
+            None.
+        """
         return None
 
     def estop(self) -> Optional[str]:
-        """Nothing to quiesce: captures are one-shot. Never raises."""
+        """Do nothing. A capture already sent to the Pis will finish.
+
+        Returns:
+            None.
+        """
         return None
 
     def get_status(self) -> Dict[str, Any]:
-        """Return configured state. Does not make SSH connections."""
+        """Report the configuration. The Pis are not contacted.
+
+        Returns:
+            Dict with `hosts`, `ssh_user`, `ssh_key` and `exposure_mode`.
+        """
         return {
             "subsystem": self.subsystem_name,
             "hosts": self.hosts,
@@ -612,7 +639,11 @@ class CameraArray(SubsystemLogging):
         }
 
     def check_connectivity(self) -> Dict[str, bool]:
-        """SSH into each host and check that it responds."""
+        """Test the SSH connection to each Pi.
+
+        Returns:
+            True or False by hostname.
+        """
         results: Dict[str, bool] = {}
         for hostname in self.hosts:
             try:
@@ -628,27 +659,20 @@ class CameraArray(SubsystemLogging):
     def _measure_clock_offset(
         self, hostname: str, samples: int = CLOCK_SAMPLES
     ) -> "tuple[float, float]":
-        """Measure one Pi's clock offset NTP-style over a persistent connection.
+        """Measure how far one Pi's clock is off.
 
-        Starting ``python3 -c 'print(time.time())'`` per sample reads the Pi's
-        clock only after interpreter start-up (tens of ms on a Pi), which breaks
-        the assumption that the reading sits at the middle of the round trip
-        and biases the offset by roughly that start-up time. Here one remote
-        loop answers a line per request, so the clock is read at the moment
-        the request arrives, and the sample with the shortest round trip (least
-        queueing) is used. The first reply, which includes interpreter
-        start-up, is discarded.
+        Takes several readings over one connection and uses the one with the shortest
+        round trip.
 
         Args:
-            hostname: Pi to measure.
-            samples: Number of timed requests after the warm-up one.
+            hostname: The Pi.
+            samples: Number of readings.
 
         Returns:
-            ``(offset_s, rtt_s)``: Pi time minus PC time, and the round trip of
-            the sample it came from.
+            Tuple of Pi clock minus lab clock and the round trip, both in seconds.
 
         Raises:
-            Exception: Any SSH / parse failure; callers treat it as unmeasured.
+            Exception: If the Pi cannot be reached or does not answer.
         """
         client = self._connect(hostname)
         try:
@@ -676,7 +700,12 @@ class CameraArray(SubsystemLogging):
             client.close()
 
     def check_clock_sync(self) -> Dict[str, float]:
-        """Return clock offset (Pi time − PC time) in seconds for each host."""
+        """Measure how far each Pi's clock is off.
+
+        Returns:
+            Pi clock minus lab clock in seconds, by hostname. NaN if it could not be
+            measured.
+        """
         offsets: Dict[str, float] = {}
         for hostname in self.hosts:
             try:
@@ -686,7 +715,12 @@ class CameraArray(SubsystemLogging):
         return offsets
 
     def _measure_offsets(self) -> Dict[str, float]:
-        """Measure clock offset for each host (used before trigger_capture)."""
+        """Measure each Pi's clock before a capture.
+
+        Returns:
+            Pi clock minus lab clock in seconds, by hostname. NaN if it could not be
+            measured.
+        """
         offsets: Dict[str, float] = {}
         for hostname in self.hosts:
             try:
@@ -702,17 +736,23 @@ class CameraArray(SubsystemLogging):
     def trigger_capture(
         self, lead_time: Optional[float] = None, runtime_s: Optional[float] = None
     ) -> List[CaptureResult]:
-        """Trigger simultaneous capture on all cameras.
+        """Capture on every Pi at the same moment.
+
+        Blocks until the Pis are done. If a Pi's clock cannot be measured, its clock is
+        assumed to be right.
+
+        Warning:
+            A Pi that has not answered 30 s after the capture time is left out of the
+            result. Compare the hostnames with `hosts` to notice it.
 
         Args:
-            lead_time: Seconds from now to the capture instant. Default:
-                DEFAULT_LEAD_TIME, or LOCKED_LEAD_TIME when exposure is
-                locked (the Pis need time to apply the fixed values first).
-            runtime_s: Experiment runtime of this trigger, put in the local file
-                names. Default: the attached clock's elapsed time, if any.
+            lead_time: Time between now and the capture, in seconds. Defaults to 5 s,
+                or 10 s if exposure is locked.
+            runtime_s: Experiment time for the file names, in seconds. Defaults to the
+                lab clock.
 
-        Measures per-host clock offsets then adjusts each camera's target
-        timestamp so they all fire at the same wall-clock moment.
+        Returns:
+            One result for each Pi that answered.
         """
         if lead_time is None:
             lead_time = LOCKED_LEAD_TIME if self.exposure.locked else DEFAULT_LEAD_TIME
@@ -771,27 +811,15 @@ class CameraArray(SubsystemLogging):
 
     @staticmethod
     def frame_path(result: CaptureResult, output_dir: Path, simulated: bool = False) -> Path:
-        """Where a captured frame is stored on the PC.
-
-        One subdirectory per Pi, and the DSLR naming convention
-        (:func:`laguna.camera.naming.frame_stamp`)::
-
-            <output_dir>/<host>/<host>_t<runtime>_<UTC wall time>.jpg
-
-        The runtime is the trigger's (the schedule row's time) and the wall time
-        is the *scheduled* capture instant on the PC clock, so every Pi in one
-        trigger agrees to the millisecond and the name does not depend on the
-        Pi's own clock. The Pi-side name is not used: it is transient and
-        derived from the Pi's offset-corrected target.
+        """Work out where a frame is stored on the lab computer.
 
         Args:
-            result: A capture result (needs ``hostname``; ``runtime_s`` and
-                ``target_pc`` are used when set).
-            output_dir: Base directory for the Pi frames.
-            simulated: Mark the name ``_simulated`` for a rehearsal placeholder.
+            result: The capture.
+            output_dir: Base folder. Each Pi gets its own subfolder.
+            simulated: If True, add `_simulated` to the name.
 
         Returns:
-            The destination path; nothing is created.
+            The path. Nothing is created.
         """
         host = safe_name(result.hostname)
         suffix = Path(result.filename).suffix if result.filename else ""
@@ -808,17 +836,19 @@ class CameraArray(SubsystemLogging):
         *,
         delete_remote: bool = True,
     ) -> Dict[str, Path]:
-        """SFTP-download captured images from each Pi to output_dir on the PC.
+        """Download the captured images.
 
-        Each frame goes to its own per-Pi subdirectory under ``output_dir``,
-        named by :meth:`frame_path`.
+        Each file is compared in size with the Pi's copy, which is then deleted. After a
+        failed download the Pi's copy is kept, and the failure is printed but not
+        written to the event log.
 
-        Removes each remote file on the Pi once the local copy is non-empty
-        and the same size as the Pi file (unless ``delete_remote=False``), so
-        the Pi's ``/tmp`` does not fill up during long runs. Downloads go to a
-        ``.part`` file first. A failed, empty or short download is not
-        reported as a capture: the Pi file is left in place, and any
-        ``.part`` file is left behind for inspection.
+        Args:
+            results: Results from `trigger_capture()`.
+            output_dir: Base folder. Each Pi gets its own subfolder.
+            delete_remote: If False, keep the Pi's copies.
+
+        Returns:
+            Local files by hostname. Only good downloads are included.
         """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -899,13 +929,11 @@ class CameraArray(SubsystemLogging):
         return local_paths
 
     def _log_frame_warnings(self, result: CaptureResult, local: Path) -> None:
-        """Log exposure-mismatch / off-target-timing warnings for a captured frame.
+        """Write a frame's exposure and timing warnings to the event log.
 
         Args:
-            result: The capture result.
-            local: Where the frame is (or will be) on the PC. It is logged as
-                ``file=`` so a warning matches its image directly; ``remote=``
-                is the Pi path, which is deleted once the download is verified.
+            result: The capture.
+            local: Path the frame will have on the lab computer.
         """
         # Notes are space-separated key=value pairs, so no spaces in values.
         if result.exposure_warning:
@@ -921,10 +949,13 @@ class CameraArray(SubsystemLogging):
 
     @staticmethod
     def _exposure_fields(result: CaptureResult) -> Dict[str, Any]:
-        """Event-log fields describing how a frame was exposed.
+        """Pick the exposure values to log with a frame.
 
-        ``exposure_mode`` is always present when the agent reported one, so a
-        locked capture whose values were not reported is visible as such.
+        Args:
+            result: The capture.
+
+        Returns:
+            The values that are known.
         """
         fields: Dict[str, Any] = {}
         if result.exposure_mode is not None:
@@ -938,7 +969,16 @@ class CameraArray(SubsystemLogging):
         return fields
 
     def report_simultaneity(self, results: List[CaptureResult]) -> dict:
-        """Compute timing statistics and print a summary."""
+        """Print and return how close together the captures were.
+
+        Args:
+            results: Results from `trigger_capture()`.
+
+        Returns:
+            Dict with `n_cameras`, `n_successful`, `n_failed`, `spread_ms` (ms),
+            `assessment` and `per_camera`. The spread is None with fewer than two good
+            captures.
+        """
         successful = [r for r in results if r.success and r.capture_time_mid is not None]
 
         summary: dict = {
@@ -994,19 +1034,17 @@ class CameraArray(SubsystemLogging):
 
 
 def _resolve_passphrase(cli_value: Optional[str]) -> Optional[str]:
-    """Resolve SSH passphrase from multiple sources in priority order.
+    """Find the passphrase for the SSH key.
 
-    Checks sources in this order:
-    1. cli_value argument (if provided)
-    2. LAGUNA_SSH_PASSPHRASE environment variable
-    3. ~/.config/laguna/ssh_passphrase file
-    4. Interactive getpass prompt
+    Tries the argument, then `$LAGUNA_SSH_PASSPHRASE`, then
+    `~/.config/laguna/ssh_passphrase`, and then asks at the terminal. Prints which
+    one it used, but not the passphrase.
 
     Args:
-        cli_value: SSH passphrase from CLI (takes priority if provided).
+        cli_value: Passphrase from the command line or config.
 
     Returns:
-        The resolved passphrase string, or None if no passphrase found or provided.
+        The passphrase, or None.
     """
     import getpass
     import os

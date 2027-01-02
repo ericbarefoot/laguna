@@ -1,7 +1,7 @@
-"""WHB04B wire format: input report decoding and LCD report encoding.
+"""Data format of the WHB04B pendant.
 
-Layout from the LinuxCNC ``xhc-whb04b-6`` component, checked against the
-lab's pendant on 2026-12-23 (laguna#72). Pure functions of bytes, no I/O.
+Decodes input reports and encodes screen updates. Nothing here talks to the
+device. The layout follows the `xhc-whb04b-6` component of LinuxCNC.
 """
 
 from __future__ import annotations
@@ -38,14 +38,17 @@ _NUMBERED_AXES = 0x80
 
 
 class ReportDecoder:
-    """Turns a stream of input reports into events.
+    """Turns input reports into events.
 
-    The checksum byte is ignored: it depends on a seed only the host sets and
-    its rule is only partly reverse-engineered.
+    Reports carry the current state, so this compares each one with the last. It
+    ignores the checksum, whose rule is not fully known.
+
+    Attributes:
+        connected: Whether the pendant has reported and has not been lost since.
     """
 
     def __init__(self) -> None:
-        """Start disconnected, with nothing held."""
+        """Create a decoder that has seen no report."""
         self.connected = False
         self._held: frozenset[Button] = frozenset()
         self._axis: str | None = None
@@ -53,11 +56,19 @@ class ReportDecoder:
 
     @property
     def held(self) -> frozenset[Button]:
-        """Buttons currently down, as last reported."""
+        """Buttons that are down."""
         return self._held
 
     def lose(self, reason: DisconnectReason, detail: str = "") -> list[Event]:
-        """Drop all state; return a Disconnected event if we were connected."""
+        """Mark the pendant as lost and forget its state.
+
+        Args:
+            reason: Why it was lost.
+            detail: Error text.
+
+        Returns:
+            One `Disconnected` event, or nothing if it was not connected.
+        """
         was_connected = self.connected
         self.connected = False
         self._held = frozenset()
@@ -66,7 +77,14 @@ class ReportDecoder:
         return [Disconnected(reason, detail)] if was_connected else []
 
     def feed(self, report: bytes) -> list[Event]:
-        """Decode one input report. Anything that is not one yields nothing."""
+        """Decode one report.
+
+        Args:
+            report: Bytes from the receiver.
+
+        Returns:
+            Events in order. Empty if the bytes are not an input report.
+        """
         if len(report) != INPUT_REPORT_LENGTH or report[0] != INPUT_REPORT_ID:
             return []
         _, _, key1, key2, speed_code, axis_code, raw_delta, _ = report
@@ -103,20 +121,20 @@ class ReportDecoder:
 def encode_display(
     mode: DisplayMode, coordinates: Sequence[float], numbered: bool = False, feed: int = 0
 ) -> list[bytes]:
-    """Build the three feature reports that update the LCD.
+    """Encode a screen update.
 
     Args:
-        mode: Mode label to show.
-        coordinates: Exactly three values, shown to four decimal places.
-        numbered: Name the rows X1, Y1, Z1 instead of X, Y, Z.
-        feed: Whole number for the "F:" and "S:" screens. The pendant shows F:
-            by itself, over the label, after Macro-1 (its Feed+ button).
+        mode: Mode label.
+        coordinates: Three values, shown to four decimals.
+        numbered: If True, name the rows X1, Y1 and Z1 instead of X, Y and Z.
+        feed: Whole number for the feed rate and spindle screens. The pendant
+            switches to the feed rate by itself after Macro-1.
 
     Returns:
-        Three 8-byte feature reports, to be sent in order.
+        Three reports to send in this order.
 
     Raises:
-        ValueError: Not three values, or one is non-finite or too large to show.
+        ValueError: If there are not three values, or one cannot be shown.
     """
     if len(coordinates) != 3:
         raise ValueError(f"need 3 coordinates, got {len(coordinates)}")

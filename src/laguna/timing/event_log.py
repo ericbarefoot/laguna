@@ -1,4 +1,4 @@
-"""Event log — append-only CSV record of all experiment events."""
+"""Append-only CSV record of what happened during an experiment."""
 
 import csv
 import os
@@ -16,17 +16,15 @@ _HEADER = [
 
 
 def _last_event_id(path: Path) -> int:
-    """Read the last well-formed event_id from an existing event log.
+    """Find the last event ID in an existing log.
 
-    Scans from the end to find the most recent valid row, so resumed
-    experiments continue ID numbering past existing rows (never restart at 1
-    and collide) even if the final row was left malformed by a crash.
+    Skips rows without a valid ID, such as one cut short by a crash.
 
     Args:
-        path: Path to the event log file.
+        path: Event log file.
 
     Returns:
-        The highest event_id in the file, or 0 if none found or no valid rows.
+        The ID, or 0 if there is none.
     """
     with open(path, newline="") as f:
         rows = list(csv.reader(f))
@@ -40,7 +38,14 @@ def _last_event_id(path: Path) -> int:
 
 
 def _ends_with_newline(path: Path) -> bool:
-    """True if the file's last byte is a newline (or the file is empty)."""
+    """Check whether a file ends with a line break.
+
+    Args:
+        path: File to check.
+
+    Returns:
+        True if it does, or if it is empty.
+    """
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
         if f.tell() == 0:
@@ -50,48 +55,23 @@ def _ends_with_newline(path: Path) -> bool:
 
 
 class EventLog:
-    """Thread-safe append-only CSV log of experiment events.
+    """Thread-safe event log written to a CSV file.
 
-    Each call to log() writes one row immediately and flushes to disk.
-    The file is created (with a header) on first open if it does not exist;
-    if it already exists the header is not re-written, so logs from resumed
-    experiments accumulate in the same file, and event_id continues from
-    the last row already there rather than restarting at 1.
+    Each row is flushed to disk before `log()` returns, so it survives a power
+    cut. Opening an existing file adds to it and continues its numbering.
 
-    This is the archival record — the narrative that ships alongside a
-    published experiment's data, so it stays terse and human-readable by
-    design: state-changing actions and milestones only ("weir moved to
-    300mm", "scan completed"), not passive polling/status reads or
-    low-level operational detail (connections, individual motion segments)
-    — see laguna.subsystem_logging's module docstring for that split.
-
-    Columns:
-        event_id        — 1-based, monotonic per file (not per process —
-                           see _last_event_id)
-        wall_time_iso    — ISO-8601 UTC timestamp
-        wall_time_unix   — Unix epoch float
-        runtime_s        — experiment runtime at time of event
-        subsystem        — which subsystem generated the event
-        event_type       — name/type of the event
-        result           — "ok", "failed", or custom string
-        notes            — freeform additional context
-        refers_to        — event_id of a prior row this one explains/
-                           annotates (e.g. an operator note added after a
-                           pause), or empty
+    The columns are `event_id`, `wall_time_iso` (UTC), `wall_time_unix`,
+    `runtime_s`, `subsystem`, `event_type`, `result`, `notes` and `refers_to`.
     """
 
     def __init__(self, path: str) -> None:
-        """Initialize the event log.
+        """Open a log, creating the file and its directory if needed.
 
-        Creates the file with a header row on first open (or if it exists
-        but is empty); if the file already has rows, appends to it without
-        re-writing the header so resumed experiments accumulate in the same
-        log. A last row left without its newline by a crash mid-write is
-        terminated first — otherwise the next row would be glued onto it
-        and both would be lost to a CSV reader.
+        If a crash left the last row without a line break, one is added so that the
+        next row stays separate.
 
         Args:
-            path: File path for the CSV event log.
+            path: CSV file to append to.
         """
         self._path = Path(path)
         self._lock = threading.Lock()
@@ -126,20 +106,21 @@ class EventLog:
         notes: str = "",
         refers_to: Optional[int] = None,
     ) -> int:
-        """Append one event row to the log and flush to disk.
+        """Append one event.
+
+        The wall time is taken now. A log that has been closed is reopened, so late
+        events are kept.
 
         Args:
-            runtime_s: Experiment runtime in seconds when the event occurred.
-            subsystem: Name of the subsystem generating this event.
-            event_type: Type/name of the event.
-            result: Status string, typically "ok" or "failed" or an error.
-            notes: Optional freeform context about the event.
-            refers_to: Optional event_id of a prior row this event explains
-                or annotates (e.g., an operator note added after a pause).
+            runtime_s: Experiment time of the event, in seconds.
+            subsystem: Name of the subsystem that acted.
+            event_type: What happened, such as `"go_to_elevation"`.
+            result: Outcome. `"ok"`, or text such as `"error: ..."`.
+            notes: Free text.
+            refers_to: ID of an earlier event that this one is about.
 
         Returns:
-            This row's event_id; capture it to let later notes refer back
-            to this specific event via the refers_to parameter.
+            The new event's ID.
         """
         now = time.time()
         iso = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
@@ -159,7 +140,7 @@ class EventLog:
         return event_id
 
     def close(self) -> None:
-        """Flush and close the event log file. A later log() reopens it."""
+        """Flush and close the file. Safe to call twice."""
         with self._lock:
             if self._fh.closed:
                 return

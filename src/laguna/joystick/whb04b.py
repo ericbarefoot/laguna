@@ -1,12 +1,10 @@
-"""Linux hidraw driver for the XHC WHB04B wireless pendant.
+"""Driver for the XHC WHB04B wireless pendant on Linux.
 
-Two hardware behaviours shape this driver (laguna#72):
+The USB receiver disappears and returns about every 10 s unless a program keeps
+it open, so this driver holds it and reopens it when needed.
 
-* The receiver drops off the USB bus, about 10 s present and 10 s absent,
-  unless a program holds it open. So it is kept open, and ``read()`` reopens
-  it when it comes back.
-* The pendant sends nothing while a button is simply held, and idle reports
-  only sometimes. Silence therefore means neither alive nor dead.
+The pendant sends nothing while a button is held, and little when idle.
+Silence does not show whether it is still there.
 """
 
 from __future__ import annotations
@@ -29,7 +27,14 @@ _MAX_REPORTS_PER_READ = 128  # hidraw itself buffers 64
 
 
 def find_receiver(sysfs: Path = Path("/sys/class/hidraw")) -> str | None:
-    """Return the /dev/hidrawN path of the pendant receiver, or None."""
+    """Find the pendant's USB receiver.
+
+    Args:
+        sysfs: Folder that lists the devices.
+
+    Returns:
+        Path such as `/dev/hidraw3`, or None.
+    """
     for node in sorted(sysfs.glob("hidraw*")):
         try:
             uevent = (node / "device/uevent").read_text()
@@ -48,19 +53,22 @@ def _set_feature(fd: int, report: bytes) -> None:
 
 
 class Whb04bPendant:
-    """The real pendant, read from ``/dev/hidraw*``. Commands no motion."""
+    """The real pendant. Only reports input; it never moves anything.
+
+    The user needs permission to read the device, which a udev rule can give.
+    """
 
     def __init__(
         self,
         finder: Callable[[], str | None] = find_receiver,
         connect_timeout_s: float = 25.0,
     ) -> None:
-        """Set up the driver without touching the device.
+        """Configure the driver without opening the device.
 
         Args:
-            finder: Returns the receiver's device path, or None if absent.
-            connect_timeout_s: How long ``connect()`` waits for the receiver,
-                which may be in the absent part of its cycle.
+            finder: Function that returns the receiver's path, or None.
+            connect_timeout_s: Longest time that `connect()` waits for the receiver,
+                in seconds. Allow for the time that it is away.
         """
         self._finder = finder
         self._connect_timeout_s = connect_timeout_s
@@ -72,20 +80,19 @@ class Whb04bPendant:
 
     @property
     def connected(self) -> bool:
-        """True once a report has arrived and no loss has been seen since."""
+        """Whether the pendant has reported and has not been lost since."""
         return self._decoder.connected
 
     @property
     def receiver_open(self) -> bool:
-        """True while the USB receiver is held open. Says nothing about the pendant."""
+        """Whether the USB receiver is open. The pendant itself may still be off."""
         return self._fd is not None
 
     def connect(self) -> None:
-        """Wait for the receiver and hold it open.
+        """Wait for the receiver and open it.
 
         Raises:
-            TimeoutError: The receiver did not appear (or could not be opened;
-                check the udev rule in docs/JOYSTICK_PENDANT.md).
+            TimeoutError: If it was not found or could not be opened in time.
         """
         self._wanted = True
         deadline = time.monotonic() + self._connect_timeout_s
@@ -99,7 +106,7 @@ class Whb04bPendant:
             time.sleep(0.2)
 
     def disconnect(self) -> None:
-        """Close the receiver and forget pendant state."""
+        """Close the receiver and forget the pendant's state."""
         with self._lock:
             self._wanted = False
             self._close()
@@ -107,12 +114,15 @@ class Whb04bPendant:
             self._pending = []
 
     def read(self, timeout_s: float = 0.1) -> list[Event]:
-        """Return the events seen within ``timeout_s``.
+        """Return new input, including everything that has piled up.
 
-        Waits for a first report, then returns it together with every other
-        report already buffered. After the receiver is lost,
-        later calls reopen it when it returns; the pendant counts as connected
-        again only once a report arrives.
+        If the receiver was lost, this tries to open it again.
+
+        Args:
+            timeout_s: Longest wait for the first report, in seconds.
+
+        Returns:
+            Events in order. Empty if nothing happened.
         """
         with self._lock:
             return self._read(timeout_s)
@@ -150,14 +160,19 @@ class Whb04bPendant:
         numbered: bool = False,
         feed: int = 0,
     ) -> bool:
-        """Show a mode label and three coordinates on the LCD.
+        """Update the screen.
 
-        ``numbered`` names the rows X1, Y1, Z1 instead of X, Y, Z. ``feed`` is
-        shown only on the "F:" screen, which the pendant brings up by itself.
+        Args:
+            mode: Mode label.
+            coordinates: Three values, shown to four decimals.
+            numbered: If True, name the rows X1, Y1 and Z1 instead of X, Y and Z.
+            feed: Whole number for the feed rate screen.
 
         Returns:
-            False if nothing could be sent. A failed send also closes the
-            receiver, and the next ``read()`` reports the disconnect.
+            False if it could not be sent. A failed write also closes the receiver.
+
+        Raises:
+            ValueError: If the coordinates cannot be shown.
         """
         reports = encode_display(mode, coordinates, numbered, feed)
         with self._lock:

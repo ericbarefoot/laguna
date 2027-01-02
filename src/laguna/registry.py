@@ -1,25 +1,15 @@
-"""Config-section name -> subsystem class, for FlumeLab.add(name)/add_all().
+"""Map from config-section name to subsystem class.
 
-An explicit dict rather than decorator-based auto-registration: there are
-only a handful of subsystems, and a table you can read top to bottom avoids
-import-order/circular-import surprises. See docs/CONTRIBUTING.md's "Adding
-a New Subsystem" section for the from_config(cls, config: Config) contract
-every entry here implements.
+`FlumeLab.add(name)` and `FlumeLab.add_all()` look names up in
+`SUBSYSTEM_REGISTRY`. Each class must provide
+`from_config(cls, config: Config)`.
 
-laguna.camera.manager.CameraManager is deliberately not registered — it
-takes a list of per-camera dicts rather than a single config-file section,
-and has no from_config() precedent; construct and lab.add() it directly.
+Two classes are left out on purpose. Build them yourself and pass the object
+to `lab.add()`:
 
-laguna.mqtt.subscriber.MqttSubscriber is also deliberately not registered,
-even though it has a from_config() and a subsystem_name: weir, gauge and
-flow already build their own private MqttSubscriber from the shared 'mqtt:'
-section (see their from_config()), and nothing reads a standalone lab.mqtt —
-registering it here would make add_all() open a second, redundant real
-broker connection for any config that happens to have a top-level 'mqtt:'
-section (e.g. one written just to override broker_host/broker_port for
-them), including under simulate=True, since laguna.simulation's drop-list only covers registered
-subsystems. Build and lab.add() an MqttSubscriber directly if you actually
-need a standalone one.
+- `CameraManager` takes a list of cameras, not one config section.
+- `MqttSubscriber` would open a second broker connection under `add_all()`,
+  because the weir, gauge and flow subsystems each make their own.
 """
 
 from typing import Dict, Type

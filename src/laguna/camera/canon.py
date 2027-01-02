@@ -1,38 +1,15 @@
-"""Canon EOS DSLR control over USB via libgphoto2.
+"""Driver for one Canon DSLR over USB, through gphoto2.
 
-Vendored from Minsik's (@yukms) dualcam-timelapse
-(https://github.com/yukms/dualcam-timelapse) — the connect/settings/capture
-core of its ``CanonCamera`` — and reworked to fit laguna (GH issue #60). The
-timelapse loop, YAML loading and positional port pairing are gone: laguna's
-scheduler, ``Config`` and serial-number binding replace them.
+Based on `CanonCamera` from https://github.com/yukms/dualcam-timelapse.
 
-**Cameras are identified by body serial, never by USB port.** A gphoto2
-port (``usb:BBB,DDD``) embeds the kernel's device number, which changes on
-every re-enumeration — a power cycle, a replug, an extender hiccup. The USB
-descriptor's own serial is empty on the Rebel T7, so neither udev nor
-libusb can tell two identical bodies apart; only the EOS serial read over
-PTP after opening (``eosserialnumber``) can. Binding by port alone would
-let a reconnect silently swap two cameras' output folders.
+Cameras are found by body serial number. USB port names change whenever a
+camera is unplugged or switched off, so a port cannot tell two bodies apart.
 
-**Pre-flight refuses rather than warns.** gphoto2 cannot turn the mode
-dial, and in any mode but M the camera quietly ignores the shutter and/or
-aperture it was sent, so a run would collect a full series at the wrong
-exposure without an error. The same goes for autofocus hunting between
-frames and auto power-off dropping the camera off USB mid-run. Every
-setting written is read back and compared.
+Each downloaded file is compared in size with the camera's copy. With
+`capture_target="card"`, files also stay on the memory card until space runs
+low. Only files that downloaded correctly are deleted from it.
 
-**Every download is verified; card files are a backup.** Each local copy
-is checked against the camera's copy's size and file signature. With
-``capture_target="card"`` (the default) captures go to the memory card,
-whose copy becomes eligible for deletion only once verified, and is freed
-oldest-first only when free space falls below a reserve — so the card
-holds a rolling backup of the most recent shots for as long as it has
-room. ``capture_target="ram"`` is for a body with no card: the camera keeps
-the shot only until it is downloaded, so a failed download is a lost
-frame with no second copy anywhere.
-
-``scripts/setup_dslr_udev.py`` lists attached cameras with their serial,
-port and physical USB path, and writes matching udev rules.
+Run `scripts/setup_dslr_udev.py` to list attached cameras and their serials.
 """
 
 from __future__ import annotations
@@ -95,23 +72,27 @@ _SIGNATURES = {
 
 
 class DslrError(RuntimeError):
-    """Base class for DSLR failures the caller should act on."""
+    """Base class for DSLR errors."""
 
 
 class CameraIdentityError(DslrError):
-    """The camera on a port is not the one configured (serial mismatch)."""
+    """No attached camera has the configured serial number."""
 
 
 class CameraNotReadyError(DslrError):
-    """Pre-flight failed: the camera is not in a state fit to collect data."""
+    """The camera's state or settings are not fit for a run."""
 
 
 class CaptureVerificationError(DslrError):
-    """A downloaded file does not match its card copy."""
+    """A downloaded file is not a good copy, or would replace an existing file."""
 
 
 def _gp():
-    """Import gphoto2 lazily so laguna imports without the optional extra."""
+    """Import gphoto2 when it is first needed.
+
+    Returns:
+        The `gphoto2` module.
+    """
     import gphoto2 as gp
 
     return gp
@@ -119,7 +100,13 @@ def _gp():
 
 @dataclass
 class Exposure:
-    """Manual exposure, written to the camera and verified by read-back."""
+    """Manual exposure, in the words that the camera uses.
+
+    Attributes:
+        iso: ISO value, such as `"100"`.
+        aperture: f-number, such as `"8"`.
+        shutter: Shutter time, such as `"1/60"`.
+    """
 
     iso: str
     aperture: str
@@ -127,10 +114,16 @@ class Exposure:
 
     @classmethod
     def from_config(cls, cfg: Dict[str, Any]) -> "Exposure":
-        """Build from a config mapping; every field is required.
+        """Read the exposure from a config section.
+
+        Args:
+            cfg: Section with `iso`, `aperture` and `shutter`.
+
+        Returns:
+            The exposure.
 
         Raises:
-            ValueError: If any of iso/aperture/shutter is missing.
+            ValueError: If one of them is missing.
         """
         missing = [k for k in ("iso", "aperture", "shutter") if k not in cfg]
         if missing:
@@ -138,13 +131,24 @@ class Exposure:
         return cls(str(cfg["iso"]), str(cfg["aperture"]), str(cfg["shutter"]))
 
     def as_widgets(self) -> Dict[str, str]:
-        """Map to gphoto2 config widget names."""
+        """Return the values by gphoto2 setting name.
+
+        Returns:
+            Dict with `iso`, `aperture` and `shutterspeed`.
+        """
         return {"iso": self.iso, "aperture": self.aperture, "shutterspeed": self.shutter}
 
 
 @dataclass
 class CaptureRecord:
-    """Everything one shutter release produced."""
+    """Result of one trigger on one camera.
+
+    Attributes:
+        camera: Camera name.
+        files: Downloaded files that passed the checks.
+        card_files: (folder, name) of each file on the camera.
+        error: What went wrong, or None.
+    """
 
     camera: str
     files: List[Path] = field(default_factory=list)
@@ -153,13 +157,20 @@ class CaptureRecord:
 
     @property
     def ok(self) -> bool:
-        """True when every file the shot produced is safely on disk."""
+        """Whether every file arrived and passed the checks."""
         return self.error is None and bool(self.files)
 
 
 @dataclass
 class DetectedCamera:
-    """A Canon found on the bus by discover_cameras()."""
+    """A camera found on USB.
+
+    Attributes:
+        model: Model name.
+        port: gphoto2 port, such as `usb:001,005`. Changes on reconnection.
+        serial: Body serial number, or None if it could not be read.
+        usb_path: Physical USB socket, such as `1-4.2`, or None.
+    """
 
     model: str
     port: str
@@ -168,11 +179,13 @@ class DetectedCamera:
 
 
 def port_from_device(device: str) -> Optional[str]:
-    """Translate a ``/dev/bus/usb/BBB/DDD`` node (or a udev symlink to one).
+    """Find the gphoto2 port behind a device path.
+
+    Args:
+        device: Path such as `/dev/cam_left`, made by a udev rule.
 
     Returns:
-        The gphoto2 port string ``usb:BBB,DDD``, or None if the path does not
-        exist or isn't a USB device node.
+        Port such as `usb:001,005`, or None if the camera is not there.
     """
     try:
         real = Path(os.path.realpath(device))
@@ -184,10 +197,14 @@ def port_from_device(device: str) -> Optional[str]:
 
 
 def usb_path_for_port(port: str, sysfs: str = "/sys/bus/usb/devices") -> Optional[str]:
-    """Physical USB path (e.g. ``1-9.1``) of the device behind a gphoto2 port.
+    """Find the physical USB socket of a port.
 
-    This is what a udev rule matches with ``KERNELS==``: it stays the same
-    across re-enumeration as long as the cable stays in the same hub port.
+    Args:
+        port: gphoto2 port, such as `usb:001,005`.
+        sysfs: Folder that lists USB devices.
+
+    Returns:
+        Path such as `1-4.2`, which stays the same for one socket, or None.
     """
     try:
         bus, dev = (int(x) for x in port.split(":", 1)[1].split(","))
@@ -204,17 +221,25 @@ def usb_path_for_port(port: str, sysfs: str = "/sys/bus/usb/devices") -> Optiona
 
 
 def detect_ports() -> List[Tuple[str, str]]:
-    """Return ``(model, port)`` for every camera gphoto2 can see."""
+    """List attached cameras without opening them.
+
+    Returns:
+        (model, port) pairs.
+    """
     gp = _gp()
     found = gp.Camera.autodetect()
     return [(found.get_name(i), found.get_value(i)) for i in range(found.count())]
 
 
 def open_camera(port: str):
-    """Open a gphoto2 camera on a specific port.
+    """Open the camera on one port.
+
+    Args:
+        port: gphoto2 port.
 
     Returns:
-        ``(camera, context)``, initialised.
+        handles (tuple): The gphoto2 camera and its context. Close it with
+            `camera.exit(context)`.
     """
     gp = _gp()
     context = gp.Context()
@@ -227,7 +252,15 @@ def open_camera(port: str):
 
 
 def read_serial(camera, context) -> Optional[str]:
-    """Read the EOS body serial over PTP; None if the body doesn't report one."""
+    """Read the body serial number.
+
+    Args:
+        camera (object): Open gphoto2 camera.
+        context (object): Its context.
+
+    Returns:
+        The serial number, or None if it cannot be read.
+    """
     try:
         return str(camera.get_config(context).get_child_by_name("eosserialnumber").get_value())
     except Exception:
@@ -235,11 +268,12 @@ def read_serial(camera, context) -> Optional[str]:
 
 
 def discover_cameras() -> List[DetectedCamera]:
-    """Open each attached camera just long enough to read its serial.
+    """List attached cameras with their serial numbers.
 
-    Only for listing (the CLI). CanonDslr.connect() does its own scan and
-    keeps the matching camera open rather than reopening it — Canon bodies
-    need a settling period between PTP sessions.
+    Opens each camera for a moment, so do not call this while one is in use.
+
+    Returns:
+        The cameras. One that cannot be opened has no serial.
     """
     out = []
     for model, port in detect_ports():
@@ -267,10 +301,21 @@ def _check_signature(path: Path) -> bool:
 
 
 class CanonDslr:
-    """One Canon EOS body, bound by serial and guarded by a pre-flight.
+    """One Canon DSLR, tied to its serial number.
 
-    Not thread-safe on its own; DslrCameraSubsystem gives each camera its own
-    thread and its own gphoto2 context, so cameras never share one.
+    Not safe to use from two threads at once. `DslrCameraSubsystem` takes care of
+    that.
+
+    Attributes:
+        name: Camera name, used in logs.
+        serial: Body serial number.
+        exposure: Exposure applied at connection.
+        output_dir: Folder for downloaded files.
+        imageformat: Image format setting, or None to keep the camera's.
+        device: Device path to try first, or None.
+        card_reserve_shots: Free space to keep on the card, in shots.
+        capture_target: `"card"` or `"ram"`.
+        port: Current gphoto2 port, or None.
     """
 
     def __init__(
@@ -284,26 +329,23 @@ class CanonDslr:
         card_reserve_shots: int = 500,
         capture_target: str = "card",
     ) -> None:
-        """Describe a camera; nothing touches USB until connect().
+        """Configure a camera without connecting.
 
         Args:
-            name: Laguna's name for this camera, used in filenames and logs.
-            serial: EOS body serial (``python -m laguna.camera.canon``).
-            exposure: Manual exposure to apply and verify.
-            output_dir: Directory downloads are written to.
-            imageformat: Camera ``imageformat`` value (e.g. ``"RAW + L"``);
-                None leaves the camera's setting alone.
-            device: Optional udev symlink to this camera's USB node, tried
-                first as a hint. Its serial is still checked.
-            card_reserve_shots: Free card space (in shots, as the camera
-                reports it) below which verified card files are deleted.
-                Unused with ``capture_target="ram"``.
-            capture_target: ``"card"`` (default) keeps a backup on the
-                memory card; ``"ram"`` is for a body with no card, and
-                leaves the downloaded copy as the only one.
+            name: Camera name.
+            serial: Body serial number.
+            exposure: Exposure to apply.
+            output_dir: Folder for downloaded files.
+            imageformat: gphoto2 image format. None keeps the camera's setting.
+            device: Device path from a udev rule, tried before the other ports.
+            card_reserve_shots: When fewer shots than this fit on the card, the oldest
+                downloaded ones are deleted from it.
+            capture_target: `"card"` keeps a copy on the memory card. `"ram"` keeps
+                none, so a failed download loses the frame. gphoto2 has one setting
+                for all cameras on a computer.
 
         Raises:
-            ValueError: If ``capture_target`` is not ``"card"`` or ``"ram"``.
+            ValueError: If `capture_target` is unknown.
         """
         if capture_target not in CAPTURE_TARGETS:
             raise ValueError(
@@ -326,7 +368,7 @@ class CanonDslr:
 
     @property
     def is_connected(self) -> bool:
-        """Whether a PTP session is open."""
+        """Whether the camera is open."""
         return self._camera is not None
 
     # ------------------------------------------------------------------
@@ -334,17 +376,14 @@ class CanonDslr:
     # ------------------------------------------------------------------
 
     def connect(self, skip_ports: Tuple[str, ...] = ()) -> None:
-        """Find this camera by serial, open it, and run the pre-flight.
-
-        Tries the ``device`` hint first, then every other attached camera.
-        Cameras with a different serial are closed again untouched.
+        """Find the camera by serial number, open it and check it.
 
         Args:
-            skip_ports: Ports already bound to other cameras — not opened.
+            skip_ports: Ports that other cameras already use.
 
         Raises:
-            CameraIdentityError: No attached camera has this serial.
-            CameraNotReadyError: Found, but the pre-flight failed.
+            CameraIdentityError: If no attached camera has this serial number.
+            CameraNotReadyError: If the camera fails `preflight()`.
         """
         if self.is_connected:
             return
@@ -392,7 +431,7 @@ class CanonDslr:
             raise
 
     def disconnect(self) -> None:
-        """Close the PTP session. Never raises."""
+        """Close the camera. Never raises."""
         if self._camera is not None:
             try:
                 self._camera.exit(self._context)
@@ -403,10 +442,10 @@ class CanonDslr:
         self.port = None
 
     def _settle(self, max_s: float = SETTLE_MAX_S) -> None:
-        """Wait until the body stops reporting events after a settings change.
+        """Wait until the camera stops sending events.
 
-        A capture fired while the body is still applying settings fails with
-        ``[-110] I/O in progress``; dualcam slept a fixed 3 s here.
+        Args:
+            max_s: Longest wait in seconds.
         """
         gp = _gp()
         deadline = time.monotonic() + max_s
@@ -432,7 +471,14 @@ class CanonDslr:
         return self._camera.get_config(self._context)
 
     def read_setting(self, key: str) -> Optional[str]:
-        """Read one config widget's value; None if the body lacks it."""
+        """Read one setting from the camera.
+
+        Args:
+            key: gphoto2 setting name.
+
+        Returns:
+            The value, or None if it cannot be read.
+        """
         try:
             return str(self._config().get_child_by_name(key).get_value())
         except Exception:
@@ -462,13 +508,14 @@ class CanonDslr:
             )
 
     def preflight(self) -> None:
-        """Refuse to collect unless the camera is fit to.
+        """Check the camera and apply its settings.
 
-        Checks the things gphoto2 cannot fix (mode dial, focus switch, auto
-        power-off), then writes and reads back everything it can.
+        The mode dial must be on M, the lens on manual focus, and automatic power-off
+        disabled. There must be room for at least 10 shots. This then sets the capture
+        target, format and exposure, reads each one back, and sets the camera's clock.
 
         Raises:
-            CameraNotReadyError: With every failed check listed.
+            CameraNotReadyError: If a check fails or a setting does not stick.
         """
         problems = []
         mode = self.read_setting("autoexposuremode")
@@ -513,17 +560,10 @@ class CanonDslr:
         )
 
     def _sync_clock(self) -> None:
-        """Set the body's clock from the PC's, so EXIF times can be trusted.
+        """Set the camera's clock from this computer.
 
-        Laguna's filenames carry PC time either way; this is for the EXIF
-        timestamps inside the images. Writing ``datetime`` directly does
-        nothing on the T7 — only libgphoto2's ``syncdatetime`` trigger does.
-        After it, both lab T7s wrote EXIF DateTimeOriginal in **UTC**
-        (checked against the PC, 2026-10-05). The read-back values can't
-        confirm it: ``datetimeutc`` came back stale on one body and an hour
-        out on the other while both images were right, so nothing here
-        compares them. A failed sync is logged, not refused — it affects
-        metadata only, never whether a frame is kept.
+        A failure is only logged. It affects the times stored in the images, not the
+        file names.
         """
         try:
             config = self._config()
@@ -538,7 +578,11 @@ class CanonDslr:
         logger.info("[%s] camera clock synced from the PC", self.name)
 
     def available_shots(self) -> Optional[int]:
-        """Free card space as the camera reports it, in shots."""
+        """Read how many more shots fit.
+
+        Returns:
+            Number of shots at the current format, or None if it cannot be read.
+        """
         value = self.read_setting("availableshots")
         try:
             return int(value) if value is not None else None
@@ -554,18 +598,18 @@ class CanonDslr:
         return 2 if "+" in fmt else 1
 
     def capture(self, stem: str) -> CaptureRecord:
-        """Release the shutter, download and verify every file it produced.
+        """Take one picture and download it.
 
-        Files land as ``<output_dir>/<stem><ext>``. Each is written to a
-        ``.part`` file, checked against the card copy, then renamed, so a
-        file without ``.part`` is always a verified copy.
+        A failed download is tried once more. A file has a `.part` suffix until it has
+        passed the checks. The camera can block for about 90 s if its card is missing
+        or full.
 
         Args:
-            stem: Filename without extension; the caller makes it unique.
+            stem: File name without a suffix. An existing file is never replaced.
 
         Returns:
-            A CaptureRecord; ``error`` set (never raised) when any file is
-            missing or fails verification — card files are then kept.
+            The record. Errors are reported in `error`, and the card then keeps its
+            files.
         """
         gp = _gp()
         record = CaptureRecord(camera=self.name)
@@ -649,7 +693,11 @@ class CanonDslr:
         return target
 
     def _free_card_space(self) -> None:
-        """Delete oldest verified card shots while free space is below the reserve."""
+        """Delete the oldest downloaded shots while the card is below its reserve.
+
+        Only deletes shots that this object took and checked. Deletes at most 10 in one
+        call.
+        """
         freed = 0
         while self._verified_on_card and freed < _MAX_FREE_PER_CAPTURE:
             shots = self.available_shots()
@@ -675,11 +723,14 @@ class CanonDslr:
 # ----------------------------------------------------------------------
 
 def udev_rule(name: str, usb_path: str) -> str:
-    """A udev rule giving the camera at physical ``usb_path`` the symlink /dev/<name>.
+    """Write a udev rule that names the camera in one USB socket.
 
-    Matches the hub port, not the camera: the T7's USB serial is empty, so
-    this is the only stable thing udev can see. gvfs is left to
-    scripts/toggle-canon-gvfs.sh, which owns that on/off state.
+    Args:
+        name: Name to create under `/dev`.
+        usb_path: Physical USB path, from `usb_path_for_port()`.
+
+    Returns:
+        The rule, as one line.
     """
     return (
         f'SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", '

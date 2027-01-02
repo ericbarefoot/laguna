@@ -1,36 +1,10 @@
-"""Two-tier logging for subsystems: event log vs. operational log.
+"""Let subsystems record their own actions in the experiment's event log.
 
-**The event log** (laguna.timing.EventLog, written via this mixin's
-log_event()) is the terse, archival narrative — it ships alongside
-published experiment data as metadata, so it stays to state-changing
-actions and milestones only: "weir moved to 300mm", "scan completed",
-"inflow on". It is emphatically not a record of passive reads or status
-polls (a gauge reading, a periodic get_status() snapshot) — those measure
-the experiment's state without changing it, so by default they don't
-belong here (see laguna.experiment.runner's log_as_event opt-in for the
-cases where a human decides an infrequent poll IS a milestone worth
-archiving).
+There are two independent levels. `log_level` sets what the subsystem prints
+to the operational log. `event_log_verbosity` sets what it writes to the
+permanent event log.
 
-**The operational log** is everything else worth knowing about but not
-worth archiving: connections firing, broad motion commands (one line per
-lab.gantry.move_to() call, not one per tessellated G-code segment), and —
-at DEBUG — the low-level detail underneath. It is deliberately just
-standard Python `logging`, not a second structured file format: every
-laguna module already has its own `logging.getLogger(__name__)`, so this
-tier costs nothing new to adopt beyond calling it. See
-FlumeLab._configure_operational_log() for how it's leveled and (optionally)
-persisted to a file under the run directory.
-
-FlumeLab.add() duck-types on attach_event_log() (see core.py) and wires any
-subsystem that inherits this mixin to the run's shared event_log/clock, so
-scripts and laguna.experiment.runner no longer need to hand-roll
-``lab.event_log.log(...)`` calls after every subsystem action — the
-subsystem logs its own key actions via log_event(). log_level and
-event_log_verbosity are deliberately independent: an experiment often wants
-a quiet terminal but a complete event_log audit trail, or the reverse
-during hardware bring-up. FlumeLab(debug=True) (see set_global_debug())
-overrides every subsystem's own log_level with DEBUG for troubleshooting,
-without needing to edit each one's config section individually.
+Log actions that change the experiment, not routine readings.
 """
 
 import logging
@@ -46,24 +20,29 @@ _GLOBAL_DEBUG = False
 
 
 def set_global_debug(enabled: bool) -> None:
-    """Set global DEBUG mode for all laguna loggers.
+    """Turn lab-wide debug logging on or off.
 
-    Called by FlumeLab(debug=True) to override all subsystem log_level configs.
+    While it is on, `attach_event_log()` does not apply each subsystem's own
+    `log_level`. Set it before subsystems are attached. It does not undo levels
+    that have been applied.
 
     Args:
-        enabled: If True, set all laguna loggers to DEBUG; if False, leave
-            subsystem log_level configs in control.
+        enabled: True to ignore the per-subsystem levels.
     """
     global _GLOBAL_DEBUG
     _GLOBAL_DEBUG = enabled
 
 
 class SubsystemLogging:
-    """Mixin giving a subsystem self.log_event(), wired by FlumeLab.add().
+    """Mixin that gives a subsystem `log_event()`.
 
-    Concrete subsystems read log_level / event_log_verbosity from their own
-    config section in __init__ and assign them to self — the class
-    attributes below are just the "key absent" default.
+    `FlumeLab.add()` calls `attach_event_log()` on any subsystem that has it. The
+    subclass must define `subsystem_name`, and sets the two levels from its
+    config section.
+
+    Attributes:
+        log_level: Level of the operational log, such as `"INFO"`.
+        event_log_verbosity: Least severe level written to the event log.
     """
 
     log_level: str = "INFO"
@@ -73,13 +52,14 @@ class SubsystemLogging:
     _clock: Optional[Any] = None
 
     def attach_event_log(self, event_log: Any, clock: Any) -> None:
-        """Wire this subsystem's log_event() calls to the run's event log.
+        """Connect this subsystem to the run's event log and clock.
 
-        Called automatically by FlumeLab.add() for subsystems with this method.
+        Also applies `log_level` to the logger of the module that defines the class,
+        unless global debug is on. Every class in that module shares the logger.
 
         Args:
-            event_log: EventLog instance to write to.
-            clock: ExperimentClock for elapsed time.
+            event_log: The run's `EventLog`.
+            clock: The run's `ExperimentClock`.
         """
         self._event_log = event_log
         self._clock = clock
@@ -89,16 +69,16 @@ class SubsystemLogging:
             )
 
     def log_event(self, action: str, level: str = "INFO", result: str = "ok", **fields: Any) -> None:
-        """Record a key action to the event log.
+        """Write one action to the event log.
 
-        No-op before attach_event_log() is called, or if `level` is below
-        the subsystem's event_log_verbosity threshold.
+        Does nothing if no event log is attached, or if `level` is below
+        `event_log_verbosity`.
 
         Args:
-            action: Action type string.
-            level: Log level (DEBUG, INFO, WARNING, etc.).
-            result: Result string (e.g., 'ok', 'error: ...')
-            **fields: Additional key=value pairs for the log record.
+            action: Event type to record, such as `"go_to_elevation"`.
+            level: Severity of the event.
+            result: Outcome to record.
+            **fields: Details, written to the notes column as `key=value` pairs.
         """
         if self._event_log is None or self._clock is None:
             return

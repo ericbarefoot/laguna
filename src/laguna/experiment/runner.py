@@ -1,4 +1,4 @@
-"""Experiment setup and blocking-run utilities."""
+"""Build a lab from a config file, schedule its actions and run it."""
 
 import itertools
 import logging
@@ -22,14 +22,15 @@ logger = logging.getLogger(__name__)
 
 
 def _validate_trigger_config(section_name: str, cfg: dict) -> None:
-    """Validate that scheduling options are not mutually exclusive.
+    """Check that a section uses only one way to choose its times.
 
     Args:
-        section_name: Config section name for error messages.
-        cfg: Config dictionary to validate.
+        section_name: Name of the section, for the error message.
+        cfg: The section.
 
     Raises:
-        ValueError: If conflicting scheduling options are present.
+        ValueError: If more than one of `use_schedule`, `interval_s` and
+            `trigger_at` is set.
     """
     use = cfg.get("use_schedule", False)
     has_interval = "interval_s" in cfg
@@ -53,76 +54,39 @@ def schedule_action(
     schedule_col: Optional[str] = None,
     exclusive_with: Optional[str] = None,
 ) -> None:
-    """Register any action on the experiment scheduler via interval_s, trigger_at, or use_schedule.
+    """Schedule an action at the times that a config section asks for.
 
-    This is the same building block every built-in subsystem's scheduled
-    action (gauge polling, weir/flow setpoints, camera captures, gocator
-    scans) goes through in setup_run() below — promoted to a public
-    function so a user-defined action spanning multiple subsystems (e.g.
-    a tiled Gocator survey, or a repeated WTT12L transect) gets the exact
-    same scheduling-mode choice and config validation as a built-in one,
-    instead of hand-rolling interval/trigger_at/use_schedule dispatch. See
-    docs/subsystems/experiment.md#user-defined-scheduled-actions for a
-    worked example.
+    The section sets one of these. With none, nothing is scheduled.
 
-    `cfg` doesn't have to come from a subsystem's own config section — a
-    user-defined action can use any dict-shaped section under its own
-    name (e.g. a `tiled_scan:` block) as long as it has at most one of
-    `use_schedule`/`interval_s`/`trigger_at`.
+    - `interval_s`: repeat every so many seconds.
+    - `trigger_at`: list of times in seconds.
+    - `use_schedule`: if true, the times in the schedule table.
 
-    Every action registered here is guarded against overlapping itself:
-    Scheduler._fire() spawns a fresh daemon thread on every due firing
-    with no awareness of whether the previous firing is still running
-    (see laguna.timing.scheduler) — if an action's real duration can
-    exceed its own interval/schedule spacing, a naive registration lets
-    two copies run concurrently. Per this project's own priority ordering
-    (missed/corrupted data is worse than pausing — see safety.py's module
-    docstring), the guard here escalates to a lab-wide pause rather than
-    silently skipping or letting them race: a schedule dense enough to
-    make an action still be running when it's due again is an experiment
-    *design* problem (the interval/schedule doesn't match how long the
-    action actually takes), not something to paper over at runtime.
-
-    By default that's the *only* exclusion — two differently-named actions
-    (e.g. a weir setpoint and a camera capture) can always run
-    concurrently, since each gets its own private lock. Pass the same
-    `exclusive_with` tag to two (or more) schedule_action() calls to make
-    them mutually exclusive with each other too — e.g. a Gocator scan and
-    a camera capture that must not fire while the gantry is mid-scan:
-
-        schedule_action(lab, scan_cfg, "gocator", "tiled_scan",
-                         action=tiled_scan, exclusive_with="gantry_busy")
-        schedule_action(lab, cam_cfg, "pi_cameras", "capture",
-                         action=capture, exclusive_with="gantry_busy")
-
-    Both still can't overlap *themselves* either way — `exclusive_with`
-    only widens the group, it never narrows self-exclusion.
+    If the action comes due while its last run is still going, the lab is paused
+    and the new run is skipped. Actions with the same `exclusive_with` name cannot
+    overlap each other either.
 
     Args:
-        lab: FlumeLab instance to register actions with.
-        cfg: Config dict with scheduling options (mutually exclusive) —
-            just needs `interval_s`, `trigger_at`, or `use_schedule`.
-        subsystem: Name shown in the event log / scheduler for this action
-            — an existing subsystem name, or any label for a user-defined
-            multi-subsystem action.
-        name: Action name for the scheduler.
-        action: Optional fixed action callable (zero-arg). Ignored if
-            action_factory is set.
-        action_factory: Optional factory(t_s) -> Callable for
-            schedule-dependent actions (use_schedule mode only — lets the
-            action see which schedule row triggered it).
-        exp_schedule: ExperimentSchedule for use_schedule mode.
-        schedule_col: Optional schedule column to filter by (for fixed
-            actions) — only rows where this column is truthy fire.
-        exclusive_with: Optional tag naming a shared exclusion group.
-            Any other schedule_action() calls using this same tag on this
-            `lab` become mutually exclusive with this one, in addition to
-            each still being self-exclusive. Omit for the default of
-            "only exclusive with itself."
+        lab: The lab.
+        cfg: The config section. It may be your own.
+        subsystem: Subsystem name for the event log.
+        name: Action name for the event log.
+        action: Function to call, without arguments.
+        action_factory: Used only with `use_schedule`, in place of `action`. Called
+            with each time in seconds; returns the function to call then.
+        exp_schedule: The schedule. Without it, `use_schedule` only logs a warning
+            and schedules nothing.
+        schedule_col: True/false column that selects the rows. If the table does
+            not have it, every row is used.
+        exclusive_with: Name shared by actions that must not overlap.
 
     Raises:
-        ValueError: If more than one of use_schedule/interval_s/trigger_at
-            is set in `cfg`.
+        ValueError: If the section sets more than one option, or if the column has
+            blank cells.
+
+    Example:
+        >>> schedule_action(lab, {"interval_s": 600}, "pi_cameras", "capture",
+        ...                 action=capture, exclusive_with="gantry_busy")
     """
     _validate_trigger_config(subsystem, cfg)
     use_sched = cfg.get("use_schedule", False)
@@ -191,28 +155,22 @@ def schedule_action(
 
 
 def _make_survey_action(lab: FlumeLab, name: str, spec: dict) -> Callable:
-    """Build the zero-arg closure the scheduler fires for one ``surveys:`` entry.
+    """Make the function that runs one survey.
 
-    Each firing plans afresh (``swath_mm: auto`` reads the live active area) and
-    runs against a **new** checkpoint file, so a periodic survey measures the
-    whole plan every time instead of finding every pass already "complete"
-    from the last firing. The checkpoint is kept, never deleted: if a firing is
-    interrupted, it records exactly which passes finished, for a manual resume
-    with ``SurveyRunner(lab, survey, checkpoint=CheckpointStore(path, resume=True))``.
-    A firing interrupted by a pause is deliberately not resumed automatically.
+    Each run writes a new checkpoint file that lists the finished passes. The
+    function never raises. If a survey fails, it pauses the lab, unless the cause
+    was a halt.
 
-    Like ``_scan_gocator``, the closure never raises: a failed survey must not
-    take down a run that is also driving hydraulics and cameras, but a missed
-    one is a hole in the record, so any failure other than a deliberate halt
-    escalates to a lab-wide pause.
+    Warning:
+        The function moves the gantry.
 
     Args:
-        lab: The lab to run against.
-        name: The survey's key in ``surveys:``.
-        spec: Its config dict.
+        lab: The lab.
+        name: Survey name.
+        spec: Its config section.
 
     Returns:
-        A zero-argument callable suitable for ``schedule_action(action=...)``.
+        The function, without arguments.
     """
     from laguna.robot.macron import MotionHalted
     from laguna.survey import SurveyRunner
@@ -263,18 +221,15 @@ def _make_survey_action(lab: FlumeLab, name: str, spec: dict) -> Callable:
 
 
 def _register_surveys(lab: FlumeLab, surveys_cfg: dict) -> None:
-    """Validate every ``surveys:`` entry and put each on the scheduler.
-
-    Everything that can be wrong with a plan is wrong *here*, at setup, before
-    anything connects or moves: bad geometry, an unknown key, an instrument the
-    lab doesn't have, a missing gantry, or no schedule.
+    """Check and schedule every survey in the config.
 
     Args:
-        lab: A lab with its subsystems already added.
-        surveys_cfg: The ``surveys:`` mapping, name -> spec.
+        lab: The lab, with its subsystems added.
+        surveys_cfg: Config sections by survey name.
 
     Raises:
-        ValueError: On any invalid entry (see ``survey_config.build_survey``).
+        ValueError: If a survey is invalid, has no times, or needs a subsystem that
+            the lab does not have.
     """
     from laguna.survey_config import build_survey, survey_instruments
 
@@ -313,23 +268,37 @@ def setup_run(
     simulate: bool = False,
     speed_factor: Optional[float] = None,
 ) -> FlumeLab:
-    """Set up and configure a FlumeLab from a YAML config file.
+    """Build a lab, connect it and schedule everything in its config.
 
-    Instantiates all subsystems whose sections are present in the YAML and
-    registers scheduled actions from interval_s, trigger_at, or use_schedule
-    keys.
+    Only sections that are in the config file are used. Gocator scans, surveys,
+    cameras, weir, flow and gauge are scheduled from `interval_s`, `trigger_at` or
+    `use_schedule`. Nothing runs until `run_blocking()` or `lab.start()`.
+
+    A subsystem that does not connect is logged and the setup continues, so check
+    the log before starting.
+
+    Warning:
+        Once started, scheduled scans and surveys move the gantry if its
+        `safe_mode` is off. Scheduled weir and flow settings move the weir and run
+        the pump. Check by hand that the pump has an open flow path, because laguna
+        cannot see the manual valves.
 
     Args:
-        lab_config: Path to experiment_config.yaml.
-        schedule: Optional path to schedule CSV (required if any section uses
-            use_schedule: true).
-        verbose_cameras: If True, show full paramiko/SSH progress during captures.
-        simulate: If True, rehearse with no hardware attached (see laguna.simulation).
-        speed_factor: Experiment seconds per real second. Only valid with
-            simulate=True.
+        lab_config: Lab config file.
+        schedule: Schedule CSV file. Needed for sections with `use_schedule`.
+        verbose_cameras: If True, keep detailed logs from the networked cameras.
+        simulate: If True, rehearse without hardware.
+        speed_factor: Experiment seconds per real second in a rehearsal.
 
     Returns:
-        Configured FlumeLab ready for experiment setup or start.
+        The lab, ready to start.
+
+    Raises:
+        ValueError: If the config or schedule is not valid.
+
+    Example:
+        >>> lab = setup_run("lab_config.yaml", schedule="schedule.csv")
+        >>> run_blocking(lab, duration=3600)
     """
     lab = FlumeLab(lab_config, simulate=simulate, speed_factor=speed_factor)
 
@@ -495,7 +464,17 @@ def setup_run(
             raise
 
     def _settle_flow_row(lpm: float, qin: bool, qaux: bool, run_halts: int) -> None:
-        """Deal with a flow row that a halt interrupted."""
+        """Leave the flow in the right state when a halt interrupts a schedule row.
+
+        After a pause, the row is kept for the resume. After a stop or e-stop, the flow
+        is stopped again and the row is dropped.
+
+        Args:
+            lpm: Discharge of the row, in L/min.
+            qin: Whether the row opens the `qin` valve.
+            qaux: Whether the row opens the `qaux` valve.
+            run_halts: The lab's `run_halt_count` when the row began.
+        """
         def _not_stopped() -> bool:
             return lab.run_halt_count == run_halts
 
@@ -662,12 +641,12 @@ def setup_run(
                          action=_capture_dslr, exp_schedule=exp_schedule, schedule_col="dslr_cameras")
 
     def _scan_gocator():
-        """One coordinated Gocator pass, logged to the event log.
+        """Run one scheduled Gocator scan. Never raises.
 
-        Never raises: a failed scan must not take down a running experiment
-        that is also driving hydraulics and cameras. The scheduler would log
-        the exception anyway, but then the event log would carry no record of
-        what was attempted.
+        A failed scan is logged and pauses the lab.
+
+        Warning:
+            This moves the gantry.
         """
         from laguna.robot.motion_arbiter import MotionBusyError
         from laguna.scanner import ScanNotPossibleError
@@ -719,15 +698,27 @@ def setup_run(
 
 
 def run_blocking(lab: FlumeLab, duration: float) -> None:
-    """Run the experiment with signal-based pause/resume control.
+    """Run the experiment and wait for it to end.
 
-    Runs lab.start(duration) and responds to Ctrl+C and Unix signals for
-    pausing/resuming. Writes .experiment.pid for signal-based control from
-    another terminal. Intended for non-interactive CLI use.
+    Always disconnects the lab at the end. Call this from the main thread.
+
+    | Signal | Effect |
+    | --- | --- |
+    | Ctrl+C | Pause. A second Ctrl+C ends the run. |
+    | `kill -USR1 <pid>` | Pause. |
+    | `kill -USR2 <pid>` | Resume. |
+    | `kill <pid>` | End the run. |
+
+    The process ID is printed, and stored in `.experiment.pid` during the run. A
+    paused run waits for `USR2`, whatever paused it.
+
+    Warning:
+        Resuming continues the schedule, which can move the gantry and start the
+        pump.
 
     Args:
-        lab: Configured FlumeLab ready to start.
-        duration: Experiment duration in seconds.
+        lab: Lab from `setup_run()`.
+        duration: Length of the run in experiment seconds.
     """
     pid = os.getpid()
     pid_file = Path(".experiment.pid")
