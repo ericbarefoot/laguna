@@ -74,7 +74,9 @@ Whether a pause closes the valves cannot be configured
 ## Weir
 
 ```python
-if lab.weir.go_to_elevation(85.0):
+ALLOW_MOTION = False  # change to True when the weir is clear
+
+if ALLOW_MOTION and lab.weir.go_to_elevation(85.0):
     lab.weir.wait_for_move(timeout=60)
 print(lab.weir.get_elevation())
 ```

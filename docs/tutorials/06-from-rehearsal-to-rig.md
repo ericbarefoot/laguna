@@ -147,9 +147,13 @@ Look above it first. Only lower Z once you have seen it rise.
 here = lab.weir.get_elevation()
 print("weir at", here)
 assert here == here, "no reading yet: try again"     # nan is never equal to itself
-lab.weir.enable()
-lab.weir.go_to_elevation(here + 5)
-lab.weir.wait_for_move()
+
+ALLOW_MOTION = False  # change to True when the weir is clear
+
+if ALLOW_MOTION:
+    lab.weir.enable()
+    lab.weir.go_to_elevation(here + 5)
+    lab.weir.wait_for_move()
 ```
 
 The check stops you moving from an unknown height. If it fails, no reading has arrived yet, so wait a few seconds and run the block again.
@@ -161,11 +165,15 @@ The check stops you moving from an unknown height. If it fails, no reading has a
 # needs the rig: THE PUMP STARTS
 import time
 
-lab.flow.qin = True             # if your circuit uses this valve
-lab.flow.set_flowrate(2.0)      # a low flow within your calibration
-lab.flow.start()
-time.sleep(10)
-lab.end_run(reason="bench test finished")   # stops the pump, then closes qin and qaux
+try:
+    lab.flow.qin = True             # if your circuit uses this valve
+    # 2.0 L/min: a low flow within your calibration
+    if lab.flow.set_flowrate(2.0) and lab.flow.start():
+        time.sleep(10)
+    else:
+        print("The drive did not answer. Check the pump")
+finally:
+    lab.end_run(reason="bench test finished")   # stops the pump, then closes qin and qaux
 lab.disconnect_all()
 ```
 

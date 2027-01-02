@@ -34,7 +34,10 @@ If you do, open them again before you resume, because `resume()` does not.
    weir target.
 
     ```python
-    lab.weir.go_to_elevation(90)
+    ALLOW_MOTION = False  # change to True when the weir is clear
+
+    if ALLOW_MOTION:
+        lab.weir.go_to_elevation(90)
     ```
 
 4. Note it in the log:

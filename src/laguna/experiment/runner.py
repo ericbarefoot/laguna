@@ -704,10 +704,10 @@ def run_blocking(lab: FlumeLab, duration: float) -> None:
 
     | Signal | Effect |
     | --- | --- |
-    | Ctrl+C | Pause. A second Ctrl+C ends the run. |
+    | Ctrl+C | Pause. A second Ctrl+C disconnects **without stopping the pump**. |
     | `kill -USR1 <pid>` | Pause. |
     | `kill -USR2 <pid>` | Resume. |
-    | `kill <pid>` | End the run. |
+    | `kill <pid>` | Disconnect **without stopping the pump**. |
 
     The process ID is printed, and stored in `.experiment.pid` during the run. A
     paused run waits for `USR2`, whatever paused it.
@@ -726,7 +726,7 @@ def run_blocking(lab: FlumeLab, duration: float) -> None:
 
     print(f"\nExperiment running — PID {pid}")
     print(f"  Ctrl+C once              — pause (hardware stays connected)")
-    print(f"  Ctrl+C twice             — stop and disconnect")
+    print(f"  Ctrl+C twice             — disconnect (does NOT stop the pump)")
     print(f"  kill -USR1 {pid}  — pause from another terminal")
     print(f"  kill -USR2 {pid}  — resume from another terminal")
     print(f"  tail -f experiment_events.csv — live status\n")
