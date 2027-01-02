@@ -13,7 +13,7 @@ You will halt a running experiment in each of the ways Laguna offers, and bring 
 | `lab.estop()` | Something is wrong | `lab.rearm()`, then `lab.resume()` |
 | `lab.stop()` | Avoid it: it is another name for `pause()` | As for `pause()` |
 
-All of them stop the gantry, the weir and the pump. `end_run()` and `estop()` also close both valves, and `estop()` puts the gantry's brakes on and turns its motors off.
+All of them stop the gantry, the weir and the pump. `end_run()` and `estop()` also close `qin` and `qaux`, and `estop()` puts the gantry's brakes on and turns its motors off.
 
 ## Set up
 

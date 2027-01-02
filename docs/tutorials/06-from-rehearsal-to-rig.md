@@ -106,14 +106,14 @@ Now tell the gantry where it is. All three ways need it unlocked. Choose one:
 
 | Call | Does it move? | Use it when |
 |---|---|---|
-| `lab.gantry.home().wait()` | **Yes, and possibly down. Read the warning below** | You need a fresh reference |
+| `lab.gantry.home().wait()` | **Yes, and Z goes down first. Read the warning below** | You need a fresh reference |
 | `lab.gantry.set_position([x, y, z, theta])` | No | You have measured where it is |
 | `lab.gantry.restore_last_position()` | No | Power was lost, nothing has moved since, and no rehearsal ran in this folder |
 
-!!! danger "Homing may drive Z down towards the bed"
-    By default `home()` drives each axis in its negative direction until a switch trips, Z first. +Z is up, so the code says Z goes **down**. A comment in the code says it goes up. Which one happens has not been checked on the rig.
+!!! danger "Homing drives Z down"
+    `home()` moves Z first, downwards, until it reaches its switch. Then it moves X and Y to theirs. Homing does not check your fences.
 
-    Until you know, do not call `home()` with an instrument or the bed below the gantry. Measure the position and use `set_position()` instead. Homing ignores your fences. Each axis's direction is set by `home_direction` in its config: `-1` is the default and `1` reverses it. The direction must lead to that axis's switch.
+    Before you call it, make sure the whole path is clear: nothing below the gantry or its instruments, and nothing in the way along X and Y. Keep a hand on the emergency stop until it has finished.
 
 Then make one short, slow move, towards open space:
 
@@ -140,7 +140,7 @@ Look above it first. Only lower Z once you have seen it rise.
 ## 6. Try the water
 
 !!! danger "The weir, pump and valves have no safe mode"
-    Each line below acts at once. Check that there is water for the pump and that the outlet path is open.
+    Each line below acts at once. Laguna cannot see the manual valves, and does not check that the water has somewhere to go. Walk the circuit first, and make sure there is water for the pump and that it will not run against closed valves.
 
 ```python
 # needs the rig: THE WEIR MOVES
@@ -161,11 +161,11 @@ The check stops you moving from an unknown height. If it fails, no reading has a
 # needs the rig: THE PUMP STARTS
 import time
 
-lab.flow.qin = True             # open the inlet first
+lab.flow.qin = True             # if your circuit uses this valve
 lab.flow.set_flowrate(2.0)      # a low flow within your calibration
 lab.flow.start()
 time.sleep(10)
-lab.end_run(reason="bench test finished")   # stops the pump, then closes the valves
+lab.end_run(reason="bench test finished")   # stops the pump, then closes qin and qaux
 lab.disconnect_all()
 ```
 
