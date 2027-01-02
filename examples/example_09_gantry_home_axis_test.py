@@ -33,9 +33,10 @@ the gantry able to hit Ctrl-C.
    example_08 showed on your hardware before trusting this script.
    Homing is software-polled (jog + poll INB), not hardware capture-latch
    — see homing.py's module docstring for why.
-3. AXES_TO_HOME defaults to Z, X, Y (Z first) to avoid the instrument
-   crashing into the bed during a lateral search — see homing.py's module
-   docstring for why. Don't reorder this without a reason.
+3. AXES_TO_HOME defaults to Z, X, Y. +Z is up, and Z homes by driving DOWN,
+   so X and Y then move with Z near its lower end. Fences do not apply.
+   Check by eye that the whole path is clear, including below the
+   instruments, before you start.
 """
 
 from laguna import FlumeLab
