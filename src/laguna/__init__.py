@@ -1,4 +1,4 @@
-"""Control software for robotic systems in hydraulic flume experiments.
+"""Control software for robotic systems in flume experiments.
 
 `FlumeLab` is the entry point. It coordinates the hardware subsystems and
 gives them one clock, one scheduler and one event log.
