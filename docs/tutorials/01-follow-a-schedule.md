@@ -24,7 +24,7 @@ print(round(pump.hz_for_lpm(5.0), 1), "Hz gives 5 L/min")
 ```
 
 !!! danger "Never run a real pump without your own calibration"
-    With no `calibration_file`, Laguna falls back on built-in numbers that ask for the drive's 60 Hz maximum at any flow of about 1 L/min or more. A request for 1 L/min and a request for 20 L/min both run the pump flat out.
+    With no `calibration_file`, Laguna falls back on built-in numbers that ask for the drive's 60 Hz maximum at any flow of about 1 L/min or more. A request for 1 L/min and a request for 20 L/min both run the pump flat out. See [issue #145](https://github.com/ericbarefoot/laguna/issues/145).
 
 ## Describe the rig
 
@@ -65,7 +65,7 @@ time_s,weir_elevation_mm,pump_flow_lpm,qin_open,qaux_open
 Two things to know:
 
 - **Commands go out only at the rows.** Nothing is sent in between, so a gradual ramp needs closely spaced rows.
-- **If a valve column is missing, that valve is commanded closed** at every row. Include `qin_open` whenever the pump runs.
+- **If a valve column is missing, that valve is commanded closed** at every row. Include `qin_open`, set to 1, whenever the pump runs. Nothing stops Laguna running the pump against closed valves ([issue #145](https://github.com/ericbarefoot/laguna/issues/145)).
 
 ## Look before you run
 

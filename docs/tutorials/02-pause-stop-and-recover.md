@@ -145,7 +145,7 @@ lab.disconnect_all()
 ```
 
 !!! danger "Disconnecting does not stop the pump"
-    `disconnect_all()` only closes the connections. If the pump is running, it keeps running. Always call `lab.end_run()` first when you leave a run early. A scheduled run that reaches its full duration does this for you, but leaving a `with lab.experiment():` block does not.
+    `disconnect_all()` only closes the connections. If the pump is running, it keeps running. Always call `lab.end_run()` first when you leave a run early. A scheduled run that reaches its full duration does this for you, but leaving a `with lab.experiment():` block does not. See [issue #147](https://github.com/ericbarefoot/laguna/issues/147).
 
 ## Read the story back
 

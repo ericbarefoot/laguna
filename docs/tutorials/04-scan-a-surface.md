@@ -21,7 +21,7 @@ gocator:
     axis: X
     end_mm: 200
     feed_rate_mm_s: 20
-    formats: [npz]        # without this, scans are not saved
+    formats: [npz]        # without this, scheduled scans are not saved
 frames:
   instruments:
     gocator:
@@ -157,6 +157,8 @@ surveys:
     travel_speed: 100
     interval_s: 1800
 ```
+
+Keep `formats` set in the `gocator` section. Without it, a scheduled survey reports success and saves no scan files ([issue #149](https://github.com/ericbarefoot/laguna/issues/149)).
 
 A misspelt key here is an error when you call `setup_run()`, before anything moves.
 

@@ -20,4 +20,4 @@ For each tutorial, work in an empty folder, save the files it shows under the na
 The [full-experiment notebook](https://github.com/ericbarefoot/laguna/blob/develop/examples/tutorial_full_experiment.ipynb) puts every instrument into one coordinated experiment. It also starts in rehearsal. Open it from a clone with Jupyter.
 
 !!! danger "Read an example's switches before you run it"
-    Examples 11, 12 and 13 act on real hardware as soon as they run: they move the weir, cycle the valves and run the pump. Their opening text says otherwise. Examples 02, 03 and 04 are out of date and stop with an error.
+    Examples 11, 12 and 13 act on real hardware as soon as they run: they move the weir, cycle the valves and run the pump. Their opening text says otherwise. The example 15 notebook enables gantry motion if you run all its cells. Examples 02, 03 and 04 are out of date and stop with an error. See [issue #152](https://github.com/ericbarefoot/laguna/issues/152).

@@ -39,7 +39,7 @@ cd ~/flume-rehearsal
 Copy your schedule and pump calibration there too, if you have them.
 
 !!! danger "A rehearsal can overwrite the real gantry's saved position"
-    The example config saves the gantry's last position to `./gantry_position.json`, and a rehearsal writes its pretend position to the same file. If you rehearse in the folder you run the rig from, `restore_last_position()` will later load a made-up position. Keep the two folders apart.
+    The example config saves the gantry's last position to `./gantry_position.json`, and a rehearsal writes its pretend position to the same file. If you rehearse in the folder you run the rig from, `restore_last_position()` will later load a made-up position. Keep the two folders apart. See [issue #151](https://github.com/ericbarefoot/laguna/issues/151).
 
 Start `python` in the rehearsal folder:
 
@@ -106,9 +106,14 @@ Now tell the gantry where it is. All three ways need it unlocked. Choose one:
 
 | Call | Does it move? | Use it when |
 |---|---|---|
-| `lab.gantry.home().wait()` | **Yes**, to its switches | You need a fresh reference |
+| `lab.gantry.home().wait()` | **Yes, and possibly down. Read the warning below** | You need a fresh reference |
 | `lab.gantry.set_position([x, y, z, theta])` | No | You have measured where it is |
 | `lab.gantry.restore_last_position()` | No | Power was lost, nothing has moved since, and no rehearsal ran in this folder |
+
+!!! danger "Homing may drive Z down towards the bed"
+    By default `home()` drives each axis in its negative direction until a switch trips, Z first. +Z is up, so the code says Z goes **down**. A comment in the code says it goes up. Which one happens has not been checked on the rig.
+
+    Until you know, do not call `home()` with an instrument or the bed below the gantry. Measure the position and use `set_position()` instead. Homing ignores your fences. Each axis's direction is set by `home_direction` in its config: `-1` is the default and `1` reverses it. The direction must lead to that axis's switch.
 
 Then make one short, slow move, towards open space:
 
@@ -211,7 +216,7 @@ While it runs:
 - **Ctrl+C once** pauses, which also stops the pump. **Ctrl+C again** disconnects and exits. Valves that were open stay open, so check them.
 - **`touch PAUSE`** in the same folder also pauses. Delete the file, then resume with the `kill -USR2` command printed at the start.
 - **`touch ESTOP`** in the same folder is the software emergency stop.
-- **Do not use a plain `kill`.** It disconnects without stopping the pump.
+- **Do not use a plain `kill`.** It disconnects without stopping the pump. See [issue #147](https://github.com/ericbarefoot/laguna/issues/147).
 
 The real record is `experiment_events.csv`, without the `_simulated` ending. Copy it somewhere safe, along with the `runs/<run id>/` folder.
 

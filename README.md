@@ -80,7 +80,10 @@ Each subsystem is opt-in. A section in your config file adds it, and leaving the
 Read a script's switches before you run it, whatever its opening text says.
 
 - **Examples 11, 12 and 13 act on the rig as soon as you run them.** They move the weir, cycle the valves and run the pump. Their opening text says nothing happens by default, but their switch is set to `True`.
+- **The example 15 notebook enables gantry motion** if you run all its cells. Its switch is also set to `True`.
 - Examples 02, 03 and 04 are out of date and stop with an error.
+
+[issue #152](https://github.com/ericbarefoot/laguna/issues/152) tracks making every example safe by default.
 
 ## Develop
 
