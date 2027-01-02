@@ -172,7 +172,7 @@ def force_pi_agent_transport(lab: FlumeLab) -> dict:
     that supports topographic scanning and the only one with a working
     default. The retired socket_bridge transport depended on
     serial_bridge.py, a hand-started, unversioned script on the Pi that did
-    not survive a reboot — see docs/MACRON_GANTRY.md, "Retired:
+    not survive a reboot — see archive/docs-pre-rework:docs/MACRON_GANTRY.md, "Retired:
     serial_bridge.py". Its code path still exists if configured explicitly,
     but this script shouldn't hand a stale config value through to it.
     """
@@ -209,7 +209,7 @@ def main() -> int:
         "already has, if that's also unset — see --frame-rate-max to "
         "request the sensor's current maximum explicitly instead). Y "
         "spacing = travel_speed / frame_rate — see docs/subsystems/scanner.md "
-        "for this unit's measured ceiling; configure() rejects a rate the "
+        "on the archive/docs-pre-rework branch for this unit's measured ceiling; configure() rejects a rate the "
         "sensor can't deliver. Mutually exclusive with --frame-rate-max.",
     )
     frame_rate_group.add_argument(
@@ -452,7 +452,7 @@ def main() -> int:
             # is holding the port (a stale agent from an interrupted
             # session, or a tio terminal) before it gets here, so a failure
             # at this point is almost always SSH reachability. See
-            # docs/MACRON_GANTRY.md.
+            # archive/docs-pre-rework:docs/MACRON_GANTRY.md.
             logger.error(
                 "Could not connect to the gantry via pi_agent. Check SSH "
                 "reachability of %s as user %r, and any stale-port warning "

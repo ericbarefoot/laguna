@@ -1,5 +1,5 @@
 # Weir
 
-Tailgate elevation control, wrapping the `safl_ocean_hardware` package.
+Tailgate elevation.
 
-::: laguna.weir
+::: laguna.weir.controller

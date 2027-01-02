@@ -97,7 +97,7 @@ except ImportError:
 
 
 # Real mm per raw controller (ACP) unit on the linear (X/Y/Z) axes —
-# confirmed on hardware 2026-07-28, see docs/archive/GANTRY_UNIT_CALIBRATION.md.
+# confirmed on hardware 2026-07-28, see archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md.
 # This is the ONE place scan math converts between the two: incoming
 # end_mm/feed_rate_mm_s (real mm, from the scan_start request) are divided
 # by this to get the raw ACP values the BMT/SPD hardware commands need;
@@ -260,7 +260,7 @@ def _parse_blc_response(raw: str) -> str:
 # retired scan_runner.py (OD2000 decode), plus the WTT12L PowerProx
 # analog-via-DP4200 decode added once the WTT12L's own native IO-Link
 # process data was found not to validate on this AL1342 — see
-# docs/WTT12L_POWERPROX_SETUP.md and laguna.rangefinder's
+# archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md and laguna.rangefinder's
 # decode_dp4200_wtt12l_analog_pdin(), which this mirrors (duplicated here,
 # not imported, per this file's standalone-deployment constraint above).
 # ---------------------------------------------------------------------------
@@ -500,7 +500,7 @@ class SerialBridge:
         # gantry_agent.py, but NOT against a process that opens the device
         # without taking a lock (the retired serial_bridge.py did exactly
         # that, which is why retiring it was the actual fix — see
-        # docs/MACRON_GANTRY.md, "Retired: serial_bridge.py").
+        # archive/docs-pre-rework:docs/MACRON_GANTRY.md, "Retired: serial_bridge.py").
         #
         # --- modem control lines (DTR/RTS) ------------------------------
         # Configure the port BEFORE opening rather than using

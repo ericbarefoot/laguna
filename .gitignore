@@ -71,7 +71,7 @@ tmp/
 !/config/example_config.yaml
 
 # Everything under the top-level data/ (scans, runs, raw, processed) stays local. A Gocator scan alone is
-# ~30 MB as .npz and ~1.2 GB as .csv (see GocatorScanner.save_scan / docs/subsystems/scanner.md).
+# ~30 MB as .npz and ~1.2 GB as .csv (see GocatorScanner.save_scan / archive/docs-pre-rework:docs/subsystems/scanner.md).
 # Anchored, so the laguna.data package under src/ is unaffected.
 /data/
 # Alignment / calibration runs (laguna.alignment_store) — local to this rig's setup.

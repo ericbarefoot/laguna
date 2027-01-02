@@ -11,7 +11,7 @@ throughout this script, no ALLOW_MOTION flag needed.
 
 Run it, then trigger each switch listed below one at a time and confirm the
 printed index matches. The expected mapping is IOMap's default (see
-docs/MACRON_GANTRY.md's Digital IO section for how it was derived) — not
+archive/docs-pre-rework:docs/MACRON_GANTRY.md's Digital IO section for how it was derived) — not
 yet physically toggle-tested switch-by-switch, which is exactly what this
 script is for.
 

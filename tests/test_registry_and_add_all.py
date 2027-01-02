@@ -1,6 +1,6 @@
 """Tests for the config-driven subsystem registry: Config.explicit_sections,
 FlumeLab.add(name)/add_all(), the attach_event_log() auto-wiring, and the
-SubsystemLogging two-knob log_event() contract (see docs/CONTRIBUTING.md's
+SubsystemLogging two-knob log_event() contract (see archive/docs-pre-rework:docs/CONTRIBUTING.md's
 "Adding a New Subsystem" section for the from_config(config: Config) shape
 this all rests on).
 """

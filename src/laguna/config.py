@@ -115,7 +115,7 @@ class Config:
                 # transport that supports topographic scanning. socket_bridge
                 # was the previous default; it depended on serial_bridge.py, a
                 # hand-started Pi-side script that has been retired — see
-                # docs/MACRON_GANTRY.md.
+                # archive/docs-pre-rework:docs/MACRON_GANTRY.md.
                 "transport": "pi_agent",  # pi_agent | ethernet | rs232 | socket_bridge (retired)
                 "host": "red.dyn.ucr.edu",
                 "bridge_port": 9700,  # only used by the retired socket_bridge transport
@@ -133,7 +133,7 @@ class Config:
                     # and latches on. home_trip_on_high: whether that switch
                     # reads HIGH when triggered; confirmed LOW-on-trigger
                     # (normally-closed wiring) on this hardware 2026-08-25,
-                    # so the default is False. See docs/MACRON_GANTRY.md.
+                    # so the default is False. See archive/docs-pre-rework:docs/MACRON_GANTRY.md.
                     #
                     # soft_negative_limit_mm / soft_positive_limit_mm:
                     # optional NLT/PLT overrides, written to the controller
@@ -160,7 +160,7 @@ class Config:
                     # mm_per_unit override: confirmed 13.5 mm/unit on hardware
                     # 2026-08-10 (measured 90mm actual travel for a
                     # 100mm-commanded move), not the shared 15.0 default —
-                    # see docs/archive/GANTRY_UNIT_CALIBRATION.md and
+                    # see archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md and
                     # MMCCommands.__init__'s axis_mm_per_unit docstring. X/Y
                     # were not re-measured this session and still use the
                     # shared default.
@@ -182,7 +182,7 @@ class Config:
                 # in "axes" above (see Z's "mm_per_unit" key: confirmed off
                 # from this shared value on 2026-08-10). Originally measured
                 # 15.0 for X/Y/Z uniformly on 2026-07-28, see
-                # docs/archive/GANTRY_UNIT_CALIBRATION.md — that "uniform
+                # archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md — that "uniform
                 # across axes" finding didn't hold up on Z under a second
                 # measurement. Once the Snap2Motion/DSM project's axis scale
                 # is fixed at the source, change this to 1.0, remove the

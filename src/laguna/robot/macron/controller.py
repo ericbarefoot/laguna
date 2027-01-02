@@ -66,7 +66,7 @@ _NAMED_AXES = {
 
 
 #: Coordinated-group numbers the controller firmware accepts (``C<n>``,
-#: see docs/MACRON_GANTRY.md).
+#: see archive/docs-pre-rework:docs/MACRON_GANTRY.md).
 _GROUP_INDEX_RANGE = (1, 10)
 
 
@@ -424,7 +424,7 @@ class GantryController:
             gcode_theta_axis=gcode_theta_axis,
             theta_group_index=config.get("theta_group_index", 2),
             safe_mode=config.get("safe_mode", True),
-            # Temporary DSM-project workaround — see docs/archive/GANTRY_UNIT_CALIBRATION.md.
+            # Temporary DSM-project workaround — see archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md.
             # Flip gantry.mm_per_acp_unit to 1.0 in config once fixed at the source;
             # nothing else needs to change.
             mm_per_unit=config.get("mm_per_acp_unit", 1.0),
@@ -1885,7 +1885,7 @@ def _build_transport(config: Dict[str, Any]) -> SnapConnection:
         # should start that bridge again — it exposed an unauthenticated
         # port straight to the controller's ASCII interpreter, and could
         # hold the serial port alongside gantry_agent.py without either
-        # noticing. See docs/MACRON_GANTRY.md, "Retired: serial_bridge.py".
+        # noticing. See archive/docs-pre-rework:docs/MACRON_GANTRY.md, "Retired: serial_bridge.py".
         # pyserial's serial_for_url() understands socket:// URLs.
         host = config["host"]
         port = config.get("bridge_port", 9700)

@@ -1,7 +1,6 @@
 # Timing
 
-The experiment timing backbone: a shared clock, a non-blocking scheduler,
-checkpointing, and an append-only event log.
+Clock, scheduler, checkpoints and event log.
 
 ::: laguna.timing.clock
 

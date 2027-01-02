@@ -15,7 +15,7 @@ conda and leaves this script behind, still connected to the gantry.
 
     python examples/example_17_pendant_positioning.py config/my_lab.yaml
 
---- Before setting ALLOW_MOTION = True, read docs/JOYSTICK_PENDANT.md ---
+--- Before setting ALLOW_MOTION = True, read archive/docs-pre-rework:docs/JOYSTICK_PENDANT.md ---
 
 1. Pendant moves are NOT fence-checked.
 2. Fn + Macro-10 removes the soft limits too. Nothing in software then stops an

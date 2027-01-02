@@ -9,7 +9,7 @@ instead.
 
 --sensor selects which rangefinder feeds the scan: "od2000" (default) or
 "wtt12l_powerprox" — see gantry_agent.py's SENSOR_DECODERS and
-docs/WTT12L_POWERPROX_SETUP.md. The WTT12L path is via a DP4200
+archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md. The WTT12L path is via a DP4200
 analog-input bridge (its own native IO-Link process data never validated
 on this AL1342), so it has no programmatic laser control — see that doc's
 "Consequence: no programmatic laser control on this path".
@@ -18,7 +18,7 @@ on this AL1342), so it has no programmatic laser control — see that doc's
 
 1. Horizontal (position along the scan axis): gantry_agent.py now applies
    the 15 mm/unit conversion itself (see its MM_PER_ACP_UNIT constant and
-   docs/archive/GANTRY_UNIT_CALIBRATION.md), so TopographicProfiler's CSV `pos_mm`
+   archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md), so TopographicProfiler's CSV `pos_mm`
    column and `actual_start_mm`/`actual_end_mm` metadata are already real
    mm — this script no longer needs to convert them itself. `--distance-mm`
    below is passed straight through as real mm.
@@ -34,7 +34,7 @@ on this AL1342), so it has no programmatic laser control — see that doc's
    correcting mount angle; wtt12l_powerprox is calibrated directly against
    current_ma (not the decoder's own distance_mm, which already bakes in
    an unconfirmed assumed current-to-distance span — see
-   docs/WTT12L_POWERPROX_SETUP.md) to avoid compounding two uncertain
+   archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md) to avoid compounding two uncertain
    linear transforms into one.
 
 Usage:
@@ -76,13 +76,13 @@ PI_KEY = "/home/eric/.ssh/id_ed25519"
 REMOTE_SERIAL_DEVICE = "/dev/serial/by-id/usb-FTDI_USB-RS232_Cable_AV0K9L0C-if00-port0"
 AL1342_HOST = "192.168.1.251"
 
-# --- Axis map — confirmed on hardware 2026-07-28 (docs/MACRON_GANTRY.md) ---
+# --- Axis map — confirmed on hardware 2026-07-28 (archive/docs-pre-rework:docs/MACRON_GANTRY.md) ---
 AXES = {"X": "A1", "Y": "A2"}
 
 # --- Sensor defaults: IO-Link port and which raw pdin column the
 # calibration fit applies to. od2000 confirmed on port 2, wtt12l_powerprox
 # (via its DP4200 bridge) on port 7 — both 2026-07-28, see
-# docs/MQTT_AL1342_SETUP.md / docs/WTT12L_POWERPROX_SETUP.md. Re-confirm
+# archive/docs-pre-rework:docs/MQTT_AL1342_SETUP.md / archive/docs-pre-rework:docs/WTT12L_POWERPROX_SETUP.md. Re-confirm
 # on your own hardware before trusting these — port assignment is a
 # physical-wiring fact, not something this script can infer. ---
 SENSOR_DEFAULTS = {
@@ -91,7 +91,7 @@ SENSOR_DEFAULTS = {
 }
 
 # --- Horizontal unit conversion — see module docstring point 1 and
-# docs/archive/GANTRY_UNIT_CALIBRATION.md. Used only to interpret this script's own
+# archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md. Used only to interpret this script's own
 # direct `ACP` query below (a raw passthrough command, not routed through
 # gantry_agent.py's scan protocol, which now converts internally) — keep in
 # sync by hand with gantry_agent.py's MM_PER_ACP_UNIT. ---
@@ -110,7 +110,7 @@ def add_real_world_columns(
     the input.
 
     `pos_mm` is already real mm as of gantry_agent.py's own
-    MM_PER_ACP_UNIT conversion (docs/archive/GANTRY_UNIT_CALIBRATION.md) — this
+    MM_PER_ACP_UNIT conversion (archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md) — this
     just copies it to `real_pos_mm` for a consistent column name across
     calibrated and uncalibrated output.
 
@@ -244,7 +244,8 @@ def main() -> None:
     parser.add_argument("--pdin-port", type=int, default=None,
                          help="defaults per-sensor: od2000=2, wtt12l_powerprox=7 — "
                               "confirm on your own hardware, see docs/MQTT_AL1342_SETUP.md "
-                              "and docs/WTT12L_POWERPROX_SETUP.md")
+                              "and docs/WTT12L_POWERPROX_SETUP.md on the "
+                              "archive/docs-pre-rework branch")
     parser.add_argument("--calibration", default=None,
                          help="CSV from scripts/calibrate_rangefinder.py --device <same as --sensor> — "
                               "adds a real_height_mm column if given")

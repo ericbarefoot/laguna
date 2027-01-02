@@ -8,14 +8,14 @@ whole multi-pass Tile survey on an interval — isn't something you add to
 the codebase; you register it yourself using schedule_action(), the same
 building block every built-in action goes through internally (see
 src/laguna/experiment/runner.py and
-docs/subsystems/experiment.md#user-defined-scheduled-actions).
+archive/docs-pre-rework:docs/subsystems/experiment.md#user-defined-scheduled-actions).
 
 Note there's no manual "am I still running?" guard in tiled_scan() below
 — schedule_action() already refuses to let one action overlap itself
 (escalates to a lab-wide pause instead), so a schedule dense enough to
 fire this again before a previous tile finishes surfaces loudly as a
 pause, not a silent skip or a race. See
-docs/subsystems/experiment.md#user-defined-scheduled-actions.
+archive/docs-pre-rework:docs/subsystems/experiment.md#user-defined-scheduled-actions.
 
 This runs in simulate=True by default — SAFE, no real hardware commanded
 regardless of config. Read through it, then point CONFIG_FILE at a real

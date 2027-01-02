@@ -1,6 +1,6 @@
 """Tests for MMCCommands' mm_per_unit / coordinate_offset_mm conversion —
 the software workaround for the 15 mm/unit gantry finding (see
-docs/archive/GANTRY_UNIT_CALIBRATION.md). Offline, driven against FakeSnapConnection.
+archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md). Offline, driven against FakeSnapConnection.
 """
 
 import pytest
@@ -33,7 +33,7 @@ class TestPositionConversion:
     def test_axis_mm_per_unit_overrides_the_shared_default(self):
         # Z confirmed at 13.5 mm/unit on hardware 2026-08-10, distinct from
         # the shared 15.0 default X/Y still use — see
-        # docs/archive/GANTRY_UNIT_CALIBRATION.md.
+        # archive/docs-pre-rework:docs/archive/GANTRY_UNIT_CALIBRATION.md.
         conn = FakeSnapConnection({"A5 ACP": "10", "A1 ACP": "10"})
         cmd = MMCCommands(conn, mm_per_unit=15.0, axis_mm_per_unit={"Z": 13.5})
         assert cmd.get_actual_position(Z_AXIS) == 135.0

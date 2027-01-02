@@ -1286,7 +1286,7 @@ class MMCCommands:
                     "commander — there is no node-scoped addressing in this "
                     "firmware's ASCII grammar. Needs Named IO GUI config or the "
                     "Binary Commands node protocol to expose this value; see "
-                    "docs/MACRON_GANTRY.md."
+                    "docs/MACRON_GANTRY.md on the archive/docs-pre-rework branch."
                 )
             index = io_map.theta_limit_input
         else:
