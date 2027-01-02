@@ -173,7 +173,7 @@ Measure the flow while it runs. `get_flowrate()` tells you what you asked for, n
 
 ## 7. Run the experiment
 
-Keep the real run in a script with a question at the top, so that it cannot start by accident. Save it as `run_experiment.py` in both folders:
+Keep the real run in a script that connects, checks every device, and then asks before anything acts. Save it as `run_experiment.py` in both folders:
 
 ```python title="run_experiment.py"
 import argparse
@@ -187,15 +187,36 @@ parser.add_argument("--duration", type=float, required=True)
 parser.add_argument("--live", action="store_true", help="use the real rig")
 args = parser.parse_args()
 
+
+def not_connected(lab, live):
+    """List the devices that did not connect."""
+    status = lab.get_system_status()
+    missing = [name for name, s in status.items() if not s.get("is_connected", True)]
+    if live and lab.get_subsystem("pi_cameras") is not None:
+        # Pi cameras always report that they connected, so ask each one.
+        reachable = lab.pi_cameras.check_connectivity()
+        missing += [host for host, ok in reachable.items() if not ok]
+    return missing
+
+
+lab = setup_run(args.config, schedule=args.schedule, simulate=not args.live)
+
+missing = not_connected(lab, args.live)
+if missing:
+    lab.disconnect_all()
+    raise SystemExit(f"Not started. Not connected: {', '.join(missing)}")
+
 if args.live:
     print("LIVE RUN: the gantry, weir, pump and valves can all act.")
     if input("Area clear, gantry referenced, emergency stop staffed? Type GO: ") != "GO":
+        lab.disconnect_all()
         raise SystemExit("Not started.")
 
-lab = setup_run(args.config, schedule=args.schedule, simulate=not args.live)
 lab.watch_for_safety()
 if args.live and lab.get_subsystem("gantry") is not None:
-    lab.gantry.set_safe_mode(False)     # the gantry can move from here
+    if not lab.gantry.set_safe_mode(False):     # the gantry can move from here
+        lab.disconnect_all()
+        raise SystemExit("Not started. The gantry connection was lost.")
 run_blocking(lab, duration=args.duration)
 ```
 
@@ -209,7 +230,9 @@ python run_experiment.py my_rig.yaml --duration 60
 python run_experiment.py config/my_rig.yaml --duration 60 --live
 ```
 
-If a device fails to connect, `setup_run()` logs `FAILED — continuing without it` and carries on, so read its output. Press Ctrl+C before the run starts if anything is missing.
+`setup_run()` carries on without a device that fails to connect, so the script checks for itself and stops before it asks you anything. Fix the device, or take its section out of the config if you mean to run without it.
+
+Nothing is unlocked and the schedule does not start until you type `GO`. Keep `gantry.safe_mode: true` in the config: with `false`, connecting alone turns the gantry's motors on and releases its brakes, before the question.
 
 While it runs:
 

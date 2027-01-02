@@ -25,7 +25,7 @@ In rehearsal, `safe_mode` is switched off for you, because the only gantry that 
 | You want to | Rehearse? |
 |---|---|
 | Learn Laguna, or write a script away from the lab | **Yes.** It needs no hardware |
-| Check a new or edited config or schedule before the water is on | **Yes.** It finds misspelt keys, flows your calibration cannot reach, and actions that overrun or clash |
+| Check a new or edited config or schedule before the water is on | **Yes.** It finds flows your calibration cannot reach, and actions that overrun or clash. It does **not** find most misspelt config keys: [they are ignored](../manual/configuration.md#how-the-file-is-read) |
 | Practise pausing, stopping and recovering | **Yes.** The controls behave as they do on the rig |
 | Repeat an experiment whose files have not changed | **No.** It would tell you nothing new |
 | Learn whether a move is reachable, a sensor is aimed correctly, or a valve works | **No.** Only a careful test on the rig can, as in [tutorial 6](../tutorials/06-from-rehearsal-to-rig.md) |

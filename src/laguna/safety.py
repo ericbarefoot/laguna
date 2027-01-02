@@ -5,7 +5,8 @@ Every subsystem answers the same four verbs, described by `Quiescible`:
 ===========  ==============================================================
 Verb         Meaning
 ===========  ==============================================================
-`pause()`    Hold in a resumable state. Nothing queued is lost.
+`pause()`    Hold in a resumable state. A scan in progress is discarded and a
+             move in progress is cancelled. `resume()` repeats neither.
 `resume()`   Undo a `pause()`. It does not undo a `stop()` or an `estop()`.
 `stop()`     End the activity in an orderly way. It is not resumable.
 `estop()`    Make safe now, whatever the cost to the data being collected.

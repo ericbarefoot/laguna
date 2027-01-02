@@ -120,7 +120,7 @@ Each lab also gets its own folder in `runs/`:
 - `run.json` records when the run started, paused and ended, and lists any files it produced.
 
 !!! warning "A rehearsal checks your script, not your flume"
-    It catches a misspelt key, a schedule that fires in the wrong order, or a path through a keep-out zone. It cannot tell you that a target is out of reach, a sensor is mounted backwards or a valve is stuck.
+    It catches a schedule that fires in the wrong order, or a path through a keep-out zone. It does not warn about most misspelt config keys, which are [ignored](../manual/configuration.md#how-the-file-is-read). It cannot tell you that a target is out of reach, a sensor is mounted backwards or a valve is stuck.
 
 ## Where next
 

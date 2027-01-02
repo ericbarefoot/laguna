@@ -5,8 +5,9 @@ A working session has five steps: rehearse, prepare the rig, connect, run, shut 
 ## 1. Rehearse
 
 After any change to the config, schedule or script, run it with `simulate=True` at your
-desk. It finds typing mistakes, rows that never fire and scans that are not saved, in a few
-minutes and with nothing connected. See [Rehearse an experiment](../guides/rehearse-an-experiment.md). Use a copy of the config
+desk. It finds rows that never fire and scans that are not saved, in a few minutes and with
+nothing connected. It does not find most misspelt config keys, which are
+[ignored](configuration.md#how-the-file-is-read). See [Rehearse an experiment](../guides/rehearse-an-experiment.md). Use a copy of the config
 without `gantry.position_checkpoint_file`, because a rehearsal overwrites that file.
 
 A rehearsal tests your files and your code, not the rig. It does not prove that a target is reachable, that the scanner is mounted the way the config says,
